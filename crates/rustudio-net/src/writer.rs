@@ -608,17 +608,6 @@ pub fn delete(id: u64) -> Vec<u8> {
     out
 }
 
-/// `0x1b DestroyInstanceItem` (batch destroy matching server decode format).
-pub fn destroy_instances(ids: &[u64]) -> Vec<u8> {
-    let mut out = vec![0x83, 0x1b];
-    out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
-    for &id in ids {
-        put_reference(&mut out, id);
-    }
-    out.push(0);
-    out
-}
-
 /// `0x15 ChangeAttributeItem` incremental attribute update (`value_bytes` empty
 /// or `[0x01]` removes the attribute; `cloud_edit` appends the version byte).
 pub fn change_attribute(id: u64, name: &str, value_bytes: &[u8], cloud_edit: bool) -> Vec<u8> {
@@ -1734,12 +1723,7 @@ mod tests {
     }
 
     #[test]
-    fn destroy_instances_and_stream_quota_wire_format() {
-        let frame = destroy_instances(&[42, 99]);
-        assert_eq!(frame[0], 0x83);
-        assert_eq!(frame[1], 0x1b);
-        assert_eq!(*frame.last().unwrap(), 0x00);
-
+    fn stream_quota_and_change_attribute_wire_format() {
         let quota = stream_quota(4_000, i16::MAX);
         assert_eq!(quota[0], 0x83);
         assert_eq!(quota[1], 0x1c);

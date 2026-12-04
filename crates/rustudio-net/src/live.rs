@@ -142,7 +142,6 @@ pub(crate) enum LiveEdit {
         props: Vec<(String, PropValue)>,
     },
     Delete(u64),
-    DestroyInstances(Vec<u64>),
     ChangeAttribute {
         id: u64,
         name: String,
@@ -165,7 +164,6 @@ impl LiveEdit {
                 props.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
             ),
             LiveEdit::Delete(id) => format!("delete {id:#x}"),
-            LiveEdit::DestroyInstances(ids) => format!("destroy {} instance(s)", ids.len()),
             LiveEdit::ChangeAttribute { id, name, .. } => format!("set attribute {name} on {id:#x}"),
             LiveEdit::Reparent { id, parent } => format!("move {id:#x} under {parent:#x}"),
         }
@@ -291,9 +289,6 @@ impl LiveSession {
     }
     pub fn send_delete(&self, id: u64) -> Result<()> {
         self.send_edit(LiveEdit::Delete(id))
-    }
-    pub fn send_destroy_instances(&self, ids: Vec<u64>) -> Result<()> {
-        self.send_edit(LiveEdit::DestroyInstances(ids))
     }
     pub fn send_change_attribute(&self, id: u64, name: String, value_bytes: Vec<u8>) -> Result<()> {
         self.send_edit(LiveEdit::ChangeAttribute {
@@ -1050,13 +1045,6 @@ impl EditGate {
                     self.failed.insert(id);
                     Outcome::Failed { id, error }
                 }
-                LiveEdit::DestroyInstances(ids) => {
-                    let first = ids.first().copied().unwrap_or(0);
-                    for id in ids {
-                        self.failed.insert(id);
-                    }
-                    Outcome::Failed { id: first, error }
-                }
             }];
         };
         let failed_ref = |failed: &std::collections::HashSet<u64>, value: &PropValue| {
@@ -1106,17 +1094,6 @@ impl EditGate {
             // Never created there: nothing to delete.
             LiveEdit::Delete(id) if self.failed.contains(&id) => Vec::new(),
             LiveEdit::Delete(id) => vec![Outcome::Frame(crate::writer::delete(id))],
-            LiveEdit::DestroyInstances(ids) => {
-                let valid: Vec<u64> = ids
-                    .into_iter()
-                    .filter(|id| !self.failed.contains(id))
-                    .collect();
-                if valid.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![Outcome::Frame(crate::writer::destroy_instances(&valid))]
-                }
-            }
             LiveEdit::ChangeAttribute { id, name, value_bytes } => {
                 if self.failed.contains(&id) {
                     return vec![Outcome::Failed {
