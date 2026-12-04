@@ -18,9 +18,10 @@
 //!   and its panel; the settings persist (settings.rs).
 //!
 //! Calls arrive on connection threads and run on the UI thread between
-//! frames (`Editor::mcp_tick`, at the end of every frame): most answer at
-//! once, the rest (yielding Luau, Play, screenshots, loads, waits) are
-//! polled each frame until done.
+//! frames (`Editor::mcp_tick`, at the end of every frame, or from the event
+//! loop while the window is hidden and gets no frames): most answer at once,
+//! the rest (yielding Luau, Play, screenshots, loads, waits) are polled each
+//! tick until done.
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
@@ -642,6 +643,11 @@ impl Mcp {
     pub(crate) fn next_eval_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
+    }
+
+    /// Calls still running or waiting for the person to allow them.
+    pub(crate) fn has_work(&self) -> bool {
+        !self.pending.is_empty() || !self.confirm.is_empty()
     }
 }
 

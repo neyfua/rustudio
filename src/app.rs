@@ -3579,18 +3579,27 @@ const PLUGIN_IDLE_INTERVAL: std::time::Duration = std::time::Duration::from_mill
 const HIDDEN_PLAY_INTERVAL: std::time::Duration = std::time::Duration::from_micros(16_667);
 /// Team Create alone: often enough that edits keep arriving in order.
 const HIDDEN_LIVE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+/// MCP calls still running (yielding Luau, Play, waits) while the window gets no redraws.
+const HIDDEN_MCP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 
 impl RustudioApp {
     /// Work due between frames: plugin ticks, and while the compositor sends
-    /// no redraws (`hidden`: another workspace, minimized) the playtest and
-    /// Team Create, which Studio keeps running behind other windows.
+    /// no redraws (`hidden`: another workspace, minimized, covered) the
+    /// playtest, Team Create and MCP calls, which would otherwise wait for
+    /// the window to show again.
     pub fn tick_between_frames(&mut self, now: Instant, hidden: bool) -> Option<Instant> {
         let plugins = self.tick_plugins_between_frames(now);
-        let hidden = if hidden { self.hidden_tick(now) } else { None };
-        match (plugins, hidden) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let (sim, mcp) = if hidden { (self.hidden_tick(now), self.hidden_mcp_tick(now)) } else { (None, None) };
+        [plugins, sim, mcp].into_iter().flatten().min()
+    }
+
+    /// MCP calls in a hidden window. They run at the end of a frame, and on
+    /// Wayland a hidden surface gets no frames, so every call (even
+    /// session_info) would time out until the window showed again.
+    fn hidden_mcp_tick(&mut self, now: Instant) -> Option<Instant> {
+        let ctx = self.egui_ctx.clone()?;
+        self.ed.mcp_tick(&ctx);
+        self.ed.mcp.has_work().then(|| now + HIDDEN_MCP_INTERVAL)
     }
 
     /// What keeps running in a hidden window (Performance > Hidden window).
