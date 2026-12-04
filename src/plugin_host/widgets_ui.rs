@@ -611,6 +611,14 @@ fn str_prop(d: &Document, r: Ref, name: &str) -> String {
     }
 }
 
+/// Whether widget `r` still has a panel: a widget the plugin destroyed
+/// stays in the DataModel (Lua may still hold it) with no parent, and its
+/// panel goes, as in Studio. Rojo's sync confirmation destroys its enabled
+/// widget when Abort / Accept / × unmounts it; it stayed up, emptied.
+fn widget_alive(d: &Document, r: Ref) -> bool {
+    r.is_some() && d.dom.get_by_ref(r).is_some_and(|i| i.parent().is_some())
+}
+
 fn key_name(k: egui::Key) -> Option<&'static str> {
     use egui::Key::*;
     Some(match k {
@@ -1006,7 +1014,7 @@ impl Editor {
                     s.r = Ref::none();
                     s.plugin = None;
                 }
-                let alive = s.r.is_some() && doc.exists(s.r);
+                let alive = widget_alive(doc, s.r);
                 let enabled = alive && matches!(doc.prop(s.r, "Enabled"), Some(Variant::Bool(true)));
                 s.enabled = enabled;
                 s.want = enabled && at == front;
@@ -2294,7 +2302,7 @@ impl Editor {
                     // SAFETY: the context document stays put during this lookup.
                     let doc = unsafe { &*doc };
                     if let Some(s) = self.plugin_ui.slots.iter().find(|s| {
-                        s.at == at && s.key.starts_with(&prefix) && doc.exists(s.r)
+                        s.at == at && s.key.starts_with(&prefix) && widget_alive(doc, s.r)
                             && (str_prop(doc, s.r, "Title") == wname || str_prop(doc, s.r, "Name") == wname)
                     }) {
                         key = s.key.clone();
@@ -2754,6 +2762,26 @@ mod tests {
         let closing = log.iter().filter(|(_, t)| t.starts_with("[T] closing")).count();
         assert_eq!(closing, 1, "{log:#?}");
         assert!(!log.iter().any(|(_, t)| t.contains("attempt to index nil")), "{log:#?}");
+    }
+
+    /// Rojo's sync confirmation: the plugin destroys its enabled widget
+    /// (the × runs BindToClose → Abort → the Roact portal unmounts); the
+    /// widget is left parentless in the DataModel and must lose its panel.
+    #[test]
+    fn a_destroyed_widget_has_no_panel() {
+        let (mut h, mut doc) = host_with(
+            r#"
+            local w = plugin:CreateDockWidgetPluginGui("D", DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, true, false, 200, 200))
+            w:BindToClose(function() w:Destroy() end)
+            "#,
+        );
+        run(&mut h, &mut doc, 4);
+        let items = h.ui_items();
+        let w = items.iter().find(|u| matches!(&u.kind, UiKind::DockWidget { id, .. } if id == "D")).map(|u| u.r).unwrap();
+        assert!(widget_alive(&doc, w));
+        h.with_edit(&mut doc, |rt| W::close(rt, w));
+        run(&mut h, &mut doc, 2);
+        assert!(!widget_alive(&doc, w));
     }
 
     #[test]
