@@ -196,7 +196,7 @@ impl Updater {
                             ui.add_space(8.0);
                             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 26.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                let primary = |text: &str| egui::Button::new(RichText::new(text).color(egui::Color32::WHITE)).fill(theme::accent()).min_size(egui::vec2(84.0, 26.0));
+                                let primary = |text: &str| egui::Button::new(RichText::new(text).color(theme::text_on(theme::accent()))).fill(theme::accent()).min_size(egui::vec2(84.0, 26.0));
                                 let secondary = |text: &str| egui::Button::new(RichText::new(text).color(theme::text())).fill(egui::Color32::TRANSPARENT).min_size(egui::vec2(0.0, 26.0));
                                 match &stage {
                                     Stage::Available(r) => {

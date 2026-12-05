@@ -409,15 +409,15 @@ impl AssetManager {
             };
             ui.painter().rect_filled(imp_r, 4.0, imp_bg);
             if compact {
-                icon(ui.painter(), Rect::from_center_size(imp_r.center(), Vec2::splat(14.0)), "upload", Color32::WHITE);
+                icon(ui.painter(), Rect::from_center_size(imp_r.center(), Vec2::splat(14.0)), "upload", theme::text_on(imp_bg));
             } else {
-                icon(ui.painter(), Rect::from_min_size(imp_r.min + Vec2::new(7.0, 5.0), Vec2::splat(14.0)), "upload", Color32::WHITE);
+                icon(ui.painter(), Rect::from_min_size(imp_r.min + Vec2::new(7.0, 5.0), Vec2::splat(14.0)), "upload", theme::text_on(imp_bg));
                 ui.painter().text(
                     Pos2::new(imp_r.min.x + 25.0, imp_r.center().y),
                     Align2::LEFT_CENTER,
                     "Import",
                     medium(12.0),
-                    Color32::WHITE,
+                    theme::text_on(imp_bg),
                 );
             }
             if imp_resp.on_hover_text("Bulk import images, audio, models, or meshes").clicked() {
@@ -1088,7 +1088,7 @@ impl AssetManager {
         if entry.is_start_place {
             let sp_r = Rect::from_min_size(thumb_r.min + Vec2::new(4.0, 4.0), Vec2::new(40.0, 16.0));
             ui.painter().rect_filled(sp_r, 3.0, theme::accent());
-            ui.painter().text(sp_r.center(), Align2::CENTER_CENTER, "Start", bold(10.0), Color32::WHITE);
+            ui.painter().text(sp_r.center(), Align2::CENTER_CENTER, "Start", bold(10.0), theme::text_on(theme::accent()));
         }
 
         // Audio hover Play/Stop button.
@@ -1964,11 +1964,11 @@ fn draw_chip(ui: &mut egui::Ui, label: &str) -> egui::Response {
 }
 
 fn primary_btn(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(label.to_string(), medium(12.0), Color32::WHITE);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), medium(12.0), Color32::PLACEHOLDER);
     let (r, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + 20.0, 26.0), Sense::click());
     let bg = if resp.hovered() { Color32::from_rgb(70, 114, 255) } else { theme::accent() };
     ui.painter().rect_filled(r, 4.0, bg);
-    ui.painter().galley(r.center() - galley.size() * 0.5, galley, Color32::WHITE);
+    ui.painter().galley(r.center() - galley.size() * 0.5, galley, theme::text_on(bg));
     resp
 }
 

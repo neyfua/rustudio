@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use egui::{Align, Color32, Layout, RichText, ScrollArea, Stroke, TextEdit, Vec2, Window};
+use egui::{Align, Layout, RichText, ScrollArea, Stroke, TextEdit, Vec2, Window};
 
 use crate::anim_editor::constants::MAX_ANIMATION_LENGTH;
 use crate::anim_editor::history::add_waypoint;
@@ -592,7 +592,7 @@ pub fn show_edit_events_dialog(ctx: &egui::Context, state: &mut EditorState, the
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Change All").color(Color32::WHITE),
+                                        RichText::new("Change All").color(theme.accent_text),
                                     )
                                     .fill(theme.accent),
                                 )
@@ -633,7 +633,7 @@ pub fn show_edit_events_dialog(ctx: &egui::Context, state: &mut EditorState, the
                             }
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new("Yes").color(Color32::WHITE))
+                                    egui::Button::new(RichText::new("Yes").color(theme.accent_text))
                                         .fill(theme.accent),
                                 )
                                 .clicked()
@@ -651,7 +651,7 @@ pub fn show_edit_events_dialog(ctx: &egui::Context, state: &mut EditorState, the
                 if ui
                     .add_sized(
                         Vec2::new(100.0, 25.0),
-                        egui::Button::new(RichText::new("Save").color(Color32::WHITE))
+                        egui::Button::new(RichText::new("Save").color(theme.accent_text))
                             .fill(theme.accent),
                     )
                     .clicked()

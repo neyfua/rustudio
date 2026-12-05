@@ -651,7 +651,7 @@ fn toggle_chip(ui: &mut egui::Ui, label: &str, active: &mut bool, tip: &str) -> 
         Align2::CENTER_CENTER,
         label,
         font,
-        if *active { Color32::WHITE } else { theme::text_dim() },
+        if *active { theme::text_on(theme::accent()) } else { theme::text_dim() },
     );
     let clicked = resp.on_hover_text(tip).clicked();
     if clicked {

@@ -1167,7 +1167,7 @@ impl Editor {
                         theme::panel_alt()
                     };
                     let save_fg = if save_enabled {
-                        Color32::WHITE
+                        theme::text_on(save_fill)
                     } else {
                         theme::text_dim()
                     };
@@ -1258,7 +1258,7 @@ impl Editor {
             ui.add_space(16.0);
             if ui
                 .add(
-                    egui::Button::new(RichText::new(button_label).size(13.0).color(Color32::WHITE))
+                    egui::Button::new(RichText::new(button_label).size(13.0).color(theme::text_on(theme::accent())))
                         .fill(theme::accent())
                         .min_size(Vec2::new(140.0, 32.0)),
                 )

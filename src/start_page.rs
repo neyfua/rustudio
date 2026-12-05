@@ -1103,7 +1103,7 @@ impl Editor {
         let big = |ui: &mut egui::Ui, text: &str, fill: Color32| {
             ui.add_sized(
                 [w, btn_h],
-                egui::Button::new(RichText::new(text).color(Color32::WHITE).strong())
+                egui::Button::new(RichText::new(text).color(theme::text_on(fill)).strong())
                     .fill(fill)
                     .corner_radius(CornerRadius::same(6)),
             )
@@ -1197,7 +1197,7 @@ impl Editor {
             if ui
                 .add_sized(
                     [btn_w, btn_h],
-                    egui::Button::new(RichText::new("+ New").color(Color32::WHITE).strong())
+                    egui::Button::new(RichText::new("+ New").color(theme::text_on(theme::accent())).strong())
                         .fill(theme::accent())
                         .corner_radius(CornerRadius::same(8)),
                 )
@@ -2261,7 +2261,7 @@ fn add_card(ui: &mut egui::Ui, cs: CardSize) -> egui::Response {
     dashed_rect(&p, r.shrink(1.0), if hov { theme::select() } else { theme::divider() });
     let c = Pos2::new(r.center().x, r.min.y + cs.thumb_h / 2.0 + 4.0);
     p.circle_filled(c, 22.0, if hov { theme::accent() } else { theme::panel_alt() });
-    let col = if hov { Color32::WHITE } else { theme::text() };
+    let col = if hov { theme::text_on(theme::accent()) } else { theme::text() };
     p.line_segment([c - Vec2::new(8.0, 0.0), c + Vec2::new(8.0, 0.0)], Stroke::new(2.0, col));
     p.line_segment([c - Vec2::new(0.0, 8.0), c + Vec2::new(0.0, 8.0)], Stroke::new(2.0, col));
     let tr = Rect::from_min_size(r.min, Vec2::new(r.width(), cs.thumb_h));

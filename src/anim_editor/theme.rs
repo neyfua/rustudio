@@ -186,7 +186,7 @@ impl AceTheme {
             dimmed_text: dimmed,
             bright_text,
             accent,
-            accent_text: ui::selection_text(),
+            accent_text: ui::text_on(accent),
             selection_box_fill: Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 51),
             selection_box_border: accent,
 
@@ -207,7 +207,7 @@ impl AceTheme {
 
             scrubber: accent,
             scale_controls_main: accent,
-            scale_controls_text: ui::selection_text(),
+            scale_controls_text: ui::text_on(accent),
 
             scrollbar_bg: ui::panel(),
             scrollbar_control: ui::panel_alt(), // #2c2d33 (44, 45, 51)
@@ -330,7 +330,7 @@ impl AceTheme {
             dimmed_text: dimmed,
             bright_text,
             accent,
-            accent_text: ui::selection_text(),
+            accent_text: ui::text_on(accent),
             selection_box_fill: Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 51),
             selection_box_border: accent,
 
@@ -351,7 +351,7 @@ impl AceTheme {
 
             scrubber: accent,
             scale_controls_main: accent,
-            scale_controls_text: ui::selection_text(),
+            scale_controls_text: ui::text_on(accent),
 
             scrollbar_bg: ui::bg(),
             scrollbar_control: ui::panel_alt(),

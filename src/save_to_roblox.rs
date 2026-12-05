@@ -375,7 +375,7 @@ impl SaveToRobloxDialog {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("Close").color(Color32::WHITE))
+                                egui::Button::new(RichText::new("Close").color(rustudio_engine::theme::text_on(accent)))
                                     .fill(accent)
                                     .min_size(Vec2::new(88.0, 26.0)),
                             )
@@ -632,7 +632,7 @@ impl SaveToRobloxDialog {
                     if ui
                         .add_enabled(
                             can_submit,
-                            egui::Button::new(RichText::new(submit_label).color(Color32::WHITE))
+                            egui::Button::new(RichText::new(submit_label).color(rustudio_engine::theme::text_on(accent)))
                                 .fill(accent)
                                 .min_size(Vec2::new(96.0, 26.0)),
                         )

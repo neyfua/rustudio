@@ -1177,7 +1177,7 @@ fn pill_button(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Response {
         theme::panel_alt()
     };
     let fg = if active {
-        theme::selection_text()
+        theme::text_on(bg)
     } else {
         theme::text()
     };

@@ -1313,7 +1313,7 @@ impl Editor {
         }
         let (label, enabled) = self.main_button(&a, kind);
         let bw = (f.available_width() - 8.0).max(60.0);
-        let b = f.add_enabled(enabled, egui::Button::new(egui::RichText::new(label).font(bold(13.0)).color(Color32::WHITE)).fill(theme::accent()).min_size(Vec2::new(bw, 30.0)));
+        let b = f.add_enabled(enabled, egui::Button::new(egui::RichText::new(label).font(bold(13.0)).color(theme::text_on(theme::accent()))).fill(theme::accent()).min_size(Vec2::new(bw, 30.0)));
         if b.clicked() {
             cmds.push(Cmd::Insert(id));
         }
@@ -1394,7 +1394,7 @@ impl Editor {
                 let pr = Rect::from_center_size(r.center(), Vec2::splat(56.0));
                 let pb = ui.interact(pr, ui.id().with(("tbbigplay", id)), Sense::click());
                 ui.painter().circle_filled(pr.center(), 28.0, if pb.hovered() { theme::accent() } else { Color32::from_black_alpha(170) });
-                icon(ui.painter(), pr.shrink(14.0), if self.toolbox.player.loading == Some(id) { "dots" } else if playing { "player-pause-filled" } else { "player-play-filled" }, Color32::WHITE);
+                icon(ui.painter(), pr.shrink(14.0), if self.toolbox.player.loading == Some(id) { "dots" } else if playing { "player-pause-filled" } else { "player-play-filled" }, if pb.hovered() { theme::text_on(theme::accent()) } else { Color32::WHITE });
                 if pb.clicked() {
                     cmds.push(if playing { Cmd::Pause(id) } else { Cmd::Play(id) });
                 }
@@ -1675,7 +1675,7 @@ impl Editor {
                     ui.add(egui::TextEdit::singleline(&mut self.toolbox.ui.creator_text).hint_text("Search by Creator").desired_width(f32::INFINITY));
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Button::new(egui::RichText::new("Search").color(Color32::WHITE)).fill(theme::accent())).clicked() {
+                            if ui.add(egui::Button::new(egui::RichText::new("Search").color(theme::text_on(theme::accent()))).fill(theme::accent())).clicked() {
                                 f.creator_name = self.toolbox.ui.creator_text.trim().to_string();
                                 f.creators = CreatorFilter::All;
                             }
@@ -1710,7 +1710,7 @@ impl Editor {
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new(egui::RichText::new("Reset filters").color(Color32::WHITE)).fill(theme::accent())).clicked() {
+                        if ui.add(egui::Button::new(egui::RichText::new("Reset filters").color(theme::text_on(theme::accent()))).fill(theme::accent())).clicked() {
                             f = super::api::Filters::default();
                             self.toolbox.ui.creator_text.clear();
                         }
@@ -1793,7 +1793,7 @@ impl Editor {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 for (label, yes, starter) in buttons {
-                    let b = if yes && !starter { egui::Button::new(egui::RichText::new(label).color(Color32::WHITE)).fill(theme::accent()) } else { egui::Button::new(label) };
+                    let b = if yes && !starter { egui::Button::new(egui::RichText::new(label).color(theme::text_on(theme::accent()))).fill(theme::accent()) } else { egui::Button::new(label) };
                     let resp = ui.add(b);
                     self.toolbox.ui.ask_buttons.push((label.to_string(), resp.rect));
                     if resp.clicked() {
@@ -1931,7 +1931,7 @@ fn signed_out(ui: &mut egui::Ui, cmds: &mut Vec<Cmd>) {
         ui.label(egui::RichText::new("Sign in to use the Toolbox").font(bold(14.0)).color(theme::text()));
         ui.add(egui::Label::new(egui::RichText::new("Browse the Creator Store, your inventory and your creations after you sign in to Roblox.").size(12.5).color(theme::text_dim())).wrap());
         ui.add_space(8.0);
-        if ui.add(egui::Button::new(egui::RichText::new("Sign In").color(Color32::WHITE)).fill(theme::accent())).clicked() {
+        if ui.add(egui::Button::new(egui::RichText::new("Sign In").color(theme::text_on(theme::accent()))).fill(theme::accent())).clicked() {
             cmds.push(Cmd::SignIn);
         }
     });

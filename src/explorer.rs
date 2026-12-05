@@ -368,7 +368,7 @@ impl Editor {
                 );
                 let (ok_r, ok_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
                 ui.painter().rect_filled(ok_r, 5.0, theme::accent());
-                rustudio_engine::ti::paint(ui.painter(), ok_r.shrink(4.0), "check", Color32::WHITE);
+                rustudio_engine::ti::paint(ui.painter(), ok_r.shrink(4.0), "check", theme::text_on(theme::accent()));
                 let (no_r, no_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
                 ui.painter().rect_filled(no_r, 5.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22));
                 rustudio_engine::ti::paint(ui.painter(), no_r.shrink(4.0), "x", theme::text());

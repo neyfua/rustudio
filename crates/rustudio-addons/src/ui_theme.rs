@@ -124,6 +124,7 @@ pub struct UiTheme {
     pub error: Rgba,
     pub success: Rgba,
     pub selection_text: Rgba,
+    pub on_accent: Rgba,
     pub device_bar_bg: Rgba,
     pub device_pill_bg: Rgba,
     pub device_pill_open_bg: Rgba,
@@ -168,6 +169,7 @@ impl UiTheme {
             error: Rgba::rgb(240, 96, 86),
             success: Rgba::rgb(78, 201, 120),
             selection_text: Rgba::rgb(255, 255, 255),
+            on_accent: Rgba::rgb(255, 255, 255),
             device_bar_bg: Rgba::rgb(19, 18, 21),
             device_pill_bg: Rgba::rgb(40, 42, 47),
             device_pill_open_bg: Rgba::rgb(237, 238, 241),
@@ -211,6 +213,7 @@ impl UiTheme {
             error: Rgba::rgb(204, 43, 43),
             success: Rgba::rgb(29, 138, 70),
             selection_text: Rgba::rgb(255, 255, 255),
+            on_accent: Rgba::rgb(255, 255, 255),
             device_bar_bg: Rgba::rgb(228, 230, 235),
             device_pill_bg: Rgba::rgb(213, 216, 224),
             device_pill_open_bg: Rgba::rgb(255, 255, 255),
@@ -288,6 +291,7 @@ impl UiTheme {
         apply_color("error", &c.error, &mut theme.error);
         apply_color("success", &c.success, &mut theme.success);
         apply_color("selection_text", &c.selection_text, &mut theme.selection_text);
+        apply_color("on_accent", &c.on_accent, &mut theme.on_accent);
         apply_color("device_bar_bg", &c.device_bar_bg, &mut theme.device_bar_bg);
         apply_color("device_pill_bg", &c.device_pill_bg, &mut theme.device_pill_bg);
         apply_color(
@@ -422,6 +426,7 @@ struct RawColors {
     error: Option<String>,
     success: Option<String>,
     selection_text: Option<String>,
+    on_accent: Option<String>,
     device_bar_bg: Option<String>,
     device_pill_bg: Option<String>,
     device_pill_open_bg: Option<String>,

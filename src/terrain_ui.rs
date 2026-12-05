@@ -369,7 +369,7 @@ pub fn primary(ui: &mut Ui, text: &str, enabled: bool) -> bool {
         let (r, resp) = ui.allocate_exact_size(vec2(w, 32.0), if enabled { Sense::click() } else { Sense::hover() });
         let p = ui.painter();
         let (bg, fg) = if enabled {
-            (if resp.hovered() { Color32::from_rgb(78, 117, 255) } else { theme::accent() }, Color32::WHITE)
+            { let bg = if resp.hovered() { Color32::from_rgb(78, 117, 255) } else { theme::accent() }; (bg, theme::text_on(bg)) }
         } else {
             (selected(), theme::text_dim())
         };

@@ -308,7 +308,7 @@ pub fn drafts_panel_ui(
                     let commit_btn = egui::Button::new(
                         RichText::new(format!("Commit All ({})", committable.len()))
                             .size(11.5)
-                            .color(if can_commit_all { Color32::WHITE } else { theme::text_dim() }),
+                            .color(if can_commit_all { theme::text_on(theme::accent()) } else { theme::text_dim() }),
                     )
                     .fill(if can_commit_all { theme::accent() } else { theme::panel() })
                     .corner_radius(4.0);

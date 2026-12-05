@@ -1369,6 +1369,7 @@ pub fn to_engine_palette(t: &UiTheme) -> UiThemePalette {
         error: rgba_to_color32(t.error),
         success: rgba_to_color32(t.success),
         selection_text: rgba_to_color32(t.selection_text),
+        on_accent: rgba_to_color32(t.on_accent),
         device_bar_bg: rgba_to_color32(t.device_bar_bg),
         device_pill_bg: rgba_to_color32(t.device_pill_bg),
         device_pill_open_bg: rgba_to_color32(t.device_pill_open_bg),

@@ -3595,7 +3595,7 @@ impl Editor {
                                     egui::Button::new(
                                         egui::RichText::new(label)
                                             .size(11.5)
-                                            .color(egui::Color32::WHITE),
+                                            .color(rustudio_engine::theme::text_on(rustudio_engine::theme::accent())),
                                     )
                                     .fill(rustudio_engine::theme::accent()),
                                 )

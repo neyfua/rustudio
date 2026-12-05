@@ -177,7 +177,7 @@ impl Editor {
                             .color(text_muted()),
                     );
                     ui.add_space(14.0);
-                    if pill_button(ui, "Sign in to Roblox", theme::accent(), Color32::WHITE).clicked() {
+                    if pill_button(ui, "Sign in to Roblox", theme::accent(), theme::text_on(theme::accent())).clicked() {
                         self.game.account.open = true;
                     }
                     ui.add_space(8.0);
@@ -282,7 +282,7 @@ impl Editor {
                                     && !self.assistant.is_busy()
                                 {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if pill_button(ui, "Implement", theme::accent(), Color32::WHITE)
+                                        if pill_button(ui, "Implement", theme::accent(), theme::text_on(theme::accent()))
                                             .clicked()
                                         {
                                             switch_to_agent_and_implement = true;
@@ -483,7 +483,7 @@ impl Editor {
                                                                 pill_bg()
                                                             };
                                                             let fg = if sel {
-                                                                Color32::WHITE
+                                                                theme::text_on(bg)
                                                             } else {
                                                                 theme::text()
                                                             };
@@ -507,7 +507,7 @@ impl Editor {
                                                 ui,
                                                 "Submit",
                                                 theme::accent(),
-                                                Color32::WHITE,
+                                                theme::text_on(theme::accent()),
                                             )
                                             .clicked()
                                             {
@@ -2017,7 +2017,7 @@ fn render_tool_row(ui: &mut egui::Ui, tc: &mut ToolCallRecord) -> Option<(bool, 
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if pill_button(ui, "Allow", theme::accent(), Color32::WHITE).clicked() {
+                    if pill_button(ui, "Allow", theme::accent(), theme::text_on(theme::accent())).clicked() {
                         decision = Some((true, false));
                     }
                     if pill_button(ui, "Always allow", pill_bg(), theme::text()).clicked() {

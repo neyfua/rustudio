@@ -2,7 +2,7 @@
 //! the network and performance popovers (shown greyed: Rustudio simulates
 //! neither) and the touch controls' help.
 
-use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke};
+use egui::{pos2, vec2, Align2, CornerRadius, FontId, Rect, RichText, Sense, Stroke};
 use rustudio_core::devices::{self, DeviceRef, FormButton};
 use rustudio_core::mech;
 use rustudio_engine::theme;
@@ -142,7 +142,7 @@ fn devices_menu(ui: &mut egui::Ui, sim: &DeviceSim, max_height: f32, mobile: boo
                 } else {
                     theme::device_pill_bg()
                 };
-                let fg = if active { Color32::WHITE } else { theme::text() };
+                let fg = if active { theme::text_on(bg) } else { theme::text() };
                 ui.painter().rect_filled(r, CornerRadius::same(7), bg);
                 let icon_r = Rect::from_center_size(pos2(r.min.x + 12.0, r.center().y), vec2(13.0, 13.0));
                 rustudio_engine::ti::paint(ui.painter(), icon_r, form_icon(b), fg);
@@ -215,7 +215,7 @@ fn devices_menu(ui: &mut egui::Ui, sim: &DeviceSim, max_height: f32, mobile: boo
                 } else {
                     theme::device_pill_bg()
                 };
-                let fg = if active { Color32::WHITE } else { theme::text() };
+                let fg = if active { theme::text_on(bg) } else { theme::text() };
                 ui.painter().rect_filled(r, CornerRadius::same(6), bg);
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(11.5), fg);
                 if resp.clicked() && !active {

@@ -87,7 +87,7 @@ fn letter(kind: &str) -> (&'static str, Color32) {
 
 /// A small filled button (the one action that matters).
 fn accent_button(ui: &mut egui::Ui, text: &str, fill: Color32) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(fill))
+    ui.add(egui::Button::new(RichText::new(text).color(theme::text_on(fill))).fill(fill))
 }
 
 /// The instance's own name from a dotted path.
@@ -273,7 +273,7 @@ impl Editor {
                     Some(p) => format!("Attach {}", project_label(&p)),
                     None => "Attach…".into(),
                 };
-                let r = ui.add_enabled(blocked.is_none(), egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(theme::accent()));
+                let r = ui.add_enabled(blocked.is_none(), egui::Button::new(RichText::new(label).color(theme::text_on(theme::accent()))).fill(theme::accent()));
                 r.on_disabled_hover_text(blocked.map(|b| format!("Can't attach now: {b}")).unwrap_or_default()).clicked()
             }
             Action::Apply => {

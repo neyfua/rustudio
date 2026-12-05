@@ -1035,7 +1035,7 @@ impl Picker {
 fn footer_button(label: &str, primary: bool) -> Button<'_> {
     let text = RichText::new(label).size(14.0);
     let button = if primary {
-        Button::new(text.color(Color32::WHITE)).fill(theme::accent())
+        Button::new(text.color(theme::text_on(theme::accent()))).fill(theme::accent())
     } else {
         Button::new(text.color(theme::text()))
     };

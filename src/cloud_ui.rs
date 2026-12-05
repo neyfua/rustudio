@@ -1705,7 +1705,7 @@ impl Editor {
                             if ui
                                 .add_enabled(
                                     !committing,
-                                    egui::Button::new(egui::RichText::new(label).size(11.5).color(egui::Color32::WHITE))
+                                    egui::Button::new(egui::RichText::new(label).size(11.5).color(theme::text_on(theme::accent())))
                                         .fill(theme::accent()),
                                 )
                                 .clicked()

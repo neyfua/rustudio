@@ -732,7 +732,7 @@ impl DebugReportDialog {
 
             ui.horizontal_wrapped(|ui| {
                 let send_btn = egui::Button::new(
-                    RichText::new(if sending { "Sending…" } else { "Send Report" }).strong().color(Color32::WHITE),
+                    RichText::new(if sending { "Sending…" } else { "Send Report" }).strong().color(theme::text_on(theme::accent())),
                 )
                 .fill(theme::accent());
                 if ui.add_enabled(!sending, send_btn).clicked() {

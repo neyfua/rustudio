@@ -2525,7 +2525,7 @@ impl Editor {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Open Collaborate…").color(Color32::WHITE),
+                                        RichText::new("Open Collaborate…").color(theme::text_on(theme::accent())),
                                     )
                                     .fill(theme::accent()),
                                 )
@@ -3566,7 +3566,7 @@ impl Editor {
                 ui.horizontal(|ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Discard").strong().color(Color32::WHITE))
+                            egui::Button::new(RichText::new("Discard").strong().color(theme::text_on(theme::error())))
                                 .fill(theme::error())
                                 .corner_radius(CornerRadius::same(4)),
                         )

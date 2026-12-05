@@ -245,7 +245,7 @@ fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, value: &mut T, options: &[(
             egui::Align2::CENTER_CENTER,
             *label,
             font.clone(),
-            if on { Color32::WHITE } else { theme::text() },
+            if on { theme::text_on(theme::accent()) } else { theme::text() },
         );
         if resp.clicked() && !on {
             *value = *v;

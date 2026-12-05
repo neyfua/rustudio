@@ -53,6 +53,9 @@ pub mod defaults {
     pub const ERROR: Color32 = Color32::from_rgb(240, 96, 86);
     pub const SUCCESS: Color32 = Color32::from_rgb(78, 201, 120);
     pub const SELECTION_TEXT: Color32 = Color32::from_rgb(255, 255, 255);
+    /// Text and icons drawn on bright accent-colored fills (accent, select,
+    /// warn, error, success); [`text_on`] picks it over white when it reads better.
+    pub const ON_ACCENT: Color32 = Color32::from_rgb(255, 255, 255);
 
     pub const CORNER_RADIUS_WINDOW: u8 = 3;
     pub const CORNER_RADIUS_WIDGET: u8 = 2;
@@ -93,6 +96,7 @@ pub struct UiThemePalette {
     pub error: Color32,
     pub success: Color32,
     pub selection_text: Color32,
+    pub on_accent: Color32,
     pub device_bar_bg: Color32,
     pub device_pill_bg: Color32,
     pub device_pill_open_bg: Color32,
@@ -133,6 +137,7 @@ impl UiThemePalette {
             error: defaults::ERROR,
             success: defaults::SUCCESS,
             selection_text: defaults::SELECTION_TEXT,
+            on_accent: defaults::ON_ACCENT,
             device_bar_bg: defaults::DEVICE_BAR_BG,
             device_pill_bg: defaults::DEVICE_PILL_BG,
             device_pill_open_bg: defaults::DEVICE_PILL_OPEN_BG,
@@ -200,6 +205,7 @@ static SLOT_WARN: AtomicU32 = AtomicU32::new(pack(defaults::WARN));
 static SLOT_ERROR: AtomicU32 = AtomicU32::new(pack(defaults::ERROR));
 static SLOT_SUCCESS: AtomicU32 = AtomicU32::new(pack(defaults::SUCCESS));
 static SLOT_SELECTION_TEXT: AtomicU32 = AtomicU32::new(pack(defaults::SELECTION_TEXT));
+static SLOT_ON_ACCENT: AtomicU32 = AtomicU32::new(pack(defaults::ON_ACCENT));
 static SLOT_DEVICE_BAR_BG: AtomicU32 = AtomicU32::new(pack(defaults::DEVICE_BAR_BG));
 static SLOT_DEVICE_PILL_BG: AtomicU32 = AtomicU32::new(pack(defaults::DEVICE_PILL_BG));
 static SLOT_DEVICE_PILL_OPEN_BG: AtomicU32 = AtomicU32::new(pack(defaults::DEVICE_PILL_OPEN_BG));
@@ -295,6 +301,30 @@ pub fn selection_text() -> Color32 {
     load_color(&SLOT_SELECTION_TEXT)
 }
 #[inline]
+pub fn on_accent() -> Color32 {
+    load_color(&SLOT_ON_ACCENT)
+}
+
+/// Text/icon color for content drawn on a solid colored `fill` (accent
+/// buttons, toggled tools, warn/error/success badges): white or the theme's
+/// [`on_accent`], whichever contrasts more with `fill`.
+pub fn text_on(fill: Color32) -> Color32 {
+    let on = on_accent();
+    if contrast(on, fill) > contrast(Color32::WHITE, fill) { on } else { Color32::WHITE }
+}
+
+fn contrast(a: Color32, b: Color32) -> f32 {
+    fn lum(c: Color32) -> f32 {
+        let lin = |ch: u8| {
+            let s = ch as f32 / 255.0;
+            if s <= 0.039_28 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    }
+    let (la, lb) = (lum(a), lum(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+#[inline]
 pub fn device_bar_bg() -> Color32 {
     load_color(&SLOT_DEVICE_BAR_BG)
 }
@@ -370,6 +400,7 @@ pub fn palette() -> UiThemePalette {
         error: error(),
         success: success(),
         selection_text: selection_text(),
+        on_accent: on_accent(),
         device_bar_bg: device_bar_bg(),
         device_pill_bg: device_pill_bg(),
         device_pill_open_bg: device_pill_open_bg(),
@@ -421,6 +452,7 @@ pub fn set_palette(p: &UiThemePalette) -> u64 {
     store_color(&SLOT_ERROR, p.error);
     store_color(&SLOT_SUCCESS, p.success);
     store_color(&SLOT_SELECTION_TEXT, p.selection_text);
+    store_color(&SLOT_ON_ACCENT, p.on_accent);
     store_color(&SLOT_DEVICE_BAR_BG, p.device_bar_bg);
     store_color(&SLOT_DEVICE_PILL_BG, p.device_pill_bg);
     store_color(&SLOT_DEVICE_PILL_OPEN_BG, p.device_pill_open_bg);

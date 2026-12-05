@@ -1566,7 +1566,7 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, enabled: bool) -> (Rect, bool
         rect.min.x + radius
     };
     let knob_col = if *on {
-        theme::selection_text()
+        theme::text_on(track_bg)
     } else {
         theme::text_dim()
     };

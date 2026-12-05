@@ -201,7 +201,7 @@ impl crate::app::Editor {
                         egui::Button::new(
                             egui::RichText::new("Reconnect")
                                 .size(11.0)
-                                .color(egui::Color32::WHITE),
+                                .color(theme::text_on(theme::accent())),
                         )
                         .fill(theme::accent())
                         .corner_radius(3.0),
