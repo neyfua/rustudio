@@ -6,6 +6,7 @@ pub const HIGH_CONTRAST_THEME_ID: &str = "rustudio.high-contrast";
 pub const RETRO_2013_ADDON_ID: &str = "rustudio.retro-2013";
 pub const CATPPUCCIN_MOCHA_ADDON_ID: &str = "rustudio.catppuccin-mocha";
 pub const ONE_DARK_ADDON_ID: &str = "rustudio.one-dark";
+pub const ROSE_PINE_ADDON_ID: &str = "rustudio.rose-pine";
 pub const MONOKAI_ADDON_ID: &str = "rustudio.monokai";
 pub const LUAU_SNIPPETS_ADDON_ID: &str = "rustudio.luau-snippets";
 pub const VSCODE_KEYMAP_ADDON_ID: &str = "rustudio.vscode-keymap";
@@ -110,6 +111,20 @@ pub const BUILTIN_ADDONS: &[BuiltinAddon] = &[
             (
                 "themes/one-dark-script.toml",
                 include_bytes!("../builtins/one-dark/themes/one-dark-script.toml"),
+            ),
+        ],
+        default_enabled: true,
+    },
+    BuiltinAddon {
+        manifest_toml: include_str!("../builtins/rose-pine/addon.toml"),
+        files: &[
+            (
+                "themes/rose-pine-ui.toml",
+                include_bytes!("../builtins/rose-pine/themes/rose-pine-ui.toml"),
+            ),
+            (
+                "themes/rose-pine-script.toml",
+                include_bytes!("../builtins/rose-pine/themes/rose-pine-script.toml"),
             ),
         ],
         default_enabled: true,
@@ -311,6 +326,7 @@ mod tests {
             RETRO_2013_ADDON_ID,
             CATPPUCCIN_MOCHA_ADDON_ID,
             ONE_DARK_ADDON_ID,
+            ROSE_PINE_ADDON_ID,
             MONOKAI_ADDON_ID,
         ] {
             let addon = reg
@@ -347,6 +363,13 @@ mod tests {
         assert_eq!(one_dark_ui.panel_alt, Rgba::rgb(0x2c, 0x31, 0x3a));
         assert_eq!(one_dark_ui.accent, Rgba::rgb(0x61, 0xaf, 0xef));
         assert_eq!(one_dark_ui.text, Rgba::rgb(0xab, 0xb2, 0xbf));
+
+        let rose_pine_ui = &reg.find_ui_theme(ROSE_PINE_ADDON_ID).unwrap().theme;
+        assert_eq!(rose_pine_ui.appearance, Appearance::Dark);
+        assert_eq!(rose_pine_ui.bg, Rgba::rgb(0x19, 0x17, 0x24));
+        assert_eq!(rose_pine_ui.text, Rgba::rgb(0xe0, 0xde, 0xf4));
+        assert_eq!(rose_pine_ui.accent, Rgba::rgb(0xeb, 0xbc, 0xba));
+        assert!(reg.find_script_theme(ROSE_PINE_ADDON_ID).is_some());
 
         // Monokai contributes a script syntax theme only.
         assert!(reg.find_ui_theme(MONOKAI_ADDON_ID).is_none());
