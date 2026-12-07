@@ -1758,6 +1758,66 @@ const MAX_BATCH_RESOLVE: usize = 64;
 #[cfg(not(target_arch = "wasm32"))]
 const BATCH_COALESCE_WINDOW: Duration = Duration::from_millis(8);
 
+/// How long batch resolution stays off after the batch endpoint answers 429.
+/// Asset delivery's `POST /v2/assets/batch` can refuse a caller outright
+/// (`x-ratelimit-limit: 0`, measured 2026-12-07 for anonymous requests, and
+/// a signed-in session got only 429s for 30+ minutes): asking again every
+/// few seconds only keeps every download paused, while the single-asset
+/// endpoints still answer.
+#[cfg(not(target_arch = "wasm32"))]
+const BATCH_COOLDOWN: Duration = Duration::from_secs(600);
+
+/// Whether batch resolution is worth trying: closed for [`BATCH_COOLDOWN`]
+/// after the endpoint rate-limits, so downloads go one by one meanwhile.
+#[cfg(not(target_arch = "wasm32"))]
+struct BatchGate(Mutex<Option<Instant>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BatchGate {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn open(&self) -> bool {
+        let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.is_none_or(|until| Instant::now() >= until)
+    }
+
+    fn close(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + BATCH_COOLDOWN);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static AUTH_BATCH_GATE: BatchGate = BatchGate::new();
+#[cfg(not(target_arch = "wasm32"))]
+static PUBLIC_BATCH_GATE: BatchGate = BatchGate::new();
+
+/// Resolves `a` through `batcher` while `gate` is open. `Ok(Some)` is a CDN
+/// location; `Ok(None)` means fall back to single-asset delivery (batching
+/// rate-limited, a server error, or an unexpected answer); a refusal
+/// (private, deleted, moderated) is final.
+#[cfg(not(target_arch = "wasm32"))]
+fn batch_location(
+    gate: &BatchGate,
+    batcher: &LocationBatcher,
+    a: AssetRef,
+    fetch_batch: impl FnMut(&[(u64, Option<u64>)]) -> Result<Vec<Result<String, AssetDownloadError>>, AssetDownloadError>,
+) -> Result<Option<String>, AssetDownloadError> {
+    if !gate.open() {
+        return Ok(None);
+    }
+    match batcher.resolve(a, fetch_batch) {
+        Ok(loc) => Ok(Some(loc)),
+        Err(e @ AssetDownloadError::Refused(_)) => Err(e),
+        Err(AssetDownloadError::Transient { status: 429, .. }) => {
+            gate.close();
+            Ok(None)
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 type BatchSlot = Arc<(Mutex<Option<Result<String, AssetDownloadError>>>, Condvar)>;
 
@@ -1883,7 +1943,11 @@ impl LocationBatcher {
                 guard.in_flight = batch;
                 let keys: Vec<(u64, Option<u64>)> =
                     guard.in_flight.iter().map(|it| (it.asset.id, it.asset.version)).collect();
-                let resolved = ASSET_DOWNLOADS.retry_typed(|| fetch_batch(&keys));
+                // One try: on a 429 or a server error every item falls back to
+                // single-asset delivery (`batch_location`), which has its own
+                // retries. Retrying here would pause every download in the
+                // shared limiter for the batch endpoint's sake.
+                let resolved = fetch_batch(&keys);
                 let items = std::mem::take(&mut guard.in_flight);
                 match resolved {
                     Ok(results) => {
@@ -1939,29 +2003,25 @@ static AUTH_BATCHER: LazyLock<LocationBatcher> = LazyLock::new(LocationBatcher::
 static PUBLIC_BATCHER: LazyLock<LocationBatcher> = LazyLock::new(LocationBatcher::new);
 
 /// Downloads one asset using coalesced `POST /v2/assets/batch` URL resolution
-/// + parallel CDN download, falling back to single-asset delivery on unexpected
-/// batch errors.
+/// + parallel CDN download, falling back to single-asset delivery when the
+/// batch endpoint is rate-limited or answers unexpectedly.
 #[cfg(not(target_arch = "wasm32"))]
 fn download_with_session_batched(
     d: &rustudio_account::Session,
     a: AssetRef,
 ) -> DownloadResult {
-    match AUTH_BATCHER.resolve(a, |items| d.resolve_asset_batch(items)) {
-        Ok(loc) => ASSET_DOWNLOADS.retry(|| d.download_asset_location(a.id, &loc)),
-        Err(e @ (AssetDownloadError::Transient { .. } | AssetDownloadError::Refused(_))) => Err(e),
-        Err(AssetDownloadError::Other(_)) => {
-            ASSET_DOWNLOADS.retry(|| d.download_asset_typed(a.id, a.version))
-        }
+    match batch_location(&AUTH_BATCH_GATE, &AUTH_BATCHER, a, |items| d.resolve_asset_batch(items))? {
+        Some(loc) => ASSET_DOWNLOADS.retry(|| d.download_asset_location(a.id, &loc)),
+        None => ASSET_DOWNLOADS.retry(|| d.download_asset_typed(a.id, a.version)),
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn download_public_batched(id: u64) -> DownloadResult {
     let a = AssetRef { id, version: None };
-    match PUBLIC_BATCHER.resolve(a, public_asset_batch) {
-        Ok(loc) => ASSET_DOWNLOADS.retry(|| public_download_location(id, &loc)),
-        Err(e @ (AssetDownloadError::Transient { .. } | AssetDownloadError::Refused(_))) => Err(e),
-        Err(AssetDownloadError::Other(_)) => ASSET_DOWNLOADS.retry(|| public_asset_typed(id)),
+    match batch_location(&PUBLIC_BATCH_GATE, &PUBLIC_BATCHER, a, public_asset_batch)? {
+        Some(loc) => ASSET_DOWNLOADS.retry(|| public_download_location(id, &loc)),
+        None => ASSET_DOWNLOADS.retry(|| public_asset_typed(id)),
     }
 }
 
@@ -4763,6 +4823,58 @@ pub fn composite_over(under: Option<&Rgba>, over: Option<&Rgba>) -> Option<Rgba>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rate_limited_batch_falls_back_and_stays_off() {
+        let gate = BatchGate::new();
+        let batcher = LocationBatcher::new();
+        let a = AssetRef { id: 42, version: None };
+        let calls = std::cell::Cell::new(0);
+        let limited = |_: &[(u64, Option<u64>)]| {
+            calls.set(calls.get() + 1);
+            Err(AssetDownloadError::Transient {
+                status: 429,
+                retry_after: None,
+                error: rustudio_account::Error::new("asset 42: asset batch returned HTTP 429"),
+            })
+        };
+        // a 429 is a fall-back to single-asset delivery, not a failure
+        assert!(matches!(batch_location(&gate, &batcher, a, limited), Ok(None)));
+        assert_eq!(calls.get(), 1, "one batch POST, no retries pausing every download");
+        // and the endpoint is not asked again during the cooldown
+        assert!(matches!(batch_location(&gate, &batcher, a, limited), Ok(None)));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn batch_location_keeps_refusals_and_locations() {
+        let gate = BatchGate::new();
+        let batcher = LocationBatcher::new();
+        let a = AssetRef { id: 7, version: None };
+        let ok = batch_location(&gate, &batcher, a, |items: &[(u64, Option<u64>)]| {
+            Ok(items.iter().map(|_| Ok("https://cdn/7".to_string())).collect())
+        });
+        assert_eq!(ok.unwrap().as_deref(), Some("https://cdn/7"));
+        let refused = batch_location(&gate, &batcher, a, |items: &[(u64, Option<u64>)]| {
+            Ok(items
+                .iter()
+                .map(|_| Err(AssetDownloadError::Refused(rustudio_account::Error::new("private"))))
+                .collect())
+        });
+        assert!(matches!(refused, Err(AssetDownloadError::Refused(_))));
+        // a server error falls back without closing the gate
+        let flaky = batch_location(&gate, &batcher, a, |_: &[(u64, Option<u64>)]| {
+            Err(AssetDownloadError::Transient {
+                status: 503,
+                retry_after: None,
+                error: rustudio_account::Error::new("503"),
+            })
+        });
+        assert!(matches!(flaky, Ok(None)));
+        assert!(gate.open());
+    }
 
     fn texture_wrapper(uri: &str) -> Arc<Vec<u8>> {
         Arc::new(format!(r#"<roblox version="4"><Item class="Decal" referent="RBX0"><Properties><string name="Name">Decal</string><Content name="Texture"><url>{uri}</url></Content></Properties></Item></roblox>"#).into_bytes())
