@@ -17,7 +17,7 @@ use crate::icons;
 use rustudio_engine::theme;
 
 const ROW_H: f32 = 20.0;
-const MOBILE_ROW_H: f32 = 28.0;
+const MOBILE_ROW_H: f32 = 34.0;
 const INDENT: f32 = 14.0;
 
 #[inline]
@@ -56,6 +56,11 @@ pub struct ExplorerState {
     /// rows and dragging in the left third drag-selects without scrolling.
     pub multi_select: bool,
     drag_select: Option<DragSelect>,
+    /// Touch long-press tracking on an Explorer row: `(row, started, origin, fired)`.
+    long_press: Option<(Ref, Instant, Pos2, bool)>,
+    /// Suppresses the finger-lift click on the row that just opened its context menu
+    /// via touch long-press so lifting the finger doesn't immediately dismiss it.
+    suppress_click: Option<Ref>,
     pub filter: String,
     pub scroll_to: Option<Ref>,
     anchor: Option<Ref>,
@@ -67,6 +72,9 @@ pub struct ExplorerState {
     /// Row rects on screen last frame and their "+" buttons (the self-test).
     pub row_rects: Vec<(Ref, Rect)>,
     pub plus_rect: Option<(Ref, Rect)>,
+    /// Touch drag-handle rects on screen last frame so `ScrollArea` yields
+    /// vertical drags when the user grabs the grip to reparent an object.
+    grip_rects: Vec<(Ref, Rect)>,
     /// The Explorer has the keyboard (last click was in it): arrows move the selection.
     pub focused: bool,
     /// Drag hover: the row and when the pointer arrived (auto-expand).
@@ -298,6 +306,34 @@ fn flatten(doc: &Document, st: &ExplorerState) -> (Vec<(Ref, usize)>, HashSet<Re
 
 impl Editor {
     pub fn explorer_ui(&mut self, ui: &mut egui::Ui) {
+        let inspected = self
+            .game
+            .play
+            .as_ref()
+            .filter(|p| p.multi_window)
+            .and_then(|p| p.inspected_client)
+            .filter(|&idx| {
+                self.game
+                    .play
+                    .as_ref()
+                    .is_some_and(|p| idx < p.client_windows.len())
+            });
+        if let Some(idx) = inspected {
+            if let Some(p) = self.game.play.as_mut() {
+                std::mem::swap(&mut self.game.doc, &mut p.client_windows[idx].doc);
+            }
+        }
+        self.explorer_ui_inner(ui);
+        if let Some(idx) = inspected {
+            if let Some(p) = self.game.play.as_mut() {
+                if idx < p.client_windows.len() {
+                    std::mem::swap(&mut self.game.doc, &mut p.client_windows[idx].doc);
+                }
+            }
+        }
+    }
+
+    fn explorer_ui_inner(&mut self, ui: &mut egui::Ui) {
         let _p = rustudio_core::bench::scope("explorer_build");
         // The keyboard belongs to the Explorer after a click in it.
         let panel = ui.max_rect();
@@ -305,27 +341,119 @@ impl Editor {
             self.explorer.focused = panel.contains(p);
         }
         // During Play: which DataModel to inspect.
-        if let Some(showing) = self.game
+        if let Some((showing, client_count, viewed_client, multi_client, multi_window, inspected_client, client_names)) = self
+            .game
             .play
             .as_ref()
             .filter(|p| p.mode == rustudio_engine::runtime::RunMode::Play)
-            .map(|p| p.showing)
+            .map(|p| {
+                (
+                    p.showing,
+                    p.client_count,
+                    p.viewed_client,
+                    p.multi_client,
+                    p.multi_window,
+                    p.inspected_client,
+                    p.client_names.clone(),
+                )
+            })
         {
             use rustudio_engine::runtime::Side;
-            let mut pick = showing;
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("View").small().color(theme::text_dim()));
-                let r = ui
-                    .selectable_value(&mut pick, Side::Server, "Server")
-                    .on_hover_text("The server's DataModel: Scripts, ServerStorage, physics");
-                self.ui_rects.insert("view.server", r.rect);
-                let r = ui
-                    .selectable_value(&mut pick, Side::Client, "Client")
-                    .on_hover_text("The client's DataModel: what replicated, plus LocalScript changes");
-                self.ui_rects.insert("view.client", r.rect);
-            });
-            if pick != showing {
-                self.show_play_side(pick);
+            if multi_window || multi_client || client_count > 1 {
+                let selected_label = if multi_window {
+                    match inspected_client.filter(|&i| i < client_count) {
+                        Some(idx) => client_names
+                            .get(idx)
+                            .cloned()
+                            .unwrap_or_else(|| format!("Player{}", idx + 1)),
+                        None => "Server".to_string(),
+                    }
+                } else if showing == Side::Server {
+                    "Server".to_string()
+                } else {
+                    client_names
+                        .get(viewed_client)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Player{}", viewed_client + 1))
+                };
+                let mut pick_server = false;
+                let mut pick_client: Option<usize> = None;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("View").small().color(theme::text_dim()));
+                    let r = egui::ComboBox::from_id_salt("explorer_play_view_picker")
+                        .width(108.0)
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            let is_srv = if multi_window {
+                                inspected_client.is_none()
+                            } else {
+                                showing == Side::Server
+                            };
+                            if ui
+                                .selectable_label(is_srv, "Server")
+                                .on_hover_text("The server's DataModel: Scripts, ServerStorage, physics")
+                                .clicked()
+                                && !is_srv
+                            {
+                                pick_server = true;
+                            }
+                            for idx in 0..client_count {
+                                let label = client_names
+                                    .get(idx)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("Player{}", idx + 1));
+                                let active = if multi_window {
+                                    inspected_client == Some(idx)
+                                } else {
+                                    showing == Side::Client && viewed_client == idx
+                                };
+                                if ui
+                                    .selectable_label(active, &label)
+                                    .on_hover_text(format!("{label}'s client DataModel"))
+                                    .clicked()
+                                    && !active
+                                {
+                                    pick_client = Some(idx);
+                                }
+                            }
+                        })
+                        .response;
+                    self.ui_rects.insert("view.server", r.rect);
+                    self.ui_rects.insert("view.client", r.rect);
+                });
+                if pick_server {
+                    if multi_window {
+                        if let Some(p) = self.game.play.as_mut() {
+                            p.inspected_client = None;
+                        }
+                    } else {
+                        self.show_play_side(Side::Server);
+                    }
+                } else if let Some(idx) = pick_client {
+                    if multi_window {
+                        if let Some(p) = self.game.play.as_mut() {
+                            p.inspected_client = Some(idx);
+                        }
+                    } else {
+                        self.show_play_client(idx);
+                    }
+                }
+            } else {
+                let mut pick = showing;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("View").small().color(theme::text_dim()));
+                    let r = ui
+                        .selectable_value(&mut pick, Side::Server, "Server")
+                        .on_hover_text("The server's DataModel: Scripts, ServerStorage, physics");
+                    self.ui_rects.insert("view.server", r.rect);
+                    let r = ui
+                        .selectable_value(&mut pick, Side::Client, "Client")
+                        .on_hover_text("The client's DataModel: what replicated, plus LocalScript changes");
+                    self.ui_rects.insert("view.client", r.rect);
+                });
+                if pick != showing {
+                    self.show_play_side(pick);
+                }
             }
         }
         let mobile = rustudio_core::rustudio_settings::mobile_ui();
@@ -485,15 +613,22 @@ impl Editor {
         let list_rect = ui.available_rect_before_wrap();
         let left_third_x = list_rect.min.x + list_rect.width() / 3.0;
         let multi_on = mobile && self.explorer.multi_select && self.explorer.renaming.is_none();
-        let (ptr_down, ptr_origin, ptr_pos) = ui.input(|i| {
+        let (ptr_down, ptr_released, ptr_origin, ptr_pos) = ui.input(|i| {
             (
                 i.pointer.primary_down(),
+                i.pointer.any_released() || i.pointer.any_click(),
                 i.pointer.press_origin(),
                 i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
             )
         });
         if !multi_on || dragging {
             self.explorer.drag_select = None;
+        }
+        if !ptr_down || dragging || self.explorer.renaming.is_some() || self.explorer.drag_select.is_some() {
+            self.explorer.long_press = None;
+        }
+        if !ptr_down && !ptr_released {
+            self.explorer.suppress_click = None;
         }
         let pointer_in_left_third = multi_on
             && !dragging
@@ -503,16 +638,23 @@ impl Editor {
                     && o.x <= left_third_x
                     && ui.ctx().layer_id_at(o) == Some(ui.layer_id())
             });
+        let pointer_on_grip = mobile
+            && ptr_down
+            && ptr_origin.is_some_and(|o| {
+                self.explorer.grip_rects.iter().any(|(_, r)| r.expand(4.0).contains(o))
+                    && ui.ctx().layer_id_at(o) == Some(ui.layer_id())
+            });
         let mut scroll = egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt("explorer_scroll");
-        if pointer_in_left_third || self.explorer.drag_select.is_some() {
+        if pointer_in_left_third || self.explorer.drag_select.is_some() || pointer_on_grip || dragging {
             scroll = scroll.scroll_source(egui::scroll_area::ScrollSource {
                 scroll_bar: true,
                 drag: egui::scroll_area::DragScroll::Never,
                 mouse_wheel: true,
             });
         }
+        self.explorer.grip_rects.clear();
         let row_h = explorer_row_h();
         if let Some(target) = self.explorer.scroll_to.take() {
             if let Some(idx) = rows.iter().position(|(r, _)| *r == target) {
@@ -934,44 +1076,52 @@ impl Editor {
         let label = if name.is_empty() { format!("({class})") } else { name.clone() };
         let name_w = ui.fonts_mut(|f| f.layout_no_wrap(label, egui::FontId::proportional(13.0), theme::text()).size().x);
         let right_pad = if is_starter_gui { 28.0 } else { 10.0 };
+        let mut mob_more = None;
         let mut mob_rename = None;
         let mut mob_delete = None;
         let mut mob_drag = None;
         let plus = if mobile && selected && !renaming {
-            let mut rx = rect.max.x - right_pad;
+            let mut rx = rect.max.x - (right_pad + 3.0);
+            let mr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::splat(24.0));
+            rx -= 27.0;
+            let more = ui.interact(mr, egui::Id::new(("explorer_mob_more", r)), Sense::click());
+            painter.rect_filled(mr, 5.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+            rustudio_engine::ti::paint(&painter, mr.shrink(4.0), "dots-vertical", Color32::WHITE);
+            mob_more = Some(more);
             let del_resp = if depth > 0 {
-                let dr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::splat(18.0));
-                rx -= 22.0;
+                let dr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::splat(24.0));
+                rx -= 27.0;
                 let d = ui.interact(dr, egui::Id::new(("explorer_mob_del", r)), Sense::click());
-                painter.rect_filled(dr, 4.0, Color32::from_rgba_unmultiplied(239, 68, 68, 42));
-                rustudio_engine::ti::paint(&painter, dr.shrink(2.0), "trash", Color32::from_rgb(248, 130, 130));
+                painter.rect_filled(dr, 5.0, Color32::from_rgba_unmultiplied(239, 68, 68, 42));
+                rustudio_engine::ti::paint(&painter, dr.shrink(4.0), "trash", Color32::from_rgb(248, 130, 130));
                 Some(d)
             } else {
                 None
             };
             mob_delete = del_resp;
-            let rr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::splat(18.0));
-            rx -= 22.0;
+            let rr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::splat(24.0));
+            rx -= 27.0;
             let ren = ui.interact(rr, egui::Id::new(("explorer_mob_rename", r)), Sense::click());
-            painter.rect_filled(rr, 4.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
-            rustudio_engine::ti::paint(&painter, rr.shrink(2.0), "pencil", Color32::WHITE);
+            painter.rect_filled(rr, 5.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+            rustudio_engine::ti::paint(&painter, rr.shrink(4.0), "pencil", Color32::WHITE);
             mob_rename = Some(ren);
-            let pr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::splat(18.0));
-            rx -= 22.0;
+            let pr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::splat(24.0));
+            rx -= 30.0;
             let p = ui.interact(pr, egui::Id::new(("explorer_plus", r)), Sense::click());
-            painter.rect_filled(pr, 4.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
-            rustudio_engine::ti::paint(&painter, pr.shrink(2.0), "plus", Color32::WHITE);
+            painter.rect_filled(pr, 5.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+            rustudio_engine::ti::paint(&painter, pr.shrink(4.0), "plus", Color32::WHITE);
             self.explorer.plus_rect = Some((r, pr));
             if depth > 0 {
-                let gr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::new(20.0, 18.0));
-                let g = ui.interact(gr, egui::Id::new(("explorer_mob_drag", r)), Sense::drag());
-                let fill = if g.dragged() {
+                let gr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::new(30.0, 28.0));
+                let g = ui.interact(gr, egui::Id::new(("explorer_mob_drag", r)), Sense::click_and_drag());
+                let fill = if g.dragged() || g.is_pointer_button_down_on() {
                     theme::accent()
                 } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 42)
                 };
-                painter.rect_filled(gr, 4.0, fill);
-                rustudio_engine::ti::paint(&painter, gr.shrink(2.0), "grip-vertical", Color32::WHITE);
+                painter.rect_filled(gr, 6.0, fill);
+                rustudio_engine::ti::paint(&painter, gr.shrink(5.0), "grip-vertical", Color32::WHITE);
+                self.explorer.grip_rects.push((r, gr));
                 mob_drag = Some(g);
             }
             Some(p)
@@ -1085,6 +1235,77 @@ impl Editor {
             }
         }
 
+        // Touch long-press on any Explorer row opens its context menu (works in
+        // both Mobile UI and Desktop UI on touch devices).
+        let touch = mobile || rustudio_core::rustudio_settings::touch_device();
+        let inline_btn_down = eye.as_ref().is_some_and(|b| b.is_pointer_button_down_on())
+            || plus.as_ref().is_some_and(|b| b.is_pointer_button_down_on())
+            || mob_more.as_ref().is_some_and(|b| b.is_pointer_button_down_on())
+            || mob_rename.as_ref().is_some_and(|b| b.is_pointer_button_down_on())
+            || mob_delete.as_ref().is_some_and(|b| b.is_pointer_button_down_on())
+            || mob_drag.as_ref().is_some_and(|b| b.is_pointer_button_down_on());
+        let mut long_press_opened = false;
+        if touch
+            && !renaming
+            && !inline_btn_down
+            && self.explorer.drag_select.is_none()
+            && !egui::DragAndDrop::has_any_payload(ui.ctx())
+        {
+            let (primary_down, press_origin, cur_pos) = ui.input(|i| {
+                (
+                    i.pointer.primary_down(),
+                    i.pointer.press_origin(),
+                    i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+                )
+            });
+            let row_pressed = primary_down
+                && (resp.is_pointer_button_down_on()
+                    || press_origin.is_some_and(|o| {
+                        rect.contains(o) && ui.ctx().layer_id_at(o) == Some(ui.layer_id())
+                    }));
+            if row_pressed {
+                match self.explorer.long_press {
+                    Some((lp_r, started, origin, fired)) if lp_r == r => {
+                        if !fired {
+                            if cur_pos.is_some_and(|p| p.distance(origin) > 10.0) {
+                                self.explorer.long_press = None;
+                            } else {
+                                let elapsed = started.elapsed().as_secs_f32();
+                                if elapsed >= 0.42 {
+                                    self.explorer.long_press = Some((r, started, origin, true));
+                                    self.explorer.suppress_click = Some(r);
+                                    long_press_opened = true;
+                                    crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
+                                    ui.ctx().request_repaint();
+                                } else {
+                                    let t = ((elapsed - 0.12) / 0.30).clamp(0.0, 1.0);
+                                    if t > 0.0 {
+                                        let prog = Rect::from_min_size(
+                                            rect.min,
+                                            Vec2::new(rect.width() * t, rect.height()),
+                                        );
+                                        painter.rect_filled(prog, 0.0, theme::accent().gamma_multiply(0.18));
+                                    }
+                                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(32));
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        if let Some(origin) = press_origin.or(cur_pos).filter(|o| rect.contains(*o)) {
+                            self.explorer.long_press = Some((r, Instant::now(), origin, false));
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mob_more_clicked = mob_more.as_ref().is_some_and(|b| b.clicked());
+        if mob_more_clicked {
+            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+        }
+
         // Interaction.
         if let Some(e) = eye.filter(|e| e.clicked()) {
             let _ = e;
@@ -1103,7 +1324,8 @@ impl Editor {
             actions.push(RowAction::Action("delete"));
             return;
         }
-        if resp.clicked() {
+        let suppress_this_click = self.explorer.suppress_click == Some(r);
+        if resp.clicked() && !suppress_this_click {
             let on_tri = has_children && resp.interact_pointer_pos().is_some_and(|p| tri_hit_rect.contains(p));
             if on_tri {
                 actions.push(RowAction::Toggle(r));
@@ -1164,8 +1386,26 @@ impl Editor {
         }
         let script = matches!(class.as_str(), "Script" | "LocalScript" | "ModuleScript");
         let can_paste = self.has_paste_data();
-        resp.context_menu(|ui| {
-            ui.set_min_width(200.0);
+        let open_cmd = if resp.secondary_clicked() || long_press_opened || mob_more_clicked {
+            Some(egui::SetOpenCommand::Bool(true))
+        } else if resp.clicked() && !suppress_this_click {
+            Some(egui::SetOpenCommand::Bool(false))
+        } else {
+            None
+        };
+        let close_behavior = if suppress_this_click {
+            egui::PopupCloseBehavior::IgnoreClicks
+        } else if touch {
+            egui::PopupCloseBehavior::CloseOnClickOutside
+        } else {
+            egui::PopupCloseBehavior::CloseOnClick
+        };
+        egui::Popup::menu(&resp)
+            .open_memory(open_cmd)
+            .close_behavior(close_behavior)
+            .at_pointer_fixed()
+            .show(|ui| {
+            ui.set_min_width(if touch { 180.0 } else { 200.0 });
             if !selected {
                 actions.push(RowAction::Click(r, false, false));
             }
@@ -1287,6 +1527,12 @@ impl Editor {
                 if item(ui, "Export as glTF…", true) {
                     actions.push(RowAction::ExportGltf);
                     ui.close();
+                }
+                if let Some(asset) = rustudio_core::asset_import::exportable_asset_of(&self.game.doc, r) {
+                    if item(ui, asset.menu_label, true) {
+                        actions.push(RowAction::ExportAssetFile(r));
+                        ui.close();
+                    }
                 }
                 if item(ui, "Save to File…", true) {
                     actions.push(RowAction::SaveSelection);
@@ -1463,6 +1709,7 @@ impl Editor {
             RowAction::SaveSelection => self.save_selection(),
             RowAction::ExportObj => self.export_obj_selection(),
             RowAction::ExportGltf => self.export_gltf_selection(),
+            RowAction::ExportAssetFile(r) => self.export_asset_file(r),
             RowAction::PublishAsPlugin => self.publish_as_plugin(),
             RowAction::GroupFolder => {
                 let sel = self.game.doc.selection.clone();
@@ -1517,6 +1764,7 @@ enum RowAction {
     SaveSelection,
     ExportObj,
     ExportGltf,
+    ExportAssetFile(Ref),
     PublishAsPlugin,
     Action(&'static str),
     SelectChildren(Ref),

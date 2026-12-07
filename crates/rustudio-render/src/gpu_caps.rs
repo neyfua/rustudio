@@ -12,6 +12,46 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static GLOBAL_VRAM_BYTES: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_LOW_VRAM: AtomicBool = AtomicBool::new(false);
 static GLOBAL_DISCRETE: AtomicBool = AtomicBool::new(false);
+/// Set on web boots whose probed WebGL renderer identifies a constrained
+/// mobile/console GPU (e.g. Adreno/Mali/PowerVR on Android tablets sending a
+/// desktop Linux UA, or Xbox Edge `SraKmd`). Keeps `weak_reason()` and texture
+/// budgets conservative even when `mobile_ui()` is false or `BrowserWebGpu`
+/// reports blank adapter info.
+static WEB_CONSTRAINED_GPU: AtomicBool = AtomicBool::new(false);
+
+pub fn set_web_constrained_gpu(constrained: bool) {
+    WEB_CONSTRAINED_GPU.store(constrained, Ordering::Relaxed);
+}
+
+pub fn web_constrained_gpu() -> bool {
+    WEB_CONSTRAINED_GPU.load(Ordering::Relaxed)
+}
+
+/// True when a browser WebGL renderer string identifies a mobile SoC GPU
+/// (Adreno, Mali, PowerVR, Immortalis, Xclipse, Maleoon). Excludes Windows /
+/// Direct3D11/12 so Snapdragon X Windows laptops are not misclassified.
+pub fn is_mobile_gpu_renderer(renderer: &str, user_agent: &str) -> bool {
+    let r = renderer.trim();
+    if r.is_empty() || r.eq_ignore_ascii_case("none") || r.eq_ignore_ascii_case("webgl2") {
+        return false;
+    }
+    let lower = r.to_ascii_lowercase();
+    if ["mali", "powervr", "immortalis", "xclipse", "maleoon"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return true;
+    }
+    if lower.contains("adreno")
+        && !lower.contains("direct3d")
+        && !lower.contains("d3d11")
+        && !lower.contains("d3d12")
+        && !user_agent.to_ascii_lowercase().contains("windows")
+    {
+        return true;
+    }
+    false
+}
 
 /// Sampled textures per stage the full binding set needs (the part pass's
 /// globals, texture and glass groups: 13 + 3 + 2, rounded to wgpu's tier).
@@ -141,6 +181,18 @@ impl GpuCaps {
             || !self.storage_buffers()
     }
 
+    /// Ultra-tight fragment texture budget (<= 13 sampled textures per stage):
+    /// PowerVR Rogue GPUs under ANGLE/WebGL2 (e.g. PowerVR Rogue GE8320) report
+    /// 16 `max_sampled_textures_per_shader_stage` to satisfy WebGL2's minimum
+    /// while ANGLE/PowerVR rejects fragment shaders above `MAX_TEXTURE_IMAGE_UNITS(13)`.
+    /// Tight mode also drops `lightocc_tex`, `indoor_tex`, and glass refraction
+    /// snapshots so the main part shader fits in 11 fragment texture units.
+    pub fn tight_bindings(&self) -> bool {
+        self.limits.max_sampled_textures_per_shader_stage < 16
+            || (self.backend == wgpu::Backend::Gl
+                && self.name.to_ascii_lowercase().contains("powervr"))
+    }
+
     /// A clamp on a pipeline's depth bias (the decals' cap: render.rs
     /// decal_bias). OpenGL ES has none, and `of_device` assumes a compliant
     /// adapter, so OpenGL never takes it.
@@ -156,11 +208,20 @@ impl GpuCaps {
     /// (as Studio does through quality level 16), which also leaves out the
     /// 4x-only HBAO.
     pub fn sampled_msaa(&self) -> bool {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            // Mobile TBDR + high-DPI displays stay crisp at 1x while avoiding
+            // 4x MSAA render-target memory & resolve bandwidth bottlenecks.
+            return false;
+        }
         #[cfg(target_arch = "wasm32")]
         if self.weak_reason().is_some() {
             return false;
         }
-        self.backend != wgpu::Backend::Gl
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            self.backend != wgpu::Backend::Gl
+        }
     }
 
     /// Compute shaders (skinning, HBAO, light grid builds).
@@ -172,10 +233,18 @@ impl GpuCaps {
     }
 
 
-    /// True for discrete GPUs with tight dedicated VRAM (<= 3 GiB).
+    /// True for discrete GPUs with tight dedicated VRAM (<= 3 GiB), or iOS/Android
+    /// where CPU + GPU share a tight mobile unified memory budget.
     pub fn is_low_vram(&self) -> bool {
-        self.device_type == wgpu::DeviceType::DiscreteGpu
-            && self.vram_bytes.is_some_and(|b| b <= LOW_VRAM_BYTES)
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            return true;
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            self.device_type == wgpu::DeviceType::DiscreteGpu
+                && self.vram_bytes.is_some_and(|b| b <= LOW_VRAM_BYTES)
+        }
     }
 
     /// Approximate GPU memory budget (bytes) reserved for part textures so
@@ -187,20 +256,34 @@ impl GpuCaps {
                 return if mb == 0 { usize::MAX } else { (mb as usize).saturating_mul(1024 * 1024) };
             }
         }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            return 160 * 1024 * 1024;
+        }
         #[cfg(target_arch = "wasm32")]
         if rustudio_core::rustudio_settings::mobile_ui() {
             return 32 * 1024 * 1024;
         }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         texture_vram_budget_for(self.device_type, self.vram_bytes, self.weak_reason().is_some())
     }
 
     /// Starting maximum dimension for uploaded part textures before budget
     /// pressure steps it down further. Capable > 3 GiB GPUs upload full size.
     pub fn initial_texture_max_dim(&self) -> u32 {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            return 512;
+        }
         #[cfg(target_arch = "wasm32")]
         if rustudio_core::rustudio_settings::mobile_ui() {
             return 256;
         }
+        #[cfg(target_arch = "wasm32")]
+        if web_constrained_gpu() {
+            return 512;
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         if self.is_low_vram() {
             512
         } else {
@@ -211,31 +294,46 @@ impl GpuCaps {
     /// Why this adapter runs in weak-GPU mode, if it does (before the
     /// RUSTUDIO_LOWEND override).
     pub fn weak_reason(&self) -> Option<String> {
-        #[cfg(target_arch = "wasm32")]
-        if rustudio_core::rustudio_settings::mobile_ui() {
-            return Some("mobile browser memory budget".into());
-        }
-        if self.device_type == wgpu::DeviceType::Cpu {
-            return Some("software adapter".into());
-        }
-        if self.backend == wgpu::Backend::Gl {
-            return Some("OpenGL backend".into());
-        }
-        if old_intel(self.vendor, &self.name) {
-            return Some("pre-Skylake Intel graphics".into());
-        }
-        if self.is_low_vram() {
-            return Some(format!("low VRAM ({} MiB)", self.vram_bytes.unwrap_or(0) >> 20));
-        }
-        if self.limits.max_sampled_textures_per_shader_stage < FULL_SAMPLED_TEXTURES
-            || self.limits.max_texture_dimension_2d < 8192
+        #[cfg(target_os = "ios")]
         {
-            return Some(format!(
-                "downlevel limits ({} sampled textures per stage, {} px textures)",
-                self.limits.max_sampled_textures_per_shader_stage, self.limits.max_texture_dimension_2d
-            ));
+            return Some("iOS unified memory budget".into());
         }
-        None
+        #[cfg(target_os = "android")]
+        {
+            return Some(format!("Android mobile GPU ({})", self.name));
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            #[cfg(target_arch = "wasm32")]
+            if rustudio_core::rustudio_settings::mobile_ui() {
+                return Some("mobile browser memory budget".into());
+            }
+            #[cfg(target_arch = "wasm32")]
+            if web_constrained_gpu() {
+                return Some("constrained mobile/console web GPU".into());
+            }
+            if self.device_type == wgpu::DeviceType::Cpu {
+                return Some("software adapter".into());
+            }
+            if self.backend == wgpu::Backend::Gl {
+                return Some("OpenGL backend".into());
+            }
+            if old_intel(self.vendor, &self.name) {
+                return Some("pre-Skylake Intel graphics".into());
+            }
+            if self.is_low_vram() {
+                return Some(format!("low VRAM ({} MiB)", self.vram_bytes.unwrap_or(0) >> 20));
+            }
+            if self.limits.max_sampled_textures_per_shader_stage < FULL_SAMPLED_TEXTURES
+                || self.limits.max_texture_dimension_2d < 8192
+            {
+                return Some(format!(
+                    "downlevel limits ({} sampled textures per stage, {} px textures)",
+                    self.limits.max_sampled_textures_per_shader_stage, self.limits.max_texture_dimension_2d
+                ));
+            }
+            None
+        }
     }
 }
 
@@ -313,22 +411,35 @@ pub fn gui_vram_budget() -> usize {
             return if mb == 0 { usize::MAX } else { (mb as usize).saturating_mul(1024 * 1024) };
         }
     }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        return 96 * 1024 * 1024;
+    }
     #[cfg(target_arch = "wasm32")]
     if rustudio_core::rustudio_settings::mobile_ui() {
         return 24 * 1024 * 1024;
     }
-    let raw = GLOBAL_VRAM_BYTES.load(Ordering::Relaxed);
-    let vram = (raw > 0).then_some(raw);
-    let dtype = if GLOBAL_DISCRETE.load(Ordering::Relaxed) {
-        wgpu::DeviceType::DiscreteGpu
-    } else {
-        wgpu::DeviceType::IntegratedGpu
-    };
-    gui_vram_budget_for(dtype, vram, rustudio_core::rustudio_settings::weak_gpu())
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let raw = GLOBAL_VRAM_BYTES.load(Ordering::Relaxed);
+        let vram = (raw > 0).then_some(raw);
+        let dtype = if GLOBAL_DISCRETE.load(Ordering::Relaxed) {
+            wgpu::DeviceType::DiscreteGpu
+        } else {
+            wgpu::DeviceType::IntegratedGpu
+        };
+        gui_vram_budget_for(dtype, vram, rustudio_core::rustudio_settings::weak_gpu())
+    }
 }
 
 /// Process-wide GPU memory budget (bytes) for `WorldGuiPass` mipmap copies.
 pub fn world_gui_mips_budget() -> usize {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        // Mobile shares CPU + GPU RAM; sample base textures directly instead of
+        // holding duplicate mipmapped copies.
+        return 0;
+    }
     #[cfg(target_arch = "wasm32")]
     if rustudio_core::rustudio_settings::weak_gpu() {
         // Mobile browsers (especially iOS Safari) run under strict ~350–500 MB
@@ -336,8 +447,11 @@ pub fn world_gui_mips_budget() -> usize {
         // particle textures and sample the base textures directly instead.
         return 0;
     }
-    let b = gui_vram_budget();
-    if b == usize::MAX { usize::MAX } else { (b / 2).max(64 * 1024 * 1024) }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let b = gui_vram_budget();
+        if b == usize::MAX { usize::MAX } else { (b / 2).max(64 * 1024 * 1024) }
+    }
 }
 
 /// Intel's Gen7/Gen7.5/Gen8 graphics (HD 2500/4000, HD 4200-5200 Haswell,
@@ -448,6 +562,13 @@ pub fn decide_lowend(caps: &GpuCaps) -> bool {
             caps.backend, caps.limits.max_sampled_textures_per_shader_stage
         );
     }
+    if caps.tight_bindings() {
+        log::info!(
+            target: "rustudio::gpu",
+            "tight shader bindings ({:?}, {}): dropping glass refraction, indoor probe, and voxel occupancy textures to stay <= 13 fragment texture units",
+            caps.backend, caps.name
+        );
+    }
     on
 }
 
@@ -489,6 +610,16 @@ pub fn rank_adapters(adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<
         .collect();
     ranked.sort_by_key(|(rank, i, _)| (*rank, *i));
     ranked.into_iter().map(|(_, _, a)| a).collect()
+}
+
+/// OpenGL (`wgpu::Backend::Gl`) serializes every call behind a single
+/// `AdapterContext` lock (`wglMakeCurrent` / `eglMakeCurrent`) that panics
+/// after 1 s of contention on Windows WGL ("Could not lock adapter context").
+/// Off-thread `wgpu` work adds context-switch overhead with no parallelism
+/// and risks deadlocking/panicking against slow shader compiles or draws, so
+/// callers keep all `wgpu` calls on the main thread when this is true.
+pub fn single_context_backend(device: &wgpu::Device) -> bool {
+    device.adapter_info().backend == wgpu::Backend::Gl
 }
 
 /// OpenGL: GLSL has no `textureLoad` from depth textures (naga's GLSL
@@ -771,5 +902,53 @@ mod tests {
         assert!(rx9070.weak_reason().is_none());
         assert_eq!(rx9070.initial_texture_max_dim(), u32::MAX);
         assert!(texture_vram_budget_for(rx9070.device_type, rx9070.vram_bytes, false) > 4096 * MIB);
+    }
+
+    #[test]
+    fn mobile_gpu_renderer_detection() {
+        let linux_desktop_ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/158.0.0.0 Safari/537.36";
+        let win_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/158.0.0.0 Safari/537.36";
+
+        assert!(is_mobile_gpu_renderer("ANGLE (Qualcomm, Adreno (TM) 610, OpenGL ES 3.2)", linux_desktop_ua));
+        assert!(is_mobile_gpu_renderer("Adreno (TM) 740", linux_desktop_ua));
+        assert!(is_mobile_gpu_renderer("ANGLE (ARM, Mali-G710, OpenGL ES 3.2)", linux_desktop_ua));
+        assert!(is_mobile_gpu_renderer("ANGLE (ARM, Immortalis-G720, OpenGL ES 3.2)", linux_desktop_ua));
+        assert!(is_mobile_gpu_renderer("PowerVR Rogue GE8320", linux_desktop_ua));
+        assert!(is_mobile_gpu_renderer("ANGLE (Samsung, Samsung Xclipse 920, OpenGL ES 3.2)", linux_desktop_ua));
+
+        assert!(!is_mobile_gpu_renderer(
+            "ANGLE (Qualcomm, Qualcomm(R) Adreno(TM) X1-85 GPU (0x00000000) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+            win_ua,
+        ));
+        assert!(!is_mobile_gpu_renderer("ANGLE (AMD, AMD Radeon RX 9070, OpenGL 4.6)", linux_desktop_ua));
+        assert!(!is_mobile_gpu_renderer("none", linux_desktop_ua));
+        assert!(!is_mobile_gpu_renderer("webgl2", linux_desktop_ua));
+    }
+
+    #[test]
+    fn powervr_gles_triggers_tight_bindings() {
+        let pvr = GpuCaps {
+            name: "ANGLE (Imagination Technologies, PowerVR Rogue GE8320, OpenGL ES 3.2)".into(),
+            vendor: 0,
+            backend: wgpu::Backend::Gl,
+            device_type: wgpu::DeviceType::Other,
+            limits: wgpu::Limits {
+                max_sampled_textures_per_shader_stage: 16,
+                ..wgpu::Limits::downlevel_webgl2_defaults()
+            },
+            features: wgpu::Features::empty(),
+            downlevel: wgpu::DownlevelFlags::empty(),
+            r8_storage: false,
+            vram_bytes: None,
+        };
+        assert!(pvr.reduced_bindings());
+        assert!(pvr.tight_bindings());
+
+        let mali = GpuCaps {
+            name: "ANGLE (ARM, Mali-G57 MC2, OpenGL ES 3.2)".into(),
+            ..pvr.clone()
+        };
+        assert!(mali.reduced_bindings());
+        assert!(!mali.tight_bindings());
     }
 }

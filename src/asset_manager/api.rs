@@ -340,14 +340,162 @@ pub fn classify_import_bytes(filename: &str, bytes: Vec<u8>) -> Option<ImportIte
     })
 }
 
-/// Uploads one `ImportItem` to Roblox using the signed-in session.
+/// Extracts all non-zero cloud asset IDs (and specifically `TexturePack` IDs)
+/// referenced anywhere in `dom`.
+pub fn extract_dom_asset_ids(dom: &rbx_dom_weak::WeakDom) -> (Vec<u64>, Vec<u64>) {
+    use rbx_dom_weak::types::Variant;
+    let mut ids = Vec::new();
+    let mut packs = Vec::new();
+    for inst in dom.descendants() {
+        for (k, v) in &inst.properties {
+            let uri = match v {
+                Variant::ContentId(c) => Some(c.as_str()),
+                Variant::Content(c) => c.as_uri(),
+                Variant::String(s) => Some(s.as_str()),
+                _ => None,
+            };
+            let Some(uri) = uri else { continue };
+            let Some(a) = rustudio_core::assets::asset_ref(uri) else { continue };
+            if a.id != 0 {
+                if !ids.contains(&a.id) {
+                    ids.push(a.id);
+                }
+                if matches!(k.as_str(), "TexturePack" | "TexturePackContent")
+                    && !packs.contains(&a.id)
+                {
+                    packs.push(a.id);
+                }
+            }
+        }
+    }
+    (ids, packs)
+}
+
+/// Best-effort: expands `packs` by downloading their TexturePack XMLs and
+/// grants `universe_id` `"Use"` permission on all `ids` + pack sub-maps.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn grant_model_asset_permissions(
+    session: &Session,
+    universe_id: u64,
+    mut ids: Vec<u64>,
+    packs: &[u64],
+) {
+    if universe_id == 0 {
+        return;
+    }
+    let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
+    for &pack in packs {
+        if pack == 0 {
+            continue;
+        }
+        if !ids.contains(&pack) {
+            ids.push(pack);
+        }
+        if let Ok((xml, _)) = api.download(pack, None) {
+            if let Ok(parsed) = rustudio_core::texture_pack::parse_pack(&String::from_utf8_lossy(&xml)) {
+                for sub in [
+                    parsed.color,
+                    parsed.normal,
+                    parsed.roughness,
+                    parsed.metalness,
+                    parsed.height,
+                    parsed.emissive,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if sub != 0 && !ids.contains(&sub) {
+                        ids.push(sub);
+                    }
+                }
+            }
+        }
+    }
+    let _ = api.grant_universe_asset_permissions(universe_id, &ids);
+}
+
+/// Best-effort (`wasm32`): expands `packs` and grants `universe_id` `"Use"`
+/// permission on all `ids` + pack sub-maps.
+#[cfg(target_arch = "wasm32")]
+pub async fn grant_model_asset_permissions_async(
+    session: &Session,
+    universe_id: u64,
+    mut ids: Vec<u64>,
+    packs: &[u64],
+) {
+    if universe_id == 0 {
+        return;
+    }
+    let api = CloudApi::new(session.downloader(), Endpoints::default(), None);
+    for &pack in packs {
+        if pack == 0 {
+            continue;
+        }
+        if !ids.contains(&pack) {
+            ids.push(pack);
+        }
+        if let Ok(xml) = session.download_asset_async(pack, None).await {
+            if let Ok(parsed) = rustudio_core::texture_pack::parse_pack(&String::from_utf8_lossy(&xml)) {
+                for sub in [
+                    parsed.color,
+                    parsed.normal,
+                    parsed.roughness,
+                    parsed.metalness,
+                    parsed.height,
+                    parsed.emissive,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if sub != 0 && !ids.contains(&sub) {
+                        ids.push(sub);
+                    }
+                }
+            }
+        }
+    }
+    let _ = api.grant_universe_asset_permissions_async(universe_id, &ids).await;
+}
+
+/// Uploads one `ImportItem` to Roblox using the signed-in session. When
+/// `universe_id` is open, also grants the experience `"Use"` permission on the
+/// uploaded asset and any child Mesh / Image / TexturePack assets inside an
+/// uploaded Model so textures load cleanly in-game.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn upload_import_item(
     session: &Session,
     item: &ImportItem,
     group_id: Option<u64>,
+    universe_id: Option<u64>,
 ) -> Result<u64, String> {
-    upload_import_item_ex(session, item, group_id, None, None, false).map(|r| r.asset_id)
+    let want_grant = universe_id.filter(|&u| u > 0);
+    let resolve_img = want_grant.is_some() && item.asset_type == "Decal";
+    let uploaded = upload_import_item_ex(session, item, group_id, None, None, resolve_img)?;
+    if let Some(uid) = want_grant {
+        let mut ids = vec![uploaded.asset_id];
+        if let Some(img_id) = uploaded.image_asset_id {
+            if !ids.contains(&img_id) {
+                ids.push(img_id);
+            }
+        }
+        let mut packs = Vec::new();
+        if item.asset_type == "Model" {
+            let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
+            if let Ok((bytes, _)) = api.download(uploaded.asset_id, None) {
+                if let Ok(dom) = rustudio_core::doc::Document::decode(&bytes) {
+                    let (child_ids, child_packs) = extract_dom_asset_ids(&dom);
+                    for id in child_ids {
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                    packs = child_packs;
+                }
+            }
+        }
+        grant_model_asset_permissions(session, uid, ids, &packs);
+    }
+    Ok(uploaded.asset_id)
 }
 
 /// Full asset upload / update (`PATCH` when `asset_id` is `Some`), returning
@@ -389,16 +537,44 @@ pub fn upload_import_item_ex(
     .map_err(|e| e.0)
 }
 
-/// Uploads one `ImportItem` to Roblox from browser memory (`wasm32`).
+/// Uploads one `ImportItem` to Roblox from browser memory (`wasm32`), granting
+/// `"Use"` permission to `universe_id` (and child Mesh/Texture assets of a
+/// Model) when a cloud experience is open.
 #[cfg(target_arch = "wasm32")]
 pub async fn upload_import_item_async(
     session: &Session,
     item: &ImportItem,
     group_id: Option<u64>,
+    universe_id: Option<u64>,
 ) -> Result<u64, String> {
-    upload_import_item_ex_async(session, item, group_id, None, None, false)
-        .await
-        .map(|r| r.asset_id)
+    let want_grant = universe_id.filter(|&u| u > 0);
+    let resolve_img = want_grant.is_some() && item.asset_type == "Decal";
+    let uploaded =
+        upload_import_item_ex_async(session, item, group_id, None, None, resolve_img).await?;
+    if let Some(uid) = want_grant {
+        let mut ids = vec![uploaded.asset_id];
+        if let Some(img_id) = uploaded.image_asset_id {
+            if !ids.contains(&img_id) {
+                ids.push(img_id);
+            }
+        }
+        let mut packs = Vec::new();
+        if item.asset_type == "Model" {
+            if let Ok(bytes) = session.download_asset_async(uploaded.asset_id, None).await {
+                if let Ok(dom) = rustudio_core::doc::Document::decode(&bytes) {
+                    let (child_ids, child_packs) = extract_dom_asset_ids(&dom);
+                    for id in child_ids {
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                    packs = child_packs;
+                }
+            }
+        }
+        grant_model_asset_permissions_async(session, uid, ids, &packs).await;
+    }
+    Ok(uploaded.asset_id)
 }
 
 /// Full browser asset upload / update (`wasm32`).

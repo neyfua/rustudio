@@ -28,7 +28,13 @@ pub fn parse_pack(xml: &str) -> Result<Pack, String> {
         let end = start + xml[start..].find(&format!("</{tag}>"))?;
         Some(xml[start..end].trim())
     };
-    let id = |tag: &str| field(tag).and_then(|v| v.parse::<u64>().ok());
+    let id = |tag: &str| {
+        field(tag).and_then(|v| {
+            v.parse::<u64>()
+                .ok()
+                .or_else(|| crate::assets::asset_ref(v).map(|a| a.id))
+        })
+    };
     Ok(Pack {
         tiling: field("tiling").and_then(|v| v.parse().ok()).unwrap_or(1.0),
         color: id("color"),
@@ -71,4 +77,25 @@ pub fn register_terrain_variant(pack: Pack) -> u64 {
     let id = (h.finish() & (ACR_BIT - 1)) | (1u64 << 62);
     variant_packs().lock().expect("variant packs").entry(id).or_insert(pack);
     id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_pack_accepts_bare_ids_and_rbxassetid_uris() {
+        let xml = r#"<roblox version="4">
+            <texturepack_version>2</texturepack_version>
+            <color>rbxassetid://12345</color>
+            <normal>67890</normal>
+            <roughness>http://www.roblox.com/asset/?id=11111</roughness>
+            <metalness></metalness>
+        </roblox>"#;
+        let pack = parse_pack(xml).expect("parse pack");
+        assert_eq!(pack.color, Some(12345));
+        assert_eq!(pack.normal, Some(67890));
+        assert_eq!(pack.roughness, Some(11111));
+        assert_eq!(pack.metalness, None);
+    }
 }

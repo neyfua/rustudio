@@ -20,6 +20,32 @@ use super::{
 };
 
 const OK_GREEN: Color32 = Color32::from_rgb(78, 201, 120);
+pub(crate) const ASSISTANT_INPUT_ID: &str = "assistant_composer_input";
+pub(crate) const ASSISTANT_FOCUS_FRAME_KEY: &str = "assistant_input_focus_frame";
+
+fn ensure_assistant_ime_output(ctx: &egui::Context, rect: Rect, clip: Rect) {
+    let clipped = if rect.is_positive() {
+        let inter = rect.intersect(clip);
+        if inter.is_positive() { inter } else { rect }
+    } else {
+        clip
+    };
+    let ime_r = if clipped.is_positive() {
+        clipped
+    } else {
+        Rect::from_min_size(Pos2::ZERO, Vec2::splat(1.0))
+    };
+    ctx.output_mut(|o| {
+        if o.ime.is_none() {
+            o.ime = Some(egui::output::IMEOutput {
+                rect: ime_r,
+                cursor_rect: ime_r,
+                should_interrupt_composition: false,
+                purpose: egui::IMEPurpose::Normal,
+            });
+        }
+    });
+}
 #[inline]
 fn canvas_bg() -> Color32 { theme::panel() }
 #[inline] fn border_subtle() -> Color32 { theme::divider() }
@@ -61,7 +87,7 @@ impl Editor {
     /// Measured width of [`Self::assistant_top_button`].
     pub fn assistant_top_button_width(&self, ui: &egui::Ui, compact: bool) -> f32 {
         if compact {
-            return 28.0;
+            return 24.0;
         }
         let galley = ui
             .painter()
@@ -78,7 +104,7 @@ impl Editor {
                 .layout_no_wrap("Assistant".into(), FontId::proportional(13.0), theme::text())
         });
         let size = Vec2::new(
-            galley.as_ref().map_or(28.0, |g| g.size().x + 28.0),
+            galley.as_ref().map_or(24.0, |g| g.size().x + 28.0),
             24.0,
         );
         let (r, resp) = ui.allocate_exact_size(size, Sense::click());
@@ -140,8 +166,15 @@ impl Editor {
         let mut submit_questions = false;
         let mut switch_to_agent_and_implement = false;
 
+        // When the panel height is very tight (e.g. mobile soft keyboard open in
+        // landscape), hide redundant header/footer chrome so the composer stays
+        // inside the clip rect and egui/eframe never drops IME focus.
+        let compact_ime = !self.assistant.settings_open && panel_rect.height() < 200.0;
+
         // ── 1. Clean full-width single-row header ────────────────────────────
-        self.assistant_header_ui(ui);
+        if !compact_ime {
+            self.assistant_header_ui(ui);
+        }
 
         // ── Inline Models & API keys settings view ───────────────────────────
         if self.assistant.settings_open {
@@ -321,12 +354,22 @@ impl Editor {
         }
 
         // ── 4. Compute exact transcript vs composer heights ──────────────────
-        let has_sel_chip = !self.game.doc.selection.is_empty();
-        let line_est = (self.assistant.input.lines().count().max(1)).min(5) as f32;
-        let composer_card_h = 74.0 + (line_est - 1.0) * 18.0 + if has_sel_chip { 24.0 } else { 0.0 };
-        let footer_h = composer_card_h + 34.0;
+        // Keep composer height strictly independent of selection/context state so
+        // selecting parts or updating context never shifts the layout.
+        // Never force a positive minimum transcript height when vertical space
+        // is tight (e.g. mobile soft keyboard open): pushing the composer below
+        // the drawer's clip rect causes egui::TextEdit to skip `o.ime`, which
+        // immediately blurs the hidden input and dismisses the mobile keyboard.
+        let max_lines = if compact_ime { 2 } else { 5 };
+        let line_est = (self.assistant.input.lines().count().max(1)).min(max_lines) as f32;
+        let composer_card_h = 74.0 + (line_est - 1.0) * 18.0;
+        let footer_h = if compact_ime {
+            composer_card_h + 6.0
+        } else {
+            composer_card_h + 34.0
+        };
         let avail_h = ui.available_height();
-        let transcript_h = (avail_h - footer_h).max(60.0);
+        let transcript_h = (avail_h - footer_h).max(0.0);
 
         let is_empty = self
             .assistant
@@ -335,6 +378,7 @@ impl Editor {
             .unwrap_or(true);
 
         // ── 5. Scrollable message canvas ─────────────────────────────────────
+        if transcript_h >= 24.0 {
         egui::ScrollArea::vertical()
             .id_salt("assistant_transcript_scroll")
             .max_height(transcript_h)
@@ -517,15 +561,19 @@ impl Editor {
                                 }
                             }
                         }
+                        // Bottom breathing room inside scroll content so the last message
+                        // can scroll cleanly above the floating selection/context strip.
+                        ui.add_space(28.0);
                     });
                 if self.assistant.scroll_to_bottom {
                     ui.scroll_to_cursor(Some(Align::BOTTOM));
                     self.assistant.scroll_to_bottom = false;
                 }
             });
+        }
 
         // ── 6. Unified rounded bottom composer (Studio-style) ────────────────
-        self.assistant_composer_ui(ui, &mut send_prompt);
+        self.assistant_composer_ui(ui, compact_ime, &mut send_prompt);
 
         // Apply deferred actions cleanly outside borrows
         if let Some((mi, ti, allow, always)) = tool_decision {
@@ -1012,18 +1060,24 @@ impl Editor {
         }
     }
 
-    fn assistant_composer_ui(&mut self, ui: &mut egui::Ui, send_prompt: &mut Option<String>) {
+    fn assistant_composer_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        compact_ime: bool,
+        send_prompt: &mut Option<String>,
+    ) {
         let busy = self.assistant.is_busy();
         let has_text = !self.assistant.input.trim().is_empty();
         let focus_id = ui.id().with("assistant_input_focused");
         let was_focused = ui.data(|d| d.get_temp::<bool>(focus_id).unwrap_or(false));
 
+        let mut card_rect = Rect::NOTHING;
         Frame::new()
             .inner_margin(Margin {
-                left: 12,
-                right: 12,
-                top: 4,
-                bottom: 8,
+                left: if compact_ime { 6 } else { 12 },
+                right: if compact_ime { 6 } else { 12 },
+                top: if compact_ime { 2 } else { 4 },
+                bottom: if compact_ime { 2 } else { 8 },
             })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width().max(120.0));
@@ -1033,55 +1087,25 @@ impl Editor {
                 } else {
                     composer_border()
                 };
-                Frame::new()
+                let card_resp = Frame::new()
                     .fill(composer_bg())
                     .corner_radius(CornerRadius::same(12))
                     .stroke(Stroke::new(1.0, border_col))
                     .inner_margin(Margin {
                         left: 12,
                         right: 10,
-                        top: 10,
-                        bottom: 8,
+                        top: if compact_ime { 6 } else { 10 },
+                        bottom: if compact_ime { 6 } else { 8 },
                     })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width().max(80.0));
 
-                        // Compact selection context chip (only when something is selected)
-                        if let Some(&first_sel) = self.game.doc.selection.first() {
-                            let sel_path = tree::path(&self.game.doc, first_sel);
-                            let extra = if self.game.doc.selection.len() > 1 {
-                                format!(" +{}", self.game.doc.selection.len() - 1)
-                            } else {
-                                String::new()
-                            };
-                            ui.horizontal(|ui| {
-                                Frame::new()
-                                    .fill(pill_bg())
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::symmetric(6, 2))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 4.0;
-                                            let (ir, _) = ui
-                                                .allocate_exact_size(Vec2::splat(11.0), Sense::hover());
-                                            ti::paint(ui.painter(), ir, "cube", theme::select());
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{}{extra}",
-                                                    truncate_label(&sel_path, 34)
-                                                ))
-                                                .size(11.0)
-                                                .color(theme::text()),
-                                            );
-                                        });
-                                    });
-                            });
-                            ui.add_space(4.0);
-                        }
-
-                        // Frameless multiline input
+                        // Frameless multiline input with a stable explicit ID so
+                        // layout changes above (mobile keyboard opening, banners,
+                        // transcript collapse) never drop focus.
                         let input_resp = ui.add(
                             egui::TextEdit::multiline(&mut self.assistant.input)
+                                .id(egui::Id::new(ASSISTANT_INPUT_ID))
                                 .frame(Frame::NONE)
                                 .font(FontId::proportional(13.0))
                                 .text_color(text_bright())
@@ -1092,6 +1116,17 @@ impl Editor {
                                 ),
                         );
                         let focused = input_resp.has_focus();
+                        if input_resp.gained_focus() || input_resp.clicked() {
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(
+                                    egui::Id::new(ASSISTANT_FOCUS_FRAME_KEY),
+                                    self.game.frame_no,
+                                );
+                            });
+                        }
+                        if focused {
+                            ensure_assistant_ime_output(ui.ctx(), input_resp.rect, ui.clip_rect());
+                        }
                         ui.data_mut(|d| d.insert_temp(focus_id, focused));
 
                         let enter_pressed = focused
@@ -1156,26 +1191,7 @@ impl Editor {
                                 self.assistant.save_store();
                             }
 
-                            ui.add_space(2.0);
-                            let ctx_snap = self.assistant_context_snapshot();
-                            let ring_resp = render_context_ring_btn(ui, &ctx_snap);
-                            let mut start_fresh_chat = false;
-                            egui::Popup::menu(&ring_resp)
-                                .width(248.0)
-                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                                .show(|ui| {
-                                    const W: f32 = 232.0;
-                                    ui.set_width(W);
-                                    if render_context_popup_body(ui, W, &ctx_snap) {
-                                        start_fresh_chat = true;
-                                        ui.close();
-                                    }
-                                });
-                            if start_fresh_chat {
-                                self.assistant.new_thread();
-                            }
-
-                            // Right: "Agent ▾" pill + circular Send/Stop button
+                            // Right: model picker + "Agent ▾" pill + circular Send/Stop button
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 // Send / Stop circle button
                                 if busy {
@@ -1298,19 +1314,49 @@ impl Editor {
 
                                 ui.add_space(6.0);
 
-                                // Model picker pill dropdown ("Roblox ▾" or active BYOK model)
-                                let pill_lbl = self.assistant.byok.short_pill_label();
-                                let pg = ui.painter().layout_no_wrap(
-                                    pill_lbl,
+                                // Model picker pill dropdown ("Roblox ▾" or active BYOK model),
+                                // clamped to the remaining horizontal space so it never overlaps
+                                // the left action buttons on narrow panels.
+                                let max_pill_w = (ui.available_width() - 4.0).max(52.0);
+                                let pill_col = if self.assistant.byok.provider.is_byok() {
+                                    text_bright()
+                                } else {
+                                    text_muted()
+                                };
+                                let raw_lbl = self.assistant.byok.short_pill_label();
+                                let mut pg = ui.painter().layout_no_wrap(
+                                    raw_lbl.clone(),
                                     FontId::proportional(11.5),
-                                    if self.assistant.byok.provider.is_byok() {
-                                        text_bright()
-                                    } else {
-                                        text_muted()
-                                    },
+                                    pill_col,
                                 );
+                                if pg.size().x + 24.0 > max_pill_w {
+                                    let max_text_w = (max_pill_w - 24.0).max(16.0);
+                                    let chars: Vec<char> = raw_lbl.chars().collect();
+                                    let mut trimmed = String::from("…");
+                                    for n in (1..chars.len()).rev() {
+                                        let cand = format!("{}…", chars[..n].iter().collect::<String>());
+                                        let g = ui.painter().layout_no_wrap(
+                                            cand.clone(),
+                                            FontId::proportional(11.5),
+                                            pill_col,
+                                        );
+                                        if g.size().x <= max_text_w {
+                                            trimmed = cand;
+                                            pg = g;
+                                            break;
+                                        }
+                                    }
+                                    if trimmed == "…" {
+                                        pg = ui.painter().layout_no_wrap(
+                                            trimmed,
+                                            FontId::proportional(11.5),
+                                            pill_col,
+                                        );
+                                    }
+                                }
+                                let pill_w = (pg.size().x + 24.0).min(max_pill_w);
                                 let (pr, presp) = ui.allocate_exact_size(
-                                    Vec2::new(pg.size().x + 24.0, 26.0),
+                                    Vec2::new(pill_w, 26.0),
                                     Sense::click(),
                                 );
                                 ui.painter().rect_filled(
@@ -1547,8 +1593,10 @@ impl Editor {
                             });
                         });
                     });
+                card_rect = card_resp.response.rect;
 
                 // Subtle caption below composer (matching Studio)
+                if !compact_ime {
                 ui.add_space(4.0);
                 ui.vertical_centered(|ui| {
                     let footer = if self.assistant.byok.provider.is_byok() {
@@ -1576,7 +1624,78 @@ impl Editor {
                     };
                     ui.label(RichText::new(footer).size(10.5).color(text_faint()));
                 });
+                }
             });
+
+        // Floating strip directly above the composer card (selection chip on the left,
+        // context ring on the right). Drawn as a zero-layout-impact overlay so neither
+        // selecting objects nor the context ring ever shifts the composer or transcript.
+        if !compact_ime && card_rect.is_positive() && card_rect.width() >= 60.0 {
+            let strip_h = 26.0;
+            let strip_rect = Rect::from_min_max(
+                Pos2::new(card_rect.min.x, card_rect.min.y - strip_h - 4.0),
+                Pos2::new(card_rect.max.x, card_rect.min.y - 4.0),
+            );
+            let mut strip_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(strip_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            strip_ui.set_clip_rect(ui.clip_rect());
+
+            let ctx_snap = self.assistant_context_snapshot();
+            let ring_reserve = 32.0;
+            let max_chip_w = (strip_rect.width() - ring_reserve).max(40.0);
+
+            if let Some(&first_sel) = self.game.doc.selection.first() {
+                let sel_path = tree::path(&self.game.doc, first_sel);
+                let extra = if self.game.doc.selection.len() > 1 {
+                    format!(" +{}", self.game.doc.selection.len() - 1)
+                } else {
+                    String::new()
+                };
+                let max_chars = ((max_chip_w - 30.0) / 6.2).floor().clamp(8.0, 40.0) as usize;
+                let label_text = format!("{}{extra}", truncate_label(&sel_path, max_chars));
+                Frame::new()
+                    .fill(composer_bg())
+                    .corner_radius(CornerRadius::same(7))
+                    .stroke(Stroke::new(1.0, composer_border()))
+                    .inner_margin(Margin::symmetric(7, 3))
+                    .show(&mut strip_ui, |ui| {
+                        ui.set_max_width(max_chip_w);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
+                            ti::paint(ui.painter(), ir, "cube", theme::select());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(label_text).size(11.0).color(theme::text()),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+            }
+
+            let mut start_fresh_chat = false;
+            strip_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let ring_resp = render_context_ring_btn(ui, &ctx_snap);
+                egui::Popup::menu(&ring_resp)
+                    .width(248.0)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        const W: f32 = 232.0;
+                        ui.set_width(W);
+                        if render_context_popup_body(ui, W, &ctx_snap) {
+                            start_fresh_chat = true;
+                            ui.close();
+                        }
+                    });
+            });
+            if start_fresh_chat {
+                self.assistant.new_thread();
+            }
+        }
     }
 }
 
@@ -1692,6 +1811,7 @@ fn render_activity_step(
     ui: &mut egui::Ui,
     step: &ActivityStep,
     messages: &mut [super::ChatMessage],
+    show_spinner: bool,
 ) -> Option<(usize, usize, bool, bool)> {
     match *step {
         ActivityStep::Thinking {
@@ -1704,12 +1824,14 @@ fn render_activity_step(
                 &msg.thinking,
                 &mut msg.thinking_expanded,
                 actively_thinking,
+                show_spinner,
             );
             None
         }
         ActivityStep::Tool { msg_idx, tool_idx } => {
             let tc = &mut messages[msg_idx].tool_calls[tool_idx];
-            render_tool_row(ui, tc).map(|(allow, always)| (msg_idx, tool_idx, allow, always))
+            render_tool_row(ui, tc, show_spinner)
+                .map(|(allow, always)| (msg_idx, tool_idx, allow, always))
         }
     }
 }
@@ -1726,7 +1848,7 @@ fn render_activity_group(
 
     // Single step: render directly without an extra group wrapper.
     if steps.len() == 1 && !trailing_wait {
-        return render_activity_step(ui, &steps[0], messages);
+        return render_activity_step(ui, &steps[0], messages, true);
     }
 
     let mut tool_count = 0usize;
@@ -1845,7 +1967,7 @@ fn render_activity_group(
             let inner = ui.vertical(|ui| {
                 ui.set_width((row_w - 14.0).max(60.0));
                 for (idx, step) in steps.iter().enumerate() {
-                    if let Some(dec) = render_activity_step(ui, step, messages) {
+                    if let Some(dec) = render_activity_step(ui, step, messages, false) {
                         decision = Some(dec);
                     }
                     if idx + 1 < steps.len() {
@@ -1882,14 +2004,14 @@ fn render_activity_group(
             let inner = ui.vertical(|ui| {
                 ui.set_width((row_w - 14.0).max(60.0));
                 for &pi in &pending_indices {
-                    if let Some(dec) = render_activity_step(ui, &steps[pi], messages) {
+                    if let Some(dec) = render_activity_step(ui, &steps[pi], messages, false) {
                         decision = Some(dec);
                     }
                     ui.add_space(3.0);
                 }
                 if let Some(li) = last_idx {
                     if !pending_indices.contains(&li) {
-                        if let Some(dec) = render_activity_step(ui, &steps[li], messages) {
+                        if let Some(dec) = render_activity_step(ui, &steps[li], messages, false) {
                             decision = Some(dec);
                         }
                     }
@@ -1914,6 +2036,7 @@ fn render_thinking_block(
     thinking: &str,
     expanded: &mut bool,
     actively_thinking: bool,
+    show_spinner: bool,
 ) {
     let row_w = ui.available_width().max(80.0);
     let (row_r, resp) = ui.allocate_exact_size(Vec2::new(row_w, 24.0), Sense::click());
@@ -1930,7 +2053,7 @@ fn render_thinking_block(
         Pos2::new(row_r.min.x + 12.0, row_r.center().y),
         Vec2::splat(12.0),
     );
-    if actively_thinking {
+    if actively_thinking && show_spinner {
         let mut sp_ui = ui.new_child(egui::UiBuilder::new().max_rect(ir));
         sp_ui.spinner();
     } else {
@@ -1977,7 +2100,11 @@ fn render_thinking_block(
     }
 }
 
-fn render_tool_row(ui: &mut egui::Ui, tc: &mut ToolCallRecord) -> Option<(bool, bool)> {
+fn render_tool_row(
+    ui: &mut egui::Ui,
+    tc: &mut ToolCallRecord,
+    show_spinner: bool,
+) -> Option<(bool, bool)> {
     let mut decision = None;
 
     // Awaiting approval gets a prominent, clean approval card
@@ -2042,8 +2169,12 @@ fn render_tool_row(ui: &mut egui::Ui, tc: &mut ToolCallRecord) -> Option<(bool, 
     let icon_r = Rect::from_center_size(Pos2::new(row_r.min.x + 12.0, row_r.center().y), Vec2::splat(13.0));
     match tc.status {
         ToolCallStatus::Running => {
-            let mut sp_ui = ui.new_child(egui::UiBuilder::new().max_rect(icon_r));
-            sp_ui.spinner();
+            if show_spinner {
+                let mut sp_ui = ui.new_child(egui::UiBuilder::new().max_rect(icon_r));
+                sp_ui.spinner();
+            } else {
+                ti::paint(ui.painter(), icon_r, tool_icon(&tc.name), theme::select());
+            }
         }
         ToolCallStatus::Done => {
             ti::paint(ui.painter(), icon_r, tool_icon(&tc.name), OK_GREEN);
@@ -2361,9 +2492,13 @@ fn render_context_ring_btn(ui: &mut egui::Ui, snap: &ContextSnapshot) -> egui::R
     let pct = (snap.fraction * 100.0).round() as u32;
     let ring_col = context_ring_color(snap.fraction);
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-    if resp.hovered() {
-        ui.painter().circle_filled(r.center(), 13.0, pill_bg());
-    }
+    ui.painter().circle_filled(
+        r.center(),
+        12.0,
+        if resp.hovered() { pill_bg() } else { composer_bg() },
+    );
+    ui.painter()
+        .circle_stroke(r.center(), 12.0, Stroke::new(1.0, composer_border()));
 
     let center = r.center();
     let radius = 6.8;

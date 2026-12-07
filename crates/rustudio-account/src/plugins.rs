@@ -29,8 +29,10 @@
 //!   + `fileContent` (model/x-rbxm), then `GET …/operations/{id}` until done
 //!   (`Data/Upload.ashx` no longer takes plugins: 307 to request-error 404).
 //!
-//! No call here changes the account's plugin list (plugin-metadata writes):
-//! rustudio keeps its own enabled / installed state on disk.
+//! Plugin metadata writes (`POST` / `PATCH` / `PATCH /batch` / `DELETE`
+//! on `studio-user-data-api/plugin-metadata`) mirror local installs, updates,
+//! uninstalls, enable switches, and auto-update switches back to the Roblox
+//! account, matching Roblox Studio's `PluginMetadataStore`.
 
 use std::collections::HashMap;
 
@@ -42,6 +44,7 @@ use crate::Error;
 
 pub const APIS: &str = "https://apis.roblox.com";
 pub const PLUGIN_METADATA_URL: &str = "https://apis.roblox.com/studio-user-data-api/plugin-metadata";
+pub const PLUGIN_METADATA_BATCH_URL: &str = "https://apis.roblox.com/studio-user-data-api/plugin-metadata/batch";
 pub const PLUGIN_INFO_URL: &str = "https://apis.roblox.com/studio-plugin-api/v1/plugins";
 pub const ITEM_DETAILS_URL: &str = "https://apis.roblox.com/toolbox-service/v1/items/details";
 pub const PERMISSIONS_URL: &str = "https://apis.roblox.com/studio-user-settings/plugin-permissions/v2/plugins";
@@ -224,6 +227,81 @@ pub fn installed(s: &Session) -> std::result::Result<Vec<CloudPlugin>, Failure> 
     let v = get_json(s, PLUGIN_METADATA_URL)?;
     let mut seen = std::collections::HashSet::new();
     Ok(parse_installed(&v).into_iter().filter(|p| seen.insert(p.plugin_asset_id)).collect())
+}
+
+fn send_json_csrf(s: &Session, method: &str, url: &str, body: &[u8]) -> std::result::Result<(u16, String), Failure> {
+    let mut wait = 2;
+    loop {
+        let (st, t) = s.send_csrf(method, url, "application/json", body).map_err(http_err)?;
+        if st != 429 || wait > 8 {
+            return Ok((st, t));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(wait));
+        wait *= 2;
+    }
+}
+
+/// Updates an installed plugin's metadata row in Roblox's cloud store
+/// (`PATCH studio-user-data-api/plugin-metadata`), falling back to `POST`
+/// if the account does not yet have a row for that plugin.
+pub fn upsert_metadata(s: &Session, row: &CloudPlugin) -> std::result::Result<(), Failure> {
+    let body = serde_json::to_vec(row).map_err(|e| Failure::Other(e.to_string()))?;
+    let (st, t) = send_json_csrf(s, "PATCH", PLUGIN_METADATA_URL, &body)?;
+    if (200..300).contains(&st) {
+        return Ok(());
+    }
+    if st == 404 {
+        let (st2, t2) = send_json_csrf(s, "POST", PLUGIN_METADATA_URL, &body)?;
+        if (200..300).contains(&st2) {
+            return Ok(());
+        }
+        return Err(Failure::from_reply(st2, &t2));
+    }
+    Err(Failure::from_reply(st, &t))
+}
+
+/// Creates an installed plugin's metadata row in Roblox's cloud store
+/// (`POST studio-user-data-api/plugin-metadata`), falling back to `PATCH`
+/// if the row already exists.
+pub fn create_metadata(s: &Session, row: &CloudPlugin) -> std::result::Result<(), Failure> {
+    let body = serde_json::to_vec(row).map_err(|e| Failure::Other(e.to_string()))?;
+    let (st, t) = send_json_csrf(s, "POST", PLUGIN_METADATA_URL, &body)?;
+    if (200..300).contains(&st) {
+        return Ok(());
+    }
+    if st == 409 {
+        let (st2, t2) = send_json_csrf(s, "PATCH", PLUGIN_METADATA_URL, &body)?;
+        if (200..300).contains(&st2) {
+            return Ok(());
+        }
+        return Err(Failure::from_reply(st2, &t2));
+    }
+    Err(Failure::from_reply(st, &t))
+}
+
+/// Updates multiple installed plugin metadata rows in one call
+/// (`PATCH studio-user-data-api/plugin-metadata/batch`).
+pub fn update_metadata_batch(s: &Session, rows: &[CloudPlugin]) -> std::result::Result<(), Failure> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let body = serde_json::to_vec(rows).map_err(|e| Failure::Other(e.to_string()))?;
+    let (st, t) = send_json_csrf(s, "PATCH", PLUGIN_METADATA_BATCH_URL, &body)?;
+    if (200..300).contains(&st) {
+        return Ok(());
+    }
+    Err(Failure::from_reply(st, &t))
+}
+
+/// Removes an installed plugin from Roblox's cloud metadata list
+/// (`DELETE studio-user-data-api/plugin-metadata/{pluginAssetId}`).
+pub fn delete_metadata(s: &Session, asset_id: u64) -> std::result::Result<(), Failure> {
+    let url = format!("{PLUGIN_METADATA_URL}/{asset_id}");
+    let (st, t) = send_json_csrf(s, "DELETE", &url, b"")?;
+    if (200..300).contains(&st) || st == 404 {
+        return Ok(());
+    }
+    Err(Failure::from_reply(st, &t))
 }
 
 pub fn parse_installed(v: &Value) -> Vec<CloudPlugin> {
@@ -607,5 +685,26 @@ mod tests {
         assert_eq!(Failure::from_reply(401, ""), Failure::SignedOut);
         assert_eq!(Failure::from_reply(403, r#"{"errors":[{"code":0,"message":"User is not authorized to access Asset."}]}"#), Failure::NotOwned);
         assert_eq!(Failure::from_reply(409, "Asset is moderated"), Failure::Moderated);
+    }
+
+    #[test]
+    fn cloud_plugin_serializes_studio_schema() {
+        let row = CloudPlugin {
+            plugin_asset_id: 4725618216,
+            asset_version_id: 856856984098,
+            latest_version: 856856984098,
+            enabled: true,
+            moderated: false,
+            plugin_name: "Moon Animator 2".into(),
+            auto_update_enabled: false,
+        };
+        let v: Value = serde_json::to_value(&row).unwrap();
+        assert_eq!(v["pluginAssetId"], 4725618216u64);
+        assert_eq!(v["assetVersionId"], 856856984098u64);
+        assert_eq!(v["latestVersion"], 856856984098u64);
+        assert_eq!(v["enabled"], true);
+        assert_eq!(v["moderated"], false);
+        assert_eq!(v["pluginName"], "Moon Animator 2");
+        assert_eq!(v["autoUpdateEnabled"], false);
     }
 }

@@ -124,6 +124,20 @@ pub struct InstalledMeta {
     pub local_only: bool,
 }
 
+impl InstalledMeta {
+    pub fn to_cloud(&self) -> rustudio_account::plugins::CloudPlugin {
+        rustudio_account::plugins::CloudPlugin {
+            plugin_asset_id: self.plugin_asset_id,
+            asset_version_id: self.asset_version_id,
+            latest_version: self.latest_version,
+            enabled: self.enabled,
+            moderated: self.moderated,
+            plugin_name: self.plugin_name.clone(),
+            auto_update_enabled: self.auto_update_enabled,
+        }
+    }
+}
+
 fn yes() -> bool {
     true
 }
@@ -518,6 +532,53 @@ impl Store {
         self.save().map_err(|e| e.to_string())
     }
 
+    pub fn cloud_row(&self, asset_id: u64) -> Option<rustudio_account::plugins::CloudPlugin> {
+        self.meta
+            .plugin_metadata
+            .iter()
+            .find(|m| m.plugin_asset_id == asset_id)
+            .map(InstalledMeta::to_cloud)
+    }
+
+    pub fn mark_cloud_synced(&mut self, asset_id: u64) {
+        if let Some(m) = self.meta.plugin_metadata.iter_mut().find(|m| m.plugin_asset_id == asset_id) {
+            if m.local_only {
+                m.local_only = false;
+                let _ = self.save();
+            }
+        }
+    }
+
+    pub fn mark_cloud_deleted(&mut self, asset_id: u64) {
+        if self.meta.uninstalled.remove(&asset_id) {
+            let _ = self.save();
+        }
+    }
+
+    /// Installed rows where our local store already has the current Creator Store
+    /// version (`asset_version_id == latest_version`) while Roblox's cloud
+    /// metadata still records an older `asset_version_id`.
+    pub fn stale_cloud_rows(
+        &self,
+        cloud: &[rustudio_account::plugins::CloudPlugin],
+    ) -> Vec<rustudio_account::plugins::CloudPlugin> {
+        let by_id: std::collections::HashMap<u64, &rustudio_account::plugins::CloudPlugin> =
+            cloud.iter().map(|r| (r.plugin_asset_id, r)).collect();
+        self.meta
+            .plugin_metadata
+            .iter()
+            .filter(|m| {
+                m.asset_version_id != 0
+                    && m.latest_version != 0
+                    && m.asset_version_id == m.latest_version
+                    && by_id
+                        .get(&m.plugin_asset_id)
+                        .is_some_and(|c| c.asset_version_id != m.asset_version_id)
+            })
+            .map(InstalledMeta::to_cloud)
+            .collect()
+    }
+
     /// Stores a downloaded plugin version and records it (installs, or
     /// updates to that version). Keeps the account's flags when the row
     /// exists; a new row is enabled.
@@ -823,6 +884,70 @@ pub(crate) mod tests {
         s.install_bytes(InstalledMeta { plugin_asset_id: 1, asset_version_id: 10, enabled: true, ..Default::default() }, &tiny_rbxm()).unwrap();
         s.merge_cloud(&[row(1, true)]);
         assert!(s.get("cloud_1").is_some());
+    }
+
+    #[test]
+    fn stale_cloud_rows_only_reports_local_up_to_date_ahead_of_cloud() {
+        use rustudio_account::plugins::{CloudPlugin, PluginInfo};
+        let root = tmp("stale-cloud");
+        let mut s = Store::open(root.clone(), root.join("Plugins"), 1);
+        // Plugin 1: locally already at latest v20, cloud still at v10 -> stale (should push).
+        s.install_bytes(
+            InstalledMeta {
+                plugin_asset_id: 1,
+                asset_version_id: 20,
+                latest_version: 20,
+                enabled: true,
+                plugin_name: "P1".into(),
+                ..Default::default()
+            },
+            &tiny_rbxm(),
+        )
+        .unwrap();
+        // Plugin 2: locally at v10, cloud already at latest v20 -> do NOT push (would regress).
+        s.install_bytes(
+            InstalledMeta {
+                plugin_asset_id: 2,
+                asset_version_id: 10,
+                latest_version: 20,
+                enabled: true,
+                plugin_name: "P2".into(),
+                ..Default::default()
+            },
+            &tiny_rbxm(),
+        )
+        .unwrap();
+        // Plugin 3: both local and cloud at v30 -> already in sync.
+        s.install_bytes(
+            InstalledMeta {
+                plugin_asset_id: 3,
+                asset_version_id: 30,
+                latest_version: 30,
+                enabled: true,
+                plugin_name: "P3".into(),
+                ..Default::default()
+            },
+            &tiny_rbxm(),
+        )
+        .unwrap();
+
+        let cloud = vec![
+            CloudPlugin { plugin_asset_id: 1, asset_version_id: 10, latest_version: 10, enabled: true, moderated: false, plugin_name: "P1".into(), auto_update_enabled: false },
+            CloudPlugin { plugin_asset_id: 2, asset_version_id: 20, latest_version: 20, enabled: true, moderated: false, plugin_name: "P2".into(), auto_update_enabled: false },
+            CloudPlugin { plugin_asset_id: 3, asset_version_id: 30, latest_version: 30, enabled: true, moderated: false, plugin_name: "P3".into(), auto_update_enabled: false },
+        ];
+        let mut info = std::collections::HashMap::new();
+        info.insert(1, PluginInfo { id: 1, version_id: 20, ..Default::default() });
+        info.insert(2, PluginInfo { id: 2, version_id: 20, ..Default::default() });
+        info.insert(3, PluginInfo { id: 3, version_id: 30, ..Default::default() });
+        s.merge_cloud(&cloud);
+        s.merge_details(&info, &std::collections::HashMap::new());
+
+        let stale = s.stale_cloud_rows(&cloud);
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].plugin_asset_id, 1);
+        assert_eq!(stale[0].asset_version_id, 20);
+        assert_eq!(stale[0].latest_version, 20);
     }
 
     #[test]

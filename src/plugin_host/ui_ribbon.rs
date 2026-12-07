@@ -981,16 +981,14 @@ impl Editor {
             }
         });
         let total = x;
-        let avail = ui.available_width();
-        let (strip, resp) = ui.allocate_exact_size(Vec2::new(avail, STRIP_H), Sense::hover());
-        // Wheel scrolls sideways when the strip doesn't fit (no bar).
-        if resp.hovered() && total > strip.width() {
-            let d = ui.input(|i| i.smooth_scroll_delta);
-            self.plugin_bar.scroll -= d.y + d.x;
-        }
-        self.plugin_bar.scroll = self.plugin_bar.scroll.clamp(0.0, (total - strip.width()).max(0.0));
-        let ox = strip.min.x - self.plugin_bar.scroll;
-        let painter = ui.painter_at(strip);
+        // `studio_ribbon` owns horizontal scrolling, drag/fling, and overflow
+        // fades for every tab (including Plugins + addon toolbar buttons), so
+        // allocate our exact content width and clip to the visible ribbon rect.
+        self.plugin_bar.scroll = 0.0;
+        let (strip, _) = ui.allocate_exact_size(Vec2::new(total.max(0.0), STRIP_H), Sense::hover());
+        let vis = strip.intersect(ui.clip_rect());
+        let ox = strip.min.x;
+        let painter = ui.painter_at(vis);
         for d in dividers {
             let r = Rect::from_min_size(egui::pos2(ox + d, strip.min.y + 4.0), Vec2::new(1.0, STRIP_H - 6.0));
             painter.rect_filled(r, 0.0, theme::divider());
@@ -1002,12 +1000,12 @@ impl Editor {
             let b = &groups[gi].buttons[bi];
             let cell = Rect::from_min_size(egui::pos2(ox + cx, strip.min.y), Vec2::new(w, STRIP_H));
             self.plugin_bar.rects.push((format!("{}/{}", groups[gi].name, b.id), cell));
-            if !cell.intersects(strip) {
+            if !cell.intersects(vis) {
                 continue;
             }
             let usable = b.enabled && (!hidden || b.clickable_when_viewport_hidden);
             let id = egui::Id::new(("plugin_button", b.r));
-            let resp = ui.interact(cell.intersect(strip), id, Sense::click());
+            let resp = ui.interact(cell.intersect(vis), id, Sense::click());
             let boxr = Rect::from_center_size(egui::pos2(cell.center().x, strip.min.y + 1.0 + BOX / 2.0), Vec2::splat(BOX));
             if b.active {
                 painter.rect_filled(boxr, 4.0, active_box());

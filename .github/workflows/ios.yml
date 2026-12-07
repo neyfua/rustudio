@@ -59,6 +59,9 @@ jobs:
             unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/Rustudio'
             unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/api-dump.json'
             unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/Info.plist'
+            PLIST=$(unzip -p "$IPA" Payload/Rustudio.app/Info.plist | plutil -p -)
+            echo "$PLIST" | grep -q 'UILaunchStoryboardName'
+            echo "$PLIST" | grep -q 'UIFileSharingEnabled'
           fi
 
       - uses: actions/upload-artifact@v4

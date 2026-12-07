@@ -26,6 +26,10 @@ struct PlayerApp {
     game: Game,
     host: PlayerHost,
     run: RunHarness,
+    /// Explicit multi-client count (`--play-multi N`, 0..=8) if passed; when
+    /// `None`, falls back to `rustudio_settings::clients()` (`--clients N` /
+    /// `RUSTUDIO_CLIENTS`) and uses multi-client Play when > 1.
+    multi_clients: Option<usize>,
     last_frame: Instant,
     last_work_ms: f32,
     applied_theme_rev: u64,
@@ -41,6 +45,7 @@ impl PlayerApp {
         open: Option<PathBuf>,
         run: RunHarness,
         demo: bool,
+        multi_clients: Option<usize>,
     ) -> Self {
         rustudio_engine::ti::install(ctx);
         theme::apply(ctx);
@@ -99,7 +104,8 @@ impl PlayerApp {
             && run.input.actions.is_empty() && run.shots.is_empty()
             && std::env::var_os("RUSTUDIO_NO_LAYOUT").is_none();
         game.show_core_gui = run.show_core_gui;
-        Self { game, host: PlayerHost::default(), run, last_frame: Instant::now(), last_work_ms: 0.0, applied_theme_rev: theme::rev(), profiler: None }
+        game.allow_multi_window = false;
+        Self { game, host: PlayerHost::default(), run, multi_clients, last_frame: Instant::now(), last_work_ms: 0.0, applied_theme_rev: theme::rev(), profiler: None }
     }
 
     fn frame(&mut self, ui: &mut egui::Ui) {
@@ -190,7 +196,17 @@ impl PlayerApp {
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, game.viewport_rect);
         if self.run.start_play && game.viewport_rect.is_positive() && game.frame_no >= 2 {
             self.run.start_play = false;
-            if game.use_gameplay_worker() {
+            let multi = self.multi_clients.or_else(|| {
+                let n = rustudio_core::rustudio_settings::clients();
+                (n > 1).then_some(n)
+            });
+            if let Some(n) = multi {
+                if game.use_gameplay_worker() {
+                    game.start_play_multi_threaded(n, &mut self.host, false, None);
+                } else {
+                    game.start_play_multi(n, &mut self.host, false, None);
+                }
+            } else if game.use_gameplay_worker() {
                 game.start_play_threaded(RunMode::Play, &mut self.host, false, None);
             } else {
                 game.start_play(RunMode::Play, &mut self.host, false, None);
@@ -269,6 +285,7 @@ pub fn run() -> eframe::Result<()> {
     let mut headless = false;
     let mut no_render = false;
     let mut show_core_ui: Option<bool> = None;
+    let mut multi_clients: Option<usize> = None;
     let mut args = argv.iter().skip(1).cloned();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -385,16 +402,40 @@ pub fn run() -> eframe::Result<()> {
                     None => eprintln!("--rdrag: can't read {v:?} (DX,DY@SECONDS)"),
                 }
             }
+            "--clients" => {
+                let v = args.next().unwrap_or_default();
+                match v.parse::<usize>() {
+                    Ok(n) if n >= 1 => rustudio_core::rustudio_settings::set_clients(n),
+                    _ => {
+                        eprintln!("--clients: expected integer >= 1, got {v:?}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--play-multi" => {
+                let n: usize = args
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| {
+                        eprintln!("--play-multi requires a client count (0..=8)");
+                        std::process::exit(2);
+                    });
+                multi_clients = Some(n.min(8));
+            }
             "--luau" => {
-                // --luau server|client FILE@S
+                // --luau server|client[:N] FILE@S
                 let side = args.next().unwrap_or_default();
                 let v = args.next().unwrap_or_default();
                 match v.rsplit_once('@').and_then(|(f, at)| {
                     Some((std::fs::read_to_string(f).ok()?, at.parse::<f32>().ok()?))
                 }) {
-                    Some((code, at)) => {
-                        actions.push((at, HarnessAction::Luau(side != "client", code)))
-                    }
+                    Some((code, at)) => match HarnessAction::parse_luau(&side, code) {
+                        Ok(act) => actions.push((at, act)),
+                        Err(e) => {
+                            eprintln!("{e}");
+                            std::process::exit(2);
+                        }
+                    },
                     None => eprintln!("--luau: can't read {v:?} (FILE@SECONDS)"),
                 }
             }
@@ -416,6 +457,18 @@ pub fn run() -> eframe::Result<()> {
                     }
                 }
             }
+            "--rtt" => {
+                let v = args.next().unwrap_or_default();
+                match v.parse::<f64>() {
+                    Ok(ms) if ms.is_finite() && ms >= 0.0 => {
+                        rustudio_core::rustudio_settings::set_rtt_ms(ms);
+                    }
+                    _ => {
+                        eprintln!("--rtt: expected non-negative milliseconds, got {v:?}");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--result" => result = args.next().map(PathBuf::from),
             "--demo" => demo = true,
             "--headless" => headless = true,
@@ -428,7 +481,7 @@ pub fn run() -> eframe::Result<()> {
             // (read at the start of main)
             "--audio" | "--play" | "--play-only" | "--no-ui" => {}
             "-h" | "--help" => {
-                println!("usage: rustudio-player [PLACE] [--headless | --no-render] [--seconds N] [--result FILE]");
+                println!("usage: rustudio-player [PLACE] [--clients N | --play-multi N] [--luau server|client[:N] FILE@S] [--headless | --no-render] [--seconds N] [--result FILE]");
                 return Ok(());
             }
             _ if a.starts_with("--") => {
@@ -461,6 +514,12 @@ pub fn run() -> eframe::Result<()> {
     rustudio_core::rustudio_settings::init(std::env::var_os("RUSTUDIO_LAYOUT").is_some());
     if profile_capture.is_none() {
         rustudio_core::profiler::load_saved_config();
+    }
+    // A place played from the start: its client's CoreScripts decode while
+    // the window makes its GPU device.
+    #[cfg(not(target_arch = "wasm32"))]
+    if open.is_some() {
+        crate::play::prefetch_for_play();
     }
     if let Some(dt) = fixed_dt {
         rustudio_core::sim_clock::enable(dt);
@@ -519,7 +578,7 @@ pub fn run() -> eframe::Result<()> {
             wgpu_options,
             // (RUSTUDIO_HEADLESS_HZ paces a bench too: frame work at a display's rate)
             offscreen::Options { size: [width, height], render: !no_render, paced: !bench_mode || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some() },
-            move |ctx, rs| PlayerApp::new(ctx, rs, None, open, run, demo),
+            move |ctx, rs| PlayerApp::new(ctx, rs, None, open, run, demo, multi_clients),
             PlayerApp::frame,
         );
         drain_render_thread();
@@ -540,7 +599,7 @@ pub fn run() -> eframe::Result<()> {
     let result = eframe::run_native("rustudio-player", options, Box::new(move |cc| {
         use eframe::egui_wgpu::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
         let wayland = cc.window_handle().ok().map(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)));
-        Ok(Box::new(PlayerApp::new(&cc.egui_ctx, cc.wgpu_render_state.clone(), wayland, open, run, demo)))
+        Ok(Box::new(PlayerApp::new(&cc.egui_ctx, cc.wgpu_render_state.clone(), wayland, open, run, demo, multi_clients)))
     }));
     drain_render_thread();
     let code = EXIT_CODE.load(std::sync::atomic::Ordering::Relaxed);

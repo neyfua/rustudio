@@ -93,9 +93,33 @@ impl Bundle {
     }
 }
 
-/// On mobile browsers (iOS Safari ~1 GB Jetsam cap), keep dynamically fetched
-/// `rbxassetid://` binaries bounded in FIFO order so raw PNG/DDS/mesh/sound
-/// blobs don't grow WASM linear memory unboundedly.
+/// True on browsers with strict per-tab RAM limits (mobile Safari/Android,
+/// Xbox Edge SRA sandbox, or mobile-SoC tablets) where eager multi-thousand
+/// file packs and unbounded dynamic asset caches risk OOM tab kills.
+#[cfg(target_arch = "wasm32")]
+fn constrained_memory_browser() -> bool {
+    if crate::rustudio_settings::mobile_ui() {
+        return true;
+    }
+    static CONSTRAINED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CONSTRAINED.get_or_init(|| {
+        use wasm_bindgen::JsCast;
+        let Some(w) = web_sys::window() else { return false };
+        let call = |name: &str| {
+            js_sys::Reflect::get(&w, &name.into())
+                .ok()
+                .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+                .and_then(|f| f.call0(&w).ok())
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        };
+        call("__rswIsXbox") || call("__rswIsMobileGpu")
+    })
+}
+
+/// On mobile/console browsers (iOS Safari ~1 GB Jetsam cap, Xbox Edge SRA),
+/// keep dynamically fetched `rbxassetid://` binaries bounded in FIFO order so
+/// raw PNG/DDS/mesh/sound blobs don't grow WASM linear memory unboundedly.
 #[cfg(target_arch = "wasm32")]
 const MOBILE_RBX_DYNAMIC_MAX_BYTES: usize = 24 * 1024 * 1024;
 
@@ -120,7 +144,7 @@ impl DynamicRbxStore {
         }
         self.total_bytes = self.total_bytes.saturating_add(len);
         #[cfg(target_arch = "wasm32")]
-        if crate::rustudio_settings::mobile_ui() {
+        if constrained_memory_browser() {
             self.trim_to(MOBILE_RBX_DYNAMIC_MAX_BYTES, Some(id));
         }
     }
@@ -210,10 +234,11 @@ pub fn ensure_sounds_loading() -> bool {
 /// pack. Returns `true` if a load is now in flight.
 #[cfg(target_arch = "wasm32")]
 pub fn ensure_svg_textures_loading() -> bool {
-    // On mobile browsers (iOS Safari ~1 GB Jetsam cap), skip downloading and
-    // unpacking the 2,488-file desktop ribbon SVG zip into WASM linear memory
-    // unless the user explicitly opted into extra packs (`?extra=1`).
-    if crate::rustudio_settings::mobile_ui() {
+    // On mobile and console browsers (iOS Safari ~1 GB Jetsam cap, Xbox Edge
+    // SRA sandbox), skip downloading and unpacking the 7,473-file desktop
+    // ribbon SVG zip (~73 MB WASM heap) unless the user explicitly opted into
+    // extra packs (`?extra=1`).
+    if constrained_memory_browser() {
         let allow = web_sys::window()
             .and_then(|w| w.location().search().ok())
             .is_some_and(|s| s.contains("extra=1"));
@@ -287,7 +312,7 @@ pub fn install_bundle(gz_bytes: &[u8]) -> Result<usize, String> {
     }
     let count = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
     #[cfg(target_arch = "wasm32")]
-    let mobile = crate::rustudio_settings::mobile_ui();
+    let mobile = constrained_memory_browser();
     #[cfg(not(target_arch = "wasm32"))]
     let mobile = false;
 
@@ -337,7 +362,7 @@ pub fn install_bundle(gz_bytes: &[u8]) -> Result<usize, String> {
 /// Inserts a single Studio file into the in-memory VFS (used by browser CDN fallback).
 pub fn insert_studio_file(orig_path: &str, data: Vec<u8>) -> Result<(), String> {
     #[cfg(target_arch = "wasm32")]
-    let mobile = crate::rustudio_settings::mobile_ui();
+    let mobile = constrained_memory_browser();
     #[cfg(not(target_arch = "wasm32"))]
     let mobile = false;
     let mut b = BUNDLE.write().map_err(|_| "studio vfs poisoned".to_string())?;
@@ -356,7 +381,7 @@ pub fn install_zip_entries(
     filter: impl Fn(&str) -> bool,
 ) -> Result<usize, String> {
     #[cfg(target_arch = "wasm32")]
-    let mobile = crate::rustudio_settings::mobile_ui();
+    let mobile = constrained_memory_browser();
     #[cfg(not(target_arch = "wasm32"))]
     let mobile = false;
 

@@ -57,6 +57,86 @@ impl LiveJoint {
     }
 }
 
+/// What the per-frame constraint scans read of each constraint's own properties,
+/// kept between frames. A networked client lists every character's constraints
+/// (about 50 each) and read their properties again every frame for
+/// `acts_on_simulated` and `apply_joints`' NoCollisionConstraint pairs: 0.9 ms a
+/// frame in a 12-player lobby. An entry goes when a journal mark names its
+/// constraint (`forget`); what it read of other instances (an attachment's part,
+/// a legacy mover's part) is checked against the document on each use.
+#[derive(Default)]
+pub(super) struct JointReads {
+    named: rustc_hash::FxHashMap<Ref, Named>,
+    /// A NoCollisionConstraint's Enabled, Part0 and Part1 (not yet checked to exist).
+    no_collide: rustc_hash::FxHashMap<Ref, (bool, Option<Ref>, Option<Ref>)>,
+}
+
+impl JointReads {
+    /// Drops what the joint journal's marks may have changed.
+    pub(super) fn forget(&mut self, marks: &doc::Marks) {
+        match marks {
+            doc::Marks::All => {
+                self.named.clear();
+                self.no_collide.clear();
+            }
+            doc::Marks::Some(ms) => {
+                if self.named.is_empty() && self.no_collide.is_empty() {
+                    return;
+                }
+                for m in ms {
+                    let (doc::Mark::Prop(r, _) | doc::Mark::Tree(r)) = m;
+                    self.named.remove(r);
+                    self.no_collide.remove(r);
+                }
+            }
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.named.clear();
+        self.no_collide.clear();
+    }
+}
+
+/// The parts a constraint names (`acts_on_simulated`), read when each attachment
+/// sits directly in its part.
+struct Named {
+    parts: [Option<Ref>; 5],
+    /// Instances and the parent each had when read: still so, or the entry is stale.
+    held: [Option<(Ref, Ref)>; 3],
+}
+
+impl Named {
+    /// None when an attachment isn't directly in a part (or is gone): read in full.
+    fn read(doc: &Document, r: Ref, inst: &rbx_dom_weak::Instance) -> Option<Named> {
+        let mut n = Named { parts: [None; 5], held: [None; 3] };
+        let (mut np, mut nh) = (0, 0);
+        for a in [ref_prop(doc, r, "Attachment0"), ref_prop(doc, r, "Attachment1")].into_iter().flatten() {
+            let parent = doc.dom.get_by_ref(a)?.parent();
+            if !doc::is_a(&doc.dom.get_by_ref(parent)?.class, "BasePart") {
+                return None;
+            }
+            n.held[nh] = Some((a, parent));
+            nh += 1;
+            n.parts[np] = Some(parent);
+            np += 1;
+        }
+        for p in [ref_prop(doc, r, "Part0"), ref_prop(doc, r, "Part1")].into_iter().flatten() {
+            n.parts[np] = Some(p);
+            np += 1;
+        }
+        if inst.class.starts_with("Body") || inst.class == "RocketPropulsion" {
+            n.held[nh] = Some((r, inst.parent()));
+            n.parts[np] = Some(inst.parent());
+        }
+        Some(n)
+    }
+
+    fn holds(&self, doc: &Document) -> bool {
+        self.held.iter().flatten().all(|&(x, parent)| doc.dom.get_by_ref(x).is_some_and(|i| i.parent() == parent))
+    }
+}
+
 /// One end of a constraint: its body (None = fixed: the ground body) and
 /// the attachment's frame in that body (world frame for a fixed end).
 struct End {
@@ -166,8 +246,14 @@ impl Physics {
             // (ContactStore::no_collide); it is no rapier joint (the collision pipeline
             // ignores joints).
             if self.studio.is_some() {
-                if bool_prop(doc, r, "Enabled", true) {
-                    if let Some((p0, p1)) = joint_parts(doc, r) {
+                // (Enabled, Part0, Part1 kept: `JointReads`; joint_parts' parts must exist.)
+                let (enabled, p0, p1) = *self.joint_reads.no_collide.entry(r).or_insert_with(|| {
+                    let raw = |name: &str| ref_prop(doc, r, name);
+                    (bool_prop(doc, r, "Enabled", true), raw("Part0"), raw("Part1"))
+                });
+                if enabled {
+                    let exists = |p: Option<Ref>| p.filter(|p| doc.dom.get_by_ref(*p).is_some());
+                    if let (Some(p0), Some(p1)) = (exists(p0), exists(p1)) {
                         if let (Some(c0), Some(c1)) = (self.collider_of_part(p0), self.collider_of_part(p1)) {
                             let (a, b) = (c0.into_raw_parts().0, c1.into_raw_parts().0);
                             no_collide.insert((a.min(b), a.max(b)));
@@ -525,6 +611,21 @@ pub(super) struct SjCache {
     volatile: Vec<usize>,
     /// Constraint / attachment / part → the indices whose description reads it.
     deps: HashMap<Ref, Vec<u32>>,
+    /// Each constraint's own properties as last read (`studio_desc_kept`), dropped
+    /// with a mark naming it.
+    kept: Vec<Option<Kept>>,
+}
+
+/// What `studio_desc` read of a constraint's own properties.
+#[derive(Clone)]
+pub(super) struct Kept {
+    enabled: bool,
+    a0: Option<Ref>,
+    a1: Option<Ref>,
+    one: bool,
+    /// The class's properties and their `off` (`studio_class`); None for the
+    /// classes that read live state too.
+    class: Option<(SClass, bool)>,
 }
 
 /// Compares two descendants of `ws` in `WeakDom::descendants_of(ws)` pre-order
@@ -581,7 +682,9 @@ impl Physics {
         // part turns simulated (ownership) is picked up then.
         let listed = seen.len();
         if self.all_external {
-            refs.retain(|r| self.acts_on_simulated(doc, *r));
+            let mut reads = std::mem::take(&mut self.joint_reads);
+            refs.retain(|r| self.acts_on_simulated(doc, *r, &mut reads));
+            self.joint_reads = reads;
             seen = refs.iter().copied().collect();
         }
         // Drop constraints/movers outside Workspace up front (O(depth * |seen|))
@@ -671,7 +774,7 @@ impl Physics {
         }
         let _descs = rustudio_core::bench::scope("sj_descs");
         let mut cache = if full { None } else { self.sj_cache.take() };
-        let dirty: Vec<usize> = match (&cache, &marks) {
+        let dirty: Vec<usize> = match (&mut cache, &marks) {
             (Some(c), doc::Marks::Some(ms)) => {
                 let mut d: Vec<usize> = c.volatile.clone();
                 for m in ms {
@@ -680,6 +783,12 @@ impl Physics {
                     };
                     if let Some(v) = c.deps.get(&r) {
                         d.extend(v.iter().map(|&i| i as usize));
+                        // A mark on the constraint itself: its own properties again.
+                        for &i in v {
+                            if c.refs[i as usize] == r {
+                                c.kept[i as usize] = None;
+                            }
+                        }
                     }
                 }
                 d.sort_unstable();
@@ -692,7 +801,7 @@ impl Physics {
             Some(mut c) => {
                 for &i in &dirty {
                     let r = c.refs[i];
-                    c.descs[i] = self.studio_desc_of(doc, ws, r);
+                    c.descs[i] = self.studio_desc_of(doc, ws, r, &mut c.kept[i]);
                     c.no_collide_pairs[i] = self.studio_no_collide_pair(doc, ws, r);
                 }
                 c
@@ -706,9 +815,12 @@ impl Physics {
                     no_collide_pairs: Vec::with_capacity(refs.len()),
                     volatile: Vec::new(),
                     deps: HashMap::default(),
+                    kept: Vec::with_capacity(refs.len()),
                 };
                 for (i, &r) in refs.iter().enumerate() {
-                    c.descs.push(self.studio_desc_of(doc, ws, r));
+                    let mut kept = None;
+                    c.descs.push(self.studio_desc_of(doc, ws, r, &mut kept));
+                    c.kept.push(kept);
                     c.no_collide_pairs.push(self.studio_no_collide_pair(doc, ws, r));
                     let mut dep = vec![r];
                     let mut live = self.hums.owned_movers.contains(&r)
@@ -834,7 +946,7 @@ impl Physics {
     /// a part it names (its attachments' parts, a legacy mover's parent part) has
     /// a body here, is a character's, or is one this function cannot place (kept,
     /// to be safe). False only when every part it names is a known fixed collider.
-    fn acts_on_simulated(&self, doc: &Document, r: Ref) -> bool {
+    fn acts_on_simulated(&self, doc: &Document, r: Ref, reads: &mut JointReads) -> bool {
         if self.hums.owned_movers.contains(&r) {
             return true;
         }
@@ -845,6 +957,19 @@ impl Physics {
                 || self.hums.desc_remap.contains_key(&p)
                 || self.humanoid_body_of(p).is_some()
         };
+        // The kept read: the same parts, so the same answer.
+        if reads.named.get(&r).is_some_and(|n| !n.holds(doc)) {
+            reads.named.remove(&r);
+        }
+        if !reads.named.contains_key(&r) {
+            if let Some(n) = Named::read(doc, r, inst) {
+                reads.named.insert(r, n);
+            }
+        }
+        if let Some(n) = reads.named.get(&r) {
+            let mut named = n.parts.iter().flatten().peekable();
+            return named.peek().is_none() || named.any(|&p| simulated(p));
+        }
         let mut named = 0;
         for a in [ref_prop(doc, r, "Attachment0"), ref_prop(doc, r, "Attachment1")].into_iter().flatten() {
             let Some(p) = attachment_part(doc, a) else { return true };
@@ -870,11 +995,11 @@ impl Physics {
 
     /// One constraint's description (a client-owned mover: as the client's DataModel has
     /// it, physics_humanoid.rs `set_owned_movers`, `owned_descs`).
-    fn studio_desc_of(&mut self, doc: &Document, ws: Ref, r: Ref) -> Option<solver_joints::Desc> {
+    fn studio_desc_of(&mut self, doc: &Document, ws: Ref, r: Ref, kept: &mut Option<Kept>) -> Option<solver_joints::Desc> {
         if self.hums.owned_movers.contains(&r) {
             return self.hums.owned_descs.get(&r).cloned();
         }
-        self.studio_desc(doc, ws, r)
+        self.studio_desc_kept(doc, ws, r, kept)
     }
 
     /// The part's assembly mass (Studio, the spring arbiter's; JOINT §5):
@@ -888,27 +1013,37 @@ impl Physics {
     }
 
     pub(super) fn studio_desc(&mut self, doc: &Document, ws: Ref, r: Ref) -> Option<solver_joints::Desc> {
+        self.studio_desc_kept(doc, ws, r, &mut None)
+    }
+
+    /// `studio_desc` reusing `kept`, what an earlier read of the constraint's own
+    /// properties found (filled when empty): a constraint whose ends are on a
+    /// Humanoid's body is read again every frame for its ends (`SjCache::volatile`),
+    /// about 50 a character, and reading every property again was most of that.
+    fn studio_desc_kept(&mut self, doc: &Document, ws: Ref, r: Ref, kept: &mut Option<Kept>) -> Option<solver_joints::Desc> {
         let class = doc.class_of(r)?;
         if !doc.is_ancestor(ws, r) || class == "NoCollisionConstraint" {
             return None;
         }
-        let n = |name: &str, d: f32| num(doc, r, name, d);
-        let on = |name: &str| bool_prop(doc, r, name, false);
-        let e = |name: &str, d: u32| enum_u32(doc.prop(r, name)).unwrap_or(d);
-        let v = |name: &str| vec3_of(doc.prop(r, name)).filter(|v| !v.is_nan()).unwrap_or(Vec3::ZERO);
-        let inf = f32::INFINITY;
         let legacy = class.starts_with("Body") || class == "RocketPropulsion";
         let legacy_joint = matches!(class.as_str(), "Rotate" | "RotateV" | "RotateP");
-        let mut enabled = legacy || bool_prop(doc, r, "Enabled", true);
-        let a0 = ref_prop(doc, r, "Attachment0");
-        let a1 = ref_prop(doc, r, "Attachment1");
-        // One-attachment classes / modes: B = the world (I.10, I.11, I.12, I.14)
-        let one = match class.as_str() {
-            "AlignPosition" | "AlignOrientation" => e("Mode", 1) == 0,
-            "VectorForce" | "Torque" | "LinearVelocity" => true,
-            "AngularVelocity" => a1.is_none(),
-            _ => false,
-        };
+        let k = kept.get_or_insert_with(|| {
+            let a1 = ref_prop(doc, r, "Attachment1");
+            Kept {
+                enabled: legacy || bool_prop(doc, r, "Enabled", true),
+                a0: ref_prop(doc, r, "Attachment0"),
+                a1,
+                // One-attachment classes / modes: B = the world (I.10, I.11, I.12, I.14)
+                one: match class.as_str() {
+                    "AlignPosition" | "AlignOrientation" => enum_u32(doc.prop(r, "Mode")).unwrap_or(1) == 0,
+                    "VectorForce" | "Torque" | "LinearVelocity" => true,
+                    "AngularVelocity" => a1.is_none(),
+                    _ => false,
+                },
+                class: None,
+            }
+        });
+        let (mut enabled, a0, a1, one) = (k.enabled, k.a0, k.a1, k.one);
         let end = |me: &Self, a: Option<Ref>| a.and_then(|a| me.joint_end(doc, a)).map(|x| {
             let mut s = studio_end(&x);
             s.mass = a.map_or(0.0, |a| me.studio_mass(doc, a));
@@ -979,6 +1114,40 @@ impl Physics {
         if !legacy && (a.body.is_none() && b.body.is_none() || a.body.is_some() && a.body == b.body) {
             enabled = false;
         }
+        // The constraint's own properties: kept while it has no mark (`Kept`), except
+        // for the classes that also read live state.
+        let (class, off) = match kept.as_mut().and_then(|k| k.class.clone()) {
+            Some(c) => c,
+            None => {
+                let c = self.studio_class(doc, r, class, one)?;
+                if let Some(k) = kept.as_mut().filter(|_| !matches!(class.as_str(), "RotateV" | "RotateP" | "RocketPropulsion")) {
+                    k.class = Some(c.clone());
+                }
+                c
+            }
+        };
+        if off {
+            enabled = false;
+        }
+        // VectorForce / Torque with RelativeTo Attachment1 read B's frame
+        let b = match &class {
+            SClass::VectorForce { relative_to: 1, .. } | SClass::Torque { relative_to: 1, .. } => end(self, a1).unwrap_or(b),
+            SClass::LineForce { .. } => end(self, a1).unwrap_or(b),
+            SClass::LinearVelocity { relative_to: 1, .. } => end(self, a1).unwrap_or(b),
+            _ => b,
+        };
+        Some(solver_joints::Desc { class, a, b, in_world: enabled })
+    }
+
+    /// A constraint's class and its properties for `studio_desc`, and whether they
+    /// leave it out of the world (a kinematic AnimationConstraint).
+    fn studio_class(&self, doc: &Document, r: Ref, class: rbx_dom_weak::Ustr, one: bool) -> Option<(SClass, bool)> {
+        let n = |name: &str, d: f32| num(doc, r, name, d);
+        let on = |name: &str| bool_prop(doc, r, name, false);
+        let e = |name: &str, d: u32| enum_u32(doc.prop(r, name)).unwrap_or(d);
+        let v = |name: &str| vec3_of(doc.prop(r, name)).filter(|v| !v.is_nan()).unwrap_or(Vec3::ZERO);
+        let inf = f32::INFINITY;
+        let mut off = false;
         let class = match class.as_str() {
             "HingeConstraint" => SClass::Hinge {
                 actuator: e("ActuatorType", 0),
@@ -1185,7 +1354,7 @@ impl Physics {
             },
             "AnimationConstraint" => {
                 if on("IsKinematic") {
-                    enabled = false;
+                    off = true;
                 }
                 let tf = match doc.prop(r, "Transform") {
                     Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
@@ -1253,14 +1422,7 @@ impl Physics {
             }
             _ => return None,
         };
-        // VectorForce / Torque with RelativeTo Attachment1 read B's frame
-        let b = match &class {
-            SClass::VectorForce { relative_to: 1, .. } | SClass::Torque { relative_to: 1, .. } => end(self, a1).unwrap_or(b),
-            SClass::LineForce { .. } => end(self, a1).unwrap_or(b),
-            SClass::LinearVelocity { relative_to: 1, .. } => end(self, a1).unwrap_or(b),
-            _ => b,
-        };
-        Some(solver_joints::Desc { class, a, b, in_world: enabled })
+        Some((class, off))
     }
 
     /// A part + local CFrame end (for Part0/Part1 legacy joints and RocketPropulsion Target).

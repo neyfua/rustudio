@@ -47,10 +47,11 @@ struct Snap {
     play_gen: u32,
 }
 
-/// Server side: the tracks in each Animator's slots and what was sent.
+/// Server side: the tracks in each Animator's slots, what was sent, and which
+/// Player originated a client-mirrored slot (None for server-started tracks).
 #[derive(Default)]
 struct Published {
-    slots: HashMap<Ref, Vec<Option<(Ref, Snap)>>>,
+    slots: HashMap<Ref, Vec<Option<(Ref, Snap, Option<Ref>)>>>,
 }
 
 /// Client side: the local track running each replicated slot.
@@ -90,6 +91,22 @@ pub fn is_slot_prop(name: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// Server-only hidden property recording which Player originated a replicated
+/// Animator slot (never replicated to clients).
+pub fn is_slot_origin_prop(name: &str) -> Option<usize> {
+    name.strip_prefix("AnimTrackOrigin")
+        .and_then(|n| n.parse::<usize>().ok().filter(|i| *i < SLOTS))
+}
+
+/// Returns the server `Player` ref that originated `slot` on `animator`, or
+/// `None` if the slot was started on the server.
+pub fn slot_origin(dom: &rbx_dom_weak::WeakDom, animator: Ref, slot: usize) -> Option<Ref> {
+    match dom.get_by_ref(animator)?.properties.get(&ustr(&format!("AnimTrackOrigin{slot}"))) {
+        Some(Variant::Ref(r)) if r.is_some() => Some(*r),
+        _ => None,
+    }
 }
 
 fn play_state(time: f64, speed: f32, playing: bool, play_gen: u32) -> Variant {
@@ -161,7 +178,7 @@ pub fn publish(lua: &Lua) {
     let mut p = lua.app_data_mut::<Published>().expect("published slots");
     let mut by_owner: HashMap<Ref, Vec<&anim_tracks::TrackRep>> = HashMap::new();
     for r in &reps {
-        if r.mirrored {
+        if r.mirrored && r.origin_player.is_none() {
             continue;
         }
         if w.d().class_of(r.owner).is_some_and(|c| c == "Animator") {
@@ -170,13 +187,14 @@ pub fn publish(lua: &Lua) {
     }
     let mut owners: Vec<Ref> = p.slots.keys().copied().collect();
     owners.extend(by_owner.keys().copied().filter(|o| !p.slots.contains_key(o)));
+    let mut origin_writes: Vec<(Ref, String, Variant)> = Vec::new();
     let mut writes: Vec<(Ref, String, Variant)> = Vec::new();
     for owner in owners {
         let tracks = by_owner.remove(&owner).unwrap_or_default();
         let slots = p.slots.entry(owner).or_insert_with(|| vec![None; SLOTS]);
         // Tracks keep their slot; ended ones free it; new ones take the
         // lowest free one (more than 16 at once: the rest aren't sent).
-        let mut fresh: Vec<Option<(Ref, Snap, f64)>> = vec![None; SLOTS];
+        let mut fresh: Vec<Option<(Ref, Snap, f64, Option<Ref>)>> = vec![None; SLOTS];
         let mut unplaced = Vec::new();
         for t in &tracks {
             let id = t
@@ -194,8 +212,8 @@ pub fn publish(lua: &Lua) {
                 play_gen: (t.play_gen & 0x00FF_FFFF) as u32,
             };
             match slots.iter().position(|s| s.as_ref().is_some_and(|s| s.0 == t.track)) {
-                Some(i) => fresh[i] = Some((t.track, snap, t.time)),
-                None => unplaced.push((t.track, snap, t.time)),
+                Some(i) => fresh[i] = Some((t.track, snap, t.time, t.origin_player)),
+                None => unplaced.push((t.track, snap, t.time, t.origin_player)),
             }
         }
         for u in unplaced {
@@ -204,20 +222,30 @@ pub fn publish(lua: &Lua) {
             }
         }
         for i in 0..SLOTS {
-            let old = slots[i].as_ref().map(|s| (s.0, &s.1));
-            let new = fresh[i].as_ref().map(|s| (s.0, &s.1));
+            let old = slots[i].as_ref().map(|s| (s.0, &s.1, s.2));
+            let new = fresh[i].as_ref().map(|s| (s.0, &s.1, s.3));
             if old == new {
                 continue;
             }
             match &fresh[i] {
-                Some((track, snap, time)) => {
+                Some((track, snap, time, origin)) => {
+                    origin_writes.push((
+                        owner,
+                        format!("AnimTrackOrigin{i}"),
+                        Variant::Ref(origin.unwrap_or_else(Ref::none)),
+                    ));
                     writes.push((owner, format!("AnimationId{i}"), Variant::String(snap.id.clone())));
                     writes.push((owner, format!("AnimTrackMetadata{i}"), metadata(snap.priority, snap.looped)));
                     writes.push((owner, format!("AnimTrackWeight{i}"), weight(now, snap.target, snap.fade)));
                     writes.push((owner, format!("AnimTrackPlayState{i}"), play_state(*time, snap.speed, snap.playing, snap.play_gen)));
-                    slots[i] = Some((*track, snap.clone()));
+                    slots[i] = Some((*track, snap.clone(), *origin));
                 }
                 None => {
+                    origin_writes.push((
+                        owner,
+                        format!("AnimTrackOrigin{i}"),
+                        Variant::Ref(Ref::none()),
+                    ));
                     writes.push((owner, format!("AnimationId{i}"), Variant::String(String::new())));
                     writes.push((owner, format!("AnimTrackPlayState{i}"), play_state(0.0, 0.0, false, 0)));
                     slots[i] = None;
@@ -229,6 +257,12 @@ pub fn publish(lua: &Lua) {
         }
     }
     drop(p);
+    for (owner, name, v) in origin_writes {
+        let d = w.dm();
+        if let Some(i) = d.dom.get_by_ref_mut(owner) {
+            i.properties.insert(ustr(&name), v);
+        }
+    }
     for (owner, name, v) in writes {
         let d = w.dm();
         let Some(i) = d.dom.get_by_ref_mut(owner) else { continue };
@@ -355,7 +389,13 @@ fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::
     let call = |op: &str, track: &Value, s: &Snap| -> mlua::Result<Value> {
         helper.call((op, me.clone(), track.clone(), s.id.clone(), s.looped, s.priority, s.fade, s.target, s.speed, time))
     };
-    if snap.id.is_empty() {
+    // Server Authority: an Animator this client predicts (the
+    // server-authority Animate sets it On) plays its own tracks; the
+    // server's slots aren't mirrored onto it too (Studio 0.749,
+    // the same 9 tracks on each side, not 18). A track mirrored
+    // before the client turned prediction on ends.
+    let predicted = crate::runtime::world(lua).is_ok_and(|w| w.authority.server && w.predicted.on.contains(&animator));
+    if snap.id.is_empty() || predicted {
         // The track ended on the server (faded out): end ours.
         if let Some((track, s)) = old {
             if s.playing {
@@ -728,8 +768,9 @@ pub fn collect_client_tracks(lua: &Lua, animator: Ref) -> Vec<ClientTrackSnap> {
 }
 
 /// Server: mirrors the owning client's character tracks onto `server_animator`,
-/// marking them `mirrored = true` so `publish` never echoes them back to the client.
-pub fn sync_from_client(lua: &Lua, server_animator: Ref, tracks: &[ClientTrackSnap]) {
+/// tagging them with `from_player` so `publish` forwards them to every other
+/// client without echoing them back to the originating player.
+pub fn sync_from_client(lua: &Lua, server_animator: Ref, from_player: Ref, tracks: &[ClientTrackSnap]) {
     let exists = crate::runtime::world(lua)
         .is_ok_and(|w| w.side == Side::Server && w.d().class_of(server_animator).is_some_and(|c| c == "Animator"));
     if !exists {
@@ -753,7 +794,7 @@ pub fn sync_from_client(lua: &Lua, server_animator: Ref, tracks: &[ClientTrackSn
         m.helper.clone()
     };
     let Some(helper) = helper else { return };
-    if let Err(e) = sync_from_client_inner(lua, &helper, server_animator, tracks) {
+    if let Err(e) = sync_from_client_inner(lua, &helper, server_animator, from_player, tracks) {
         if let Ok(mut w) = crate::runtime::world(lua) {
             w.output.push((rustudio_core::log::Level::Warn, format!("Animator C->S replication: {e}")));
         }
@@ -764,6 +805,7 @@ fn sync_from_client_inner(
     lua: &Lua,
     helper: &Function,
     server_animator: Ref,
+    from_player: Ref,
     tracks: &[ClientTrackSnap],
 ) -> mlua::Result<()> {
     let me = crate::runtime::inst_value(lua, server_animator)?;
@@ -795,7 +837,7 @@ fn sync_from_client_inner(
                     }
                 }
                 let t = call("load", &Value::Nil, &snap, ct.time)?;
-                anim_tracks::mark_mirrored(lua, &t);
+                anim_tracks::mark_mirrored_from_client(lua, &t, from_player);
                 (t, None)
             }
         };

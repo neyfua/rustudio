@@ -78,7 +78,7 @@ local tracked = { StyleLink = {}, InputContext = {}, ProximityPrompt = {}, Hapti
 local tracking = false
 local styles_dirty = true
 local sheets_dirty = true
-local style_recheck_frames = 0
+local links_dirty = true -- the StyleLinks or the trees they style changed: step_styles lists them again
 __rs_styles_dirty = function()
     styles_dirty = true
 end
@@ -93,7 +93,7 @@ local function track(i)
         end
     elseif set_ then
         set_[i] = true
-        if class == "StyleLink" then styles_dirty = true end
+        if class == "StyleLink" then styles_dirty = true links_dirty = true end
     end
     if i:IsA("HandleAdornment") or i:IsA("HandlesBase") then tracked.Adorn[i] = true end
 end
@@ -112,7 +112,7 @@ local function start_tracking()
         local set_ = tracked[cn]
         if set_ then
             set_[i] = nil
-            if cn == "StyleLink" then styles_dirty = true end
+            if cn == "StyleLink" then styles_dirty = true links_dirty = true end
         end
         tracked.Adorn[i] = nil
     end)
@@ -709,9 +709,6 @@ local function check_gui_state(o)
     local now = compute_gui_state(o)
     if last_gui_state[o] ~= now then
         last_gui_state[o] = now
-        if next(tracked.StyleLink) ~= nil then
-            style_recheck_frames = 4
-        end
         changed(o, "GuiState")
     end
 end
@@ -1602,6 +1599,9 @@ end
 -- StyleRule's properties as soon as Lua drops its local reference!
 local rule_props = {}
 local rule_trans = {}
+-- Bumped when rule properties / transitions (props_gen) or query
+-- conditions (query_gen) change: step_styles works out wants again.
+local props_gen, query_gen = 0, 0
 local sheet_derives = {}
 local query_conds = {}
 local pseudo_kids = {} -- parent_inst → { [ClassName] = child_inst }
@@ -1620,6 +1620,7 @@ methods["StyleRule.GetProperty"] = function(r, name) return props_of(r)[tostring
 methods["StyleRule.SetProperty"] = function(r, name, v)
     if type(name) ~= "string" then error("Unable to cast value to std::string", 0) end
     props_of(r)[name] = v
+    props_gen += 1
     styles_dirty = true
 end
 methods["StyleRule.SetProperties"] = function(r, t)
@@ -1627,6 +1628,7 @@ methods["StyleRule.SetProperties"] = function(r, t)
     local p = {}
     for k, v in t do p[tostring(k)] = v end
     rule_props[r] = p
+    props_gen += 1
     styles_dirty = true
 end
 local function trans_of(r)
@@ -1642,11 +1644,11 @@ local function check_tween(v)
 end
 methods["StyleRule.GetDefaultPropertyTransition"] = function(r) return trans_of(r)["*"] end
 methods["StyleRule.SetDefaultPropertyTransition"] = function(r, v)
-    if check_tween(v) then trans_of(r)["*"] = v end
+    if check_tween(v) then trans_of(r)["*"] = v props_gen += 1 end
 end
 methods["StyleRule.GetPropertyTransitions"] = function(r) return copy(trans_of(r)) end
 methods["StyleRule.SetPropertyTransition"] = function(r, name, v)
-    if check_tween(v) then trans_of(r)[tostring(name)] = v end
+    if check_tween(v) then trans_of(r)[tostring(name)] = v props_gen += 1 end
 end
 methods["StyleRule.SetPropertyTransitions"] = function(r, t)
     if type(t) ~= "table" then error("Unable to cast value to Dictionary", 0) end
@@ -1655,6 +1657,7 @@ methods["StyleRule.SetPropertyTransitions"] = function(r, t)
         if check_tween(v) then o[tostring(k)] = v end
     end
     rule_trans[r] = o
+    props_gen += 1
 end
 get["StyleRule.SelectorError"] = function() return "" end
 
@@ -1712,6 +1715,7 @@ methods["StyleQuery.GetCondition"] = function(q, name) return conds_of(q)[tostri
 methods["StyleQuery.GetConditions"] = function(q) return copy(conds_of(q)) end
 methods["StyleQuery.SetCondition"] = function(q, name, v)
     conds_of(q)[tostring(name)] = v
+    query_gen += 1
     styles_dirty = true
     sheets_dirty = true
 end
@@ -1720,6 +1724,7 @@ methods["StyleQuery.SetConditions"] = function(q, t)
     local o = {}
     for k, v in t do o[tostring(k)] = v end
     query_conds[q] = o
+    query_gen += 1
     styles_dirty = true
     sheets_dirty = true
 end
@@ -1836,17 +1841,47 @@ local function hidden_plugin_gui(inst)
     end
     return false
 end
-local sheet_cache = {} -- persistent StyleSheet → { rules, sheets, anchored, order, rule_idx, tok }; cleared only on sheet mutations
--- StyleLink → its root's last matches and what they were matched against
--- (root, sheet rules, focus, hover), reused while none of it changed.
+local sheet_cache = {} -- persistent StyleSheet → { rules, sheets, anchored, order, rank, specs, tok }; cleared only on sheet mutations
+-- StyleLink → its root's matches, kept across restyles (`state`, native:
+-- only subtrees that changed match again) and what the link wants set:
+-- { state, root, mm, spec_gen, props_gen, need_hover,
+--   node_rules = { inst → rule seqs }, pk_rules = { pseudo child → rule seqs },
+--   pseudo = { host → { ClassName → pseudo child } },
+--   want = { inst → { prop → value } }, want_tr = { inst → { prop → TweenInfo } } }
 local match_cache = setmetatable({}, { __mode = "k" })
+-- What every link wants, merged in link order (a later link wins): the
+-- values the sheets set now. Only instances whose wants changed are merged
+-- and applied again in a restyle.
+-- (the restyle's own state and helpers live in this block: the chunk's
+-- main function has at most 200 locals)
+local step_styles
+local prune_styles -- drops destroyed instances from the restyle's tables (prune())
+do
+local merged = {} -- inst → { prop → value }
+local merged_tr = {} -- inst → { prop → TweenInfo }
+local pending_dirty = {} -- inst → true: a styled property written since the last restyle
+local pending_all = true -- the journal lost track: every styled property is read again
+local names_gen = -1 -- the props_gen G.style_prop_names was given
+local last_ran = {} -- the links the last restyle ran, in order
+local active_links -- G.style_links' answer, kept until links_dirty
+local watched_tree, watched_sheet_list = {}, {} -- what style_watch_reset watches
+local style_tweens = setmetatable({}, { __mode = "k" }) -- inst → { prop → Tween } a transition the sheet started
+local pseudo_owner = setmetatable({}, { __mode = "k" }) -- pseudo child the sheet made → { host, ClassName }
 local function get_prop(o, k) return o[k] end
 local function set_prop(o, k, v) o[k] = v end
 local function eq_val(a, b) return a == b end
 local function get_parent(o) return o.Parent end
 local function destroy_inst(o) o:Destroy() end
 local function play_style_tween(inst, info, k, val)
-    svc("TweenService"):Create(inst, info, { [k] = val }):Play()
+    local tw = svc("TweenService"):Create(inst, info, { [k] = val })
+    local t = style_tweens[inst]
+    if not t then t = {} style_tweens[inst] = t end
+    t[k] = tw
+    tw:Play()
+end
+local function tween_running(tw)
+    local s = tw.PlaybackState
+    return s == Enum.PlaybackState.Playing or s == Enum.PlaybackState.Delayed
 end
 local function is_default_prop(inst, k, cur)
     local cn = inst.ClassName
@@ -1878,62 +1913,153 @@ local function style_watch_roots(links)
     for sheet in watched_sheets do table.insert(sheet_roots, sheet) end
     return tree_roots, sheet_roots
 end
-local function step_styles(style_rev, w, h, hover_sig)
+local function same_list(a, b)
+    if #a ~= #b then return false end
+    for i, v in a do
+        if b[i] ~= v then return false end
+    end
+    return true
+end
+local function get_or_make_pseudo(parent, cls)
+    local map = pseudo_kids[parent]
+    local pk = map and map[cls]
+    if pk then
+        local ok_p, pp = pcall(get_parent, pk)
+        if ok_p and pp == parent then return pk end
+        map[cls] = nil
+    end
+    local existing = parent:FindFirstChildOfClass(cls)
+    if existing then return existing end
+    local ok_n, inst = pcall(Instance.new, cls)
+    if not ok_n or not inst then return nil end
+    pcall(function()
+        inst.Name = "__rs_pseudo_" .. cls
+        inst.Archivable = false
+        inst.Parent = parent
+    end)
+    pseudo_kids[parent] = pseudo_kids[parent] or {}
+    pseudo_kids[parent][cls] = inst
+    pseudo_owner[inst] = { parent, cls }
+    return inst
+end
+-- A link's want for one instance: the properties of the rules it matches
+-- (as a node and as a pseudo child), in sheet order (Priority, then
+-- position; later wins), "$token"s resolved from the sheets.
+local function set_want(c, inst)
+    local mm = c.mm
+    local a, b = c.node_rules[inst], c.pk_rules[inst]
+    local list = a or b
+    if a and b then
+        list = table.clone(a)
+        table.move(b, 1, #b, #list + 1, list)
+    end
+    if not list then
+        c.want[inst], c.want_tr[inst] = nil, nil
+        return
+    end
+    local rules, rank, tok, sheets = mm.rules, mm.rank, mm.tok, mm.sheets
+    if #list > 1 then
+        if list == a or list == b then list = table.clone(list) end
+        table.sort(list, function(x, y) return rank[x] < rank[y] end)
+    end
+    local t, ttr
+    for _, seq in list do
+        local r = rules[seq].rule
+        local props = rule_props[r]
+        if props and next(props) then
+            local tr = rule_trans[r]
+            local def_tr = tr and tr["*"]
+            for k, v in props do
+                local val = v
+                if type(v) == "string" and string.sub(v, 1, 1) == "$" then
+                    val = tok[v]
+                    if val == nil then
+                        val = resolve_token(v, sheets)
+                        if val == nil then val = NO_TOKEN end
+                        tok[v] = val
+                    end
+                    if val == NO_TOKEN then val = nil end
+                end
+                if val ~= nil then
+                    if not t then t = {} end
+                    t[k] = val
+                    local tw = (tr and tr[k]) or def_tr
+                    if tw then
+                        if not ttr then ttr = {} end
+                        ttr[k] = tw
+                    elseif ttr then
+                        ttr[k] = nil
+                    end
+                end
+            end
+        end
+    end
+    c.want[inst], c.want_tr[inst] = t, ttr
+end
+-- A link that stops running: what it wanted is merged again without it.
+local function drop_link(c, cand, released)
+    for inst in c.want do cand[inst] = true end
+    for host, map in c.pseudo do
+        for cls in map do table.insert(released, { host, cls }) end
+    end
+end
+function step_styles(style_rev, w, h, hover_sig)
     local links = tracked.StyleLink
     if next(links) == nil and next(styled) == nil then
         if next(watched_sheets) or next(match_cache) then
             table.clear(watched_sheets)
             table.clear(sheet_cache)
             table.clear(match_cache)
+            table.clear(merged)
+            table.clear(merged_tr)
+            table.clear(last_ran)
+            watched_tree, watched_sheet_list = {}, {}
             G.style_watch_reset({}, {})
         end
+        active_links = nil
         styles_dirty = false
         sheets_dirty = false
         return
     end
-    if style_recheck_frames > 0 then
-        G.profile_step(7, function()
-        style_recheck_frames -= 1
-        for inst, props in style_targets do
-            if not pcall(get_parent, inst) then continue end
-            for k, last_val in props do
-                local ok_c, cur = pcall(get_prop, inst, k)
-                if ok_c then
-                    local ok_eq, same = pcall(eq_val, cur, last_val)
-                    if not (ok_eq and same) then
-                        styles_dirty = true
-                        break
-                    end
-                end
-            end
-            if styles_dirty then break end
-        end
-        if not styles_dirty then
-            for inst, props in style_overridden do
-                if not pcall(get_parent, inst) then continue end
-                for k, ov_val in props do
-                    local ok_c, cur = pcall(get_prop, inst, k)
-                    if ok_c then
-                        local ok_eq, same = pcall(eq_val, cur, ov_val)
-                        if not (ok_eq and same) then
-                            styles_dirty = true
-                            break
-                        end
-                    end
-                end
-                if styles_dirty then break end
+    -- Scripts' writes to the properties the sheets set (an override, or a
+    -- reset to the class default that hands the property back), seen the
+    -- pass they happen; the sheets' own transitions don't count.
+    if names_gen ~= props_gen then
+        names_gen = props_gen
+        local seen, list = {}, {}
+        for _, p in rule_props do
+            for k in p do
+                if not seen[k] then seen[k] = true table.insert(list, k) end
             end
         end
-        end)
+        G.style_prop_names(list)
+    end
+    local all_written, w_insts, w_props = G.style_written()
+    if all_written then
+        pending_all = true
+        styles_dirty = true
+    end
+    for i, inst in w_insts do
+        local k = w_props[i]
+        local last, ov = style_targets[inst], style_overridden[inst]
+        if (last and last[k] ~= nil) or (ov and ov[k] ~= nil) then
+            local tws = style_tweens[inst]
+            local tw = tws and tws[k]
+            if not (tw and tween_running(tw)) then
+                pending_dirty[inst] = true
+                styles_dirty = true
+            end
+        end
     end
     local need = styles_dirty
         or w ~= last_style_w
         or h ~= last_style_h
         or (styles_need_hover and hover_sig ~= last_hover_sig)
-    -- Roots whose matches may have changed since the last restyle (`true`:
-    -- all of them); the others reuse theirs (`match_cache`).
+    -- Roots whose matches may have changed since the last restyle, each
+    -- with the instances under it that changed (`true`: all of them).
     local dirty_roots, dirty_all = {}, false
-    local function note_dirty(dr)
+    local function note_dirty(changed, dr)
+        if changed then links_dirty = true end
         if dr == true then dirty_all = true elseif dr then dirty_roots = dr end
     end
     if not need then
@@ -1944,54 +2070,25 @@ local function step_styles(style_rev, w, h, hover_sig)
             last_style_rev = style_rev
             return
         end
-        note_dirty(dr)
+        note_dirty(changed, dr)
     elseif style_rev ~= last_style_rev then
-        local _, sc, dr = G.style_watch_changed()
+        local changed, sc, dr = G.style_watch_changed()
         if sc then sheets_dirty = true end
-        note_dirty(dr)
+        note_dirty(changed, dr)
     end
+    -- (style_watch_reset again: sheets' rules or every root may have changed)
+    local rewatch = sheets_dirty or dirty_all
     if sheets_dirty then
         table.clear(sheet_cache)
-        table.clear(match_cache)
+        for _, c in match_cache do c.stale = true end
         sheets_dirty = false
+        links_dirty = true
     end
     if w ~= last_style_w or h ~= last_style_h then dirty_all = true end
+    if dirty_all then links_dirty = true end
     styles_dirty = false
     last_style_rev, last_style_w, last_style_h, last_hover_sig = style_rev, w, h, hover_sig
     styles_need_hover = false
-    local want = {} -- inst → { prop → value }
-    local want_tr = {} -- inst → { prop → TweenInfo } (sparse)
-    table.clear(watched_sheets)
-    local pseudo_wanted = {} -- parent → { [cls] = true }
-    local pseudo_mutated = false
-    local function get_or_make_pseudo(parent, cls)
-        local map = pseudo_kids[parent]
-        local pk = map and map[cls]
-        if pk then
-            local ok_p, pp = pcall(get_parent, pk)
-            if ok_p and pp == parent then
-                pseudo_wanted[parent] = pseudo_wanted[parent] or {}
-                pseudo_wanted[parent][cls] = true
-                return pk
-            end
-            map[cls] = nil
-        end
-        local existing = parent:FindFirstChildOfClass(cls)
-        if existing then return existing end
-        local ok_n, inst = pcall(Instance.new, cls)
-        if not ok_n or not inst then return nil end
-        pcall(function()
-            inst.Name = "__rs_pseudo_" .. cls
-            inst.Archivable = false
-            inst.Parent = parent
-        end)
-        pseudo_kids[parent] = pseudo_kids[parent] or {}
-        pseudo_kids[parent][cls] = inst
-        pseudo_wanted[parent] = pseudo_wanted[parent] or {}
-        pseudo_wanted[parent][cls] = true
-        pseudo_mutated = true
-        return inst
-    end
     local screen = Vector2.new(w, h - 58)
     -- Rules per sheet, cached across restyles until a sheet/rule/derive/query changes.
     local function sheet_rules(sheet)
@@ -2022,49 +2119,59 @@ local function step_styles(style_rev, w, h, hover_sig)
             if a.priority ~= b.priority then return a.priority < b.priority end
             return a.seq < b.seq
         end)
+        local rank = table.create(#rules)
+        for i, e in order do rank[e.seq] = i end
         -- The matcher's view of each rule, shared by every link to this sheet;
-        -- `active` / `emit` are refreshed once per restyle (queries, props).
+        -- `active` / `emit` are refreshed when queries or properties change.
         local specs = table.create(#rules)
         for i, e in rules do
             specs[i] = { sel = e.sel, parent = e.parent_idx, active = true, emit = false }
         end
-        mm = { rules = rules, sheets = sheets, anchored = anchored, order = order, specs = specs, tok = {} }
+        mm = { rules = rules, sheets = sheets, anchored = anchored, order = order, rank = rank, specs = specs, tok = {} }
         sheet_cache[sheet] = mm
         return mm
     end
     -- A link is redundant when another link to the same sheet styles the
     -- same parent or an ancestor: that pass matches this subtree too and
     -- sets the same values (unless a top-level selector is anchored to the
-    -- root with ">" or "&").
-    local active_links
-    G.profile_step(11, function()
-    local list = {}
-    for link in links do
-        if not hidden_plugin_gui(link) then table.insert(list, link) end
+    -- root with ">" or "&"). Worked out again only when links, the trees
+    -- they are in or the sheets changed.
+    local links_redone = links_dirty or not active_links
+    if links_redone then
+        links_dirty = false
+        G.profile_step(11, function()
+        local list = {}
+        for link in links do
+            if not hidden_plugin_gui(link) then table.insert(list, link) end
+        end
+        active_links = G.style_links(list)
+        for _, a in active_links do
+            a.skip = a.covered and not sheet_rules(a.sheet).anchored
+        end
+        end)
     end
-    active_links = G.style_links(list)
-    for _, a in active_links do
-        a.skip = a.covered and not sheet_rules(a.sheet).anchored
-    end
-    end)
     local focused_list = {}
     if focused then table.insert(focused_list, focused) end
     if selected then table.insert(focused_list, selected) end
     if gs_state.selected_core then table.insert(focused_list, gs_state.selected_core) end
-    local refreshed = {} -- mm → true once its specs match this restyle
-    local ran_links = {} -- links that actually ran (non-skipped) this restyle
+    local spec_key = props_gen .. ":" .. query_gen .. ":" .. w .. "x" .. h .. ":" .. tostring(get["GuiService.ReducedMotionEnabled"]())
+    local cand = {} -- instances whose merged want may have changed
+    local released = {} -- { host, ClassName } pseudo children a link stopped wanting
+    local ran, ran_set = {}, {}
+    table.clear(watched_sheets)
+    G.profile_step(6, function()
     for _, al in active_links do
         local sheet, root = al.sheet, al.root
         local mm = sheet_rules(sheet)
         for _, item in mm.sheets do watched_sheets[item] = true end
-        if not al.skip then
-            ran_links[al.link] = true
-            local rules, sheets, order, tok = mm.rules, mm.sheets, mm.order, mm.tok
-            local specs = mm.specs
-            if not refreshed[mm] then
-                refreshed[mm] = true
+        if not al.skip and not ran_set[al.link] then
+            table.insert(ran, al.link)
+            ran_set[al.link] = true
+            if mm.spec_key ~= spec_key then
+                mm.spec_key = spec_key
                 local changed = false
-                for i, e in rules do
+                local specs = mm.specs
+                for i, e in mm.rules do
                     local s = specs[i]
                     local q = e.query
                     local active = not q or query_active(q, screen)
@@ -2077,94 +2184,142 @@ local function step_styles(style_rev, w, h, hover_sig)
                 if changed then mm.spec_gen = (mm.spec_gen or 0) + 1 end
             end
             local c = match_cache[al.link]
-            if dirty_all or not c or dirty_roots[root] or c.root ~= root or c.mm ~= mm
-                or c.spec_gen ~= mm.spec_gen or c.focused ~= focused or c.selected ~= selected
-                or c.selected_core ~= gs_state.selected_core
-                or (c.need_hover and c.hover_sig ~= hover_sig)
-            then
-                local matched, pseudo, nh = G.style_match_root(root, specs, focused_list)
+            if dirty_all or not c or c.stale or c.root ~= root or c.mm ~= mm or c.spec_gen ~= mm.spec_gen then
+                if c then drop_link(c, cand, released) end
                 c = {
-                    root = root, mm = mm, spec_gen = mm.spec_gen, focused = focused, selected = selected,
-                    selected_core = gs_state.selected_core, hover_sig = hover_sig,
-                    matched = matched, pseudo = pseudo, need_hover = nh,
+                    state = G.style_match_new(), root = root, mm = mm, spec_gen = mm.spec_gen, props_gen = props_gen,
+                    node_rules = {}, pk_rules = {}, pseudo = {}, want = {}, want_tr = {},
                 }
                 match_cache[al.link] = c
             end
-            local matched_by_idx, pseudo_by_idx = c.matched, c.pseudo
-            if c.need_hover then styles_need_hover = true end
-            -- Materialise pseudo-children for ::ClassName rules (kept apart
-            -- from the matches, which may be reused next restyle).
-            local pseudo_nodes = {}
-            if next(pseudo_by_idx) then
+            local tops = dirty_roots[root]
+            if tops then
+                -- A pseudo child the sheet made, destroyed or moved away: made again.
+                for _, t in tops do
+                    local own = pseudo_owner[t]
+                    local map = own and c.pseudo[own[1]]
+                    if map and map[own[2]] == t then
+                        local ok_p, pp = pcall(get_parent, t)
+                        if not (ok_p and pp == own[1]) then
+                            local rl = c.pk_rules[t]
+                            c.pk_rules[t] = nil
+                            set_want(c, t)
+                            cand[t] = true
+                            local pk = get_or_make_pseudo(own[1], own[2])
+                            map[own[2]] = pk
+                            if pk then
+                                c.pk_rules[pk] = rl
+                                set_want(c, pk)
+                                cand[pk] = true
+                            end
+                        end
+                    end
+                end
+            end
+            local ch_i, ch_r, ph_h, ph_c, ph_r, nh = G.style_match_update(c.state, root, mm.specs, focused_list, tops)
+            c.need_hover = nh
+            if nh then styles_need_hover = true end
+            for i, inst in ch_i do
+                c.node_rules[inst] = ch_r[i] or nil
+                set_want(c, inst)
+                cand[inst] = true
+            end
+            if ph_h[1] then
                 G.profile_step(10, function()
-                for i, hosts in pseudo_by_idx do
-                    local list = {}
-                    pseudo_nodes[i] = list
-                    for _, pair in hosts do
-                        local pk = get_or_make_pseudo(pair[1], pair[2])
-                        if pk then table.insert(list, pk) end
+                for i, host in ph_h do
+                    local cls, rl = ph_c[i], ph_r[i]
+                    local map = c.pseudo[host]
+                    local pk = map and map[cls]
+                    if rl then
+                        if not pk then
+                            pk = get_or_make_pseudo(host, cls)
+                            if pk then
+                                if not map then map = {} c.pseudo[host] = map end
+                                map[cls] = pk
+                            end
+                        end
+                    elseif map then
+                        map[cls] = nil
+                        if next(map) == nil then c.pseudo[host] = nil end
+                        table.insert(released, { host, cls })
+                    end
+                    if pk then
+                        c.pk_rules[pk] = rl or nil
+                        set_want(c, pk)
+                        cand[pk] = true
                     end
                 end
                 end)
             end
-            local function want_all(nodes, props, tr, def_tr)
-                for _, n in nodes do
-                    local t = want[n]
-                    if not t then t = {} want[n] = t end
-                    for k, v in props do
-                        local val = v
-                        if type(v) == "string" and string.sub(v, 1, 1) == "$" then
-                            val = tok[v]
-                            if val == nil then
-                                val = resolve_token(v, sheets)
-                                if val == nil then val = NO_TOKEN end
-                                tok[v] = val
-                            end
-                            if val == NO_TOKEN then val = nil end
-                        end
-                        if val ~= nil then
-                            t[k] = val
-                            local tw = (tr and tr[k]) or def_tr
-                            if tw then
-                                local wt = want_tr[n]
-                                if not wt then wt = {} want_tr[n] = wt end
-                                wt[k] = tw
-                            elseif want_tr[n] then
-                                want_tr[n][k] = nil
-                            end
-                        end
-                    end
-                end
+            if c.props_gen ~= props_gen then
+                -- Rule properties or transitions changed: every want again.
+                c.props_gen = props_gen
+                for inst in c.want do cand[inst] = true end
+                table.clear(c.want)
+                table.clear(c.want_tr)
+                for inst in c.node_rules do set_want(c, inst) end
+                for pk in c.pk_rules do set_want(c, pk) end
+                for inst in c.want do cand[inst] = true end
             end
-            G.profile_step(6, function()
-            for _, e in order do
-                local nodes, pnodes = matched_by_idx[e.seq], pseudo_nodes[e.seq]
-                if nodes or pnodes then
-                    local r = e.rule
-                    local props = rule_props[r]
-                    if props and next(props) then
-                        local tr = rule_trans[r]
-                        local def_tr = tr and tr["*"]
-                        if nodes then want_all(nodes, props, tr, def_tr) end
-                        if pnodes then want_all(pnodes, props, tr, def_tr) end
-                    end
-                end
-            end
-            end)
         end
     end
-    local all_props, dirty_props = G.style_dirty_props()
-    local recheck = all_props or style_recheck_frames > 0
+    for _, link in last_ran do
+        if not ran_set[link] then
+            local c = match_cache[link]
+            if c then
+                drop_link(c, cand, released)
+                match_cache[link] = nil
+            end
+        end
+    end
+    if not same_list(ran, last_ran) then
+        -- Another link order merges differently: every want again.
+        for _, link in ran do
+            for inst in match_cache[link].want do cand[inst] = true end
+        end
+        for inst in merged do cand[inst] = true end
+    end
+    last_ran = ran
+    for inst in pending_dirty do cand[inst] = true end
+    if pending_all then
+        for inst in merged do cand[inst] = true end
+        for inst in styled do cand[inst] = true end
+    end
+    for inst in cand do
+        local m, mtr
+        for _, link in ran do
+            local c = match_cache[link]
+            local p = c.want[inst]
+            if p then
+                if not m then m = {} end
+                local ptr = c.want_tr[inst]
+                for k, v in p do
+                    m[k] = v
+                    local tw = ptr and ptr[k]
+                    if tw then
+                        if not mtr then mtr = {} end
+                        mtr[k] = tw
+                    elseif mtr then
+                        mtr[k] = nil
+                    end
+                end
+            end
+        end
+        merged[inst], merged_tr[inst] = m, mtr
+    end
+    end)
     -- Apply, remembering originals; restore what nothing sets any more.
     G.profile_step(8, function()
-    for inst, props in want do
+    for inst in cand do
+        local props = merged[inst]
+        if not props then continue end
         local orig = styled[inst]
         if not orig then orig = {} styled[inst] = orig end
         local last = style_targets[inst]
         if not last then last = {} style_targets[inst] = last end
-        local inst_dirty = recheck or dirty_props[inst] == true
+        local inst_dirty = pending_all or pending_dirty[inst] == true
         local inst_ov = style_overridden[inst]
-        local inst_tr = want_tr[inst]
+        local inst_tr = merged_tr[inst]
         for k, val in props do
             if not inst_dirty then
                 if orig[k] ~= nil and last[k] == val then
@@ -2217,8 +2372,10 @@ local function step_styles(style_rev, w, h, hover_sig)
     end
     end)
     G.profile_step(9, function()
-    for inst, orig in styled do
-        local props = want[inst]
+    for inst in cand do
+        local orig = styled[inst]
+        if not orig then continue end
+        local props = merged[inst]
         for k, o in orig do
             if not props or props[k] == nil then
                 if inst.Parent then pcall(set_prop, inst, k, o[1]) end
@@ -2232,35 +2389,56 @@ local function step_styles(style_rev, w, h, hover_sig)
         end
     end
     end)
-    -- Clean up pseudo-children no longer matched by any ::ClassName rule.
-    for parent, map in pseudo_kids do
-        local keep = pseudo_wanted[parent]
-        for cls, pk in map do
-            if not (keep and keep[cls]) then
-                pcall(destroy_inst, pk)
-                map[cls] = nil
-                styled[pk] = nil
-                style_targets[pk] = nil
-                pseudo_mutated = true
+    -- Pseudo-children no link wants any more.
+    for _, pr in released do
+        local host, cls = pr[1], pr[2]
+        local kept = false
+        for _, link in ran do
+            local map = match_cache[link].pseudo[host]
+            if map and map[cls] then
+                kept = true
+                break
             end
         end
-        if next(map) == nil then pseudo_kids[parent] = nil end
+        local map = pseudo_kids[host]
+        local pk = map and map[cls]
+        if pk and not kept then
+            pcall(destroy_inst, pk)
+            map[cls] = nil
+            styled[pk] = nil
+            style_targets[pk] = nil
+            merged[pk], merged_tr[pk] = nil, nil
+            if next(map) == nil then pseudo_kids[host] = nil end
+        end
     end
     G.style_props_discard()
-    local _, new_srev = G.style_state()
-    if pseudo_mutated then
-        last_style_rev = new_srev
-    elseif new_srev ~= last_style_rev then
-        styles_dirty = true
-    end
-    for link in match_cache do
-        if not ran_links[link] then match_cache[link] = nil end
-    end
+    table.clear(pending_dirty)
+    pending_all = false
     for sheet in sheet_cache do
         if not watched_sheets[sheet] then sheet_cache[sheet] = nil end
     end
-    local tree_roots, sheet_roots = style_watch_roots(links)
-    G.style_watch_reset(tree_roots, sheet_roots)
+    -- (the sheets' own marks from this restyle, pseudo children made, are
+    -- read by the next pass like any other; members joining a root are
+    -- added by style_watch_changed)
+    if links_redone or rewatch then
+        local tree_roots, sheet_roots = style_watch_roots(links)
+        if rewatch or not (same_list(tree_roots, watched_tree) and same_list(sheet_roots, watched_sheet_list)) then
+            watched_tree, watched_sheet_list = tree_roots, sheet_roots
+            G.style_watch_reset(tree_roots, sheet_roots)
+        end
+    end
+end
+-- Styles again after the frame's scripts, before it is drawn: what they
+-- built or changed this frame shows styled in the same frame (a list's new
+-- rows flashed in their class defaults for one frame otherwise).
+function M.restyle()
+    if not tracking or not G.is_client() then return end
+    local _, style_rev, vw, vh, hover_sig = G.style_state()
+    G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)
+end
+function prune_styles()
+    G.drop_gone(merged, merged_tr, pending_dirty)
+end
 end
 
 ---------------------------------------------------------- ParticleEmitter2D
@@ -2315,6 +2493,26 @@ end
 methods["InputAction.GetState"] = function(a)
     if not action_live(a) then return zero_of(a.Type) end
     return state_of(a)
+end
+-- Server Authority (input_stream.rs): "input actions that are under a
+-- player node are replicated from the client to the server" (Roblox's
+-- docs). The client's actions under its Player with a state of their own,
+-- out; the server's copy of one takes the client's state, in (firing its
+-- Pressed / Released / StateChanged on a change: estimate).
+__rs_ias_owned_states = function()
+    local lp = game:GetService("Players").LocalPlayer
+    local out = {}
+    if lp == nil then return out end
+    for a in action_state do
+        if a.Parent ~= nil and a:IsDescendantOf(lp) then
+            table.insert(out, { a, methods["InputAction.GetState"](a) })
+        end
+    end
+    return out
+end
+__rs_ias_set_remote_state = function(a, v)
+    if a.Parent == nil or not a:IsDescendantOf(game:GetService("Players")) then return end
+    set_state(a, v)
 end
 methods["InputAction.Fire"] = function(a, v)
     local t = a.Type
@@ -3699,26 +3897,23 @@ local function step_prompts()
         local origin = root.Position
         local view = camera.CFrame
         local best_key, best_all = {}, nil
-        for p, order in tracked.ProximityPrompt do
-            if p.Enabled and p:IsDescendantOf(workspace) then
-                local pos = prompt_pos(p)
-                if pos and (pos - origin).Magnitude <= p.MaxActivationDistance then
-                    -- UIOffset only positions the drawn widget. Eligibility
-                    -- and priority use the projected world attachment.
-                    local _, on_screen = camera:WorldToViewportPoint(pos)
-                    local sightline = pos - view.Position
-                    if on_screen and (not p.RequiresLineOfSight or prompt_clear(p, char, view.Position, sightline)) then
-                        local ex = p.Exclusivity
-                        local c = { p = p, order = order, alignment = view.LookVector:Dot(sightline.Unit) }
-                        if ex == Enum.ProximityPromptExclusivity.AlwaysShow then
-                            want[p] = true
-                        elseif ex == Enum.ProximityPromptExclusivity.OneGlobally then
-                            if preferred_prompt(c, best_all) then best_all = c end
-                        else
-                            local k = p.KeyboardKeyCode
-                            if preferred_prompt(c, best_key[k]) then best_key[k] = c end
-                        end
-                    end
+        local cands = G.prompts_in_reach(tracked.ProximityPrompt, workspace, origin)
+        for i = 1, #cands, 3 do
+            local p, order, pos = cands[i], cands[i + 1], cands[i + 2]
+            -- UIOffset only positions the drawn widget. Eligibility
+            -- and priority use the projected world attachment.
+            local _, on_screen = camera:WorldToViewportPoint(pos)
+            local sightline = pos - view.Position
+            if on_screen and (not p.RequiresLineOfSight or prompt_clear(p, char, view.Position, sightline)) then
+                local ex = p.Exclusivity
+                local c = { p = p, order = order, alignment = view.LookVector:Dot(sightline.Unit) }
+                if ex == Enum.ProximityPromptExclusivity.AlwaysShow then
+                    want[p] = true
+                elseif ex == Enum.ProximityPromptExclusivity.OneGlobally then
+                    if preferred_prompt(c, best_all) then best_all = c end
+                else
+                    local k = p.KeyboardKeyCode
+                    if preferred_prompt(c, best_key[k]) then best_key[k] = c end
                 end
             end
         end
@@ -3772,31 +3967,32 @@ local function prune()
     if focused and not pcall(function() return focused.Parent end) then focused = nil G.set_focus(nil) end
     if equipped_tool and not pcall(function() return equipped_tool.Parent end) then equipped_tool = nil end
     drop_gone(styled, style_targets, rule_props, rule_trans, sheet_derives, query_conds, pseudo_kids, action_state)
+    prune_styles()
 end
 
 local last_prune_rev = -1
 local function step_all(dt)
-    refresh_game()
+    G.profile_step(24, refresh_game)
     local tree_rev, style_rev, vw, vh, hover_sig = G.style_state()
     if tree_rev ~= last_prune_rev then
         last_prune_rev = tree_rev
         G.profile_step(1, prune)
     end
-    step_fx()
+    G.profile_step(12, step_fx)
     if not G.is_client() then return end
     local edit = G.is_edit()
-    if not edit then step_inspect() end
-    start_tracking()
-    if not edit then step_topbar() end
-    step_focus()
-    if not edit then step_tools() end
-    step_pages(dt)
-    step_drags()
-    step_adorns()
-    step_mouse()
-    if not edit then step_prompts() end
+    if not edit then G.profile_step(13, step_inspect) end
+    G.profile_step(14, start_tracking)
+    if not edit then G.profile_step(15, step_topbar) end
+    G.profile_step(16, step_focus)
+    if not edit then G.profile_step(17, step_tools) end
+    G.profile_step(18, step_pages, dt)
+    G.profile_step(19, step_drags)
+    G.profile_step(20, step_adorns)
+    G.profile_step(21, step_mouse)
+    if not edit then G.profile_step(22, step_prompts) end
     G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)
-    step_ui_buttons()
+    G.profile_step(23, step_ui_buttons)
     return styles_dirty
         or next(playing_fx) ~= nil
         or next(tweening) ~= nil

@@ -158,32 +158,43 @@ pub fn function_spans(src: &str) -> Vec<FnSpan> {
         .filter(|(r, t)| *t != Tok::Comment && !(*t == Tok::Plain && src[r.clone()].trim().is_empty()))
         .collect();
 
-    // Stack of (is_fn, Option<(name, header, start_line)>)
-    let mut stack: Vec<Option<(String, String, usize)>> = Vec::new();
+    // Stack of (is_if, Option<(name, header, start_line)>)
+    let mut stack: Vec<(bool, Option<(String, String, usize)>)> = Vec::new();
     let mut out = Vec::new();
     let mut prev: Option<&str> = None;
-    let mut expr_if = 0i32;
+    let mut if_stack: Vec<bool> = Vec::new();
+    let mut prev_was_expr_else = false;
 
     for (idx, (r, t)) in toks.iter().enumerate() {
         let w = &src[r.clone()];
+        let was_expr_else = std::mem::take(&mut prev_was_expr_else);
         if *t == Tok::Keyword {
             match w {
                 "if" => {
-                    if matches!(prev, Some("=" | "return" | "and" | "or" | "not" | "(" | "," | "{" | "then" | "else" | "elseif")) {
-                        expr_if += 1;
-                    }
+                    let is_expr = was_expr_else
+                        || matches!(
+                            prev,
+                            Some(
+                                "=" | "return" | "and" | "or" | "not" | "(" | "[" | "," | "{"
+                                    | "+" | "-" | "*" | "/" | "%" | "^" | "#" | "<" | ">" | "~"
+                                    | "." | ".."
+                            )
+                        )
+                        || (prev == Some("then") && if_stack.last() == Some(&true));
+                    if_stack.push(is_expr);
                 }
                 "then" => {
-                    if expr_if == 0 {
-                        stack.push(None);
+                    if if_stack.last() != Some(&true) {
+                        stack.push((true, None));
                     }
                 }
                 "else" => {
-                    if expr_if > 0 {
-                        expr_if -= 1;
+                    if if_stack.last() == Some(&true) {
+                        if_stack.pop();
+                        prev_was_expr_else = true;
                     }
                 }
-                "do" | "repeat" => stack.push(None),
+                "do" | "repeat" => stack.push((false, None)),
                 "function" => {
                     let ln = line_of(r.start);
                     // Extract function name if present (e.g. `local function StartRain(...)` or `function M:Foo(...)`)
@@ -214,16 +225,21 @@ pub fn function_spans(src: &str) -> Vec<FnSpan> {
                         }
                     }
                     if !name.is_empty() {
-                        stack.push(Some((name, line_text(ln), ln)));
+                        stack.push((false, Some((name, line_text(ln), ln))));
                     } else {
-                        stack.push(None);
+                        stack.push((false, None));
                     }
                 }
                 "end" | "until" => {
-                    if let Some(Some((name, header, start_line))) = stack.pop() {
-                        let end_line = line_of(r.end);
-                        if end_line > start_line {
-                            out.push(FnSpan { name, header, start_line, end_line });
+                    if let Some((is_if, entry)) = stack.pop() {
+                        if is_if && if_stack.last() == Some(&false) {
+                            if_stack.pop();
+                        }
+                        if let Some((name, header, start_line)) = entry {
+                            let end_line = line_of(r.end);
+                            if end_line > start_line {
+                                out.push(FnSpan { name, header, start_line, end_line });
+                            }
                         }
                     }
                 }

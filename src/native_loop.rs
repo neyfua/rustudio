@@ -48,13 +48,25 @@ pub fn run(
         hook(&mut builder);
     }
     let event_loop = builder.build()?;
+    // Bind our Wayland `wl_data_device` synchronously BEFORE `eframe::create_native`
+    // spawns `smithay-clipboard`, so we are always the primary `wl_data_device`
+    // (`m_vDevices[0]` on Hyprland) for file drag-and-drop.
+    {
+        use eframe::egui_wgpu::wgpu::rwh::{HasDisplayHandle, RawDisplayHandle};
+        if let Ok(dh) = event_loop.display_handle() {
+            if let RawDisplayHandle::Wayland(w) = dh.as_raw() {
+                // SAFETY: winit's event loop display stays alive for the lifetime of the process.
+                unsafe { crate::wayland_dnd::init_wayland_display(w.display.as_ptr()) };
+            }
+        }
+    }
     // Mailbox doesn't hold frames back to the refresh: pace them ourselves,
     // except on Wayland where egui-wgpu calls window.pre_present_notify() every
     // frame and winit already holds RedrawRequested until the compositor's
     // wl_surface.frame callback (the exact display refresh). A second timer on
     // top of wl_surface.frame drifts past vblank and drops frames to half rate.
     let pace_refresh = !is_wayland(&event_loop)
-        && !cfg!(target_os = "ios")
+        && !cfg!(any(target_os = "ios", target_os = "android"))
         && options.wgpu_options.surface.present_mode == eframe::egui_wgpu::wgpu::PresentMode::Mailbox;
     let app_handle = RefCell::new(None);
     let initialized = Cell::new(false);
@@ -124,21 +136,60 @@ struct NativeLoop<'a> {
     suspended: bool,
 }
 
+/// winit 0.30's iOS `WinitView::handle_insert_text` turns the software
+/// keyboard's Return key into `Key::Character("\n")` with `text: Some("\n")`,
+/// which `egui-winit` drops as a non-printable control character. Map it to
+/// `NamedKey::Enter` so Return submits chat, modals, and newlines.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+fn normalize_ios_key_event(mut event: WindowEvent) -> WindowEvent {
+    if let WindowEvent::KeyboardInput { event: ref mut key_ev, .. } = event {
+        if matches!(&key_ev.logical_key, Key::Character(c) if c.as_str() == "\n" || c.as_str() == "\r") {
+            key_ev.logical_key = Key::Named(NamedKey::Enter);
+            key_ev.physical_key = PhysicalKey::Code(KeyCode::Enter);
+            key_ev.text = None;
+        }
+    }
+    event
+}
+
 /// How long an asked-for redraw may stay undrawn before the window counts as hidden.
 const HIDDEN_AFTER: Duration = Duration::from_millis(250);
 
 impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.suspended = false;
+        self.pace_next = None;
+        self.refresh_mhz = None;
+        self.idle_since = None;
+        self.redraw_wanted = None;
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        rustudio_account::quick_login::set_app_suspended(false);
+        #[cfg(target_os = "android")]
+        {
+            rustudio_core::android_telemetry::reset_perf_window();
+            rustudio_core::android_telemetry::push("lifecycle", "resumed");
+        }
+        if let Some(app) = self.app_handle.borrow().as_ref().and_then(Weak::upgrade) {
+            app.borrow_mut().on_resumed();
+        }
         self.eframe.resumed(event_loop);
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
         self.suspended = true;
+        self.pace_next = None;
         self.root_window = None;
         self.wheel_received = None;
         self.last_wheel = None;
         self.redraw_wanted = None;
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        rustudio_account::quick_login::set_app_suspended(true);
+        rustudio_core::rustudio_settings::flush();
+        #[cfg(target_os = "android")]
+        {
+            rustudio_core::android_telemetry::push("lifecycle", "suspended");
+            rustudio_core::android_telemetry::flush_now();
+        }
         self.eframe.suspended(event_loop);
     }
 
@@ -161,13 +212,15 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        #[cfg(target_os = "ios")]
+        let event = normalize_ios_key_event(event);
         match &event {
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::Focused(true) => crate::os_clipboard::invalidate_probe_cache(),
             WindowEvent::KeyboardInput { event: key_ev, is_synthetic, .. }
                 if !is_synthetic && key_ev.state == ElementState::Pressed =>
             {
-                let command = if cfg!(target_os = "macos") {
+                let command = if cfg!(any(target_os = "macos", target_os = "ios")) {
                     self.modifiers.super_key()
                 } else {
                     self.modifiers.control_key()
@@ -186,7 +239,7 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
             _ => {}
         }
         let redraw = matches!(event, WindowEvent::RedrawRequested);
-        if cfg!(target_os = "ios") && self.suspended && redraw {
+        if cfg!(any(target_os = "ios", target_os = "android")) && self.suspended && redraw {
             return;
         }
         if redraw && self.root_window.is_none() {
@@ -268,7 +321,7 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if cfg!(target_os = "ios") && self.suspended {
+        if cfg!(any(target_os = "ios", target_os = "android")) && self.suspended {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }

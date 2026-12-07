@@ -103,7 +103,11 @@ pub fn cookie_file() -> PathBuf {
     let base = std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join("Library/Application Support"))
         .unwrap_or_else(|| PathBuf::from("."));
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(target_os = "android")]
+    let base = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("config"))
+        .unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
     base.join("rustudio").join("roblox-cookie")
 }
@@ -126,7 +130,7 @@ fn keyring_disabled() -> bool {
 /// rustudio key roblox-cookie`, plus `user <id>` for saved accounts). The
 /// keyring crate looks items up by `service` and `username`, so it doesn't
 /// see them. One is read once, moved into the keyring and then removed.
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios")), not(test)))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(test)))]
 mod legacy {
     use super::Cookie;
     use std::process::{Command, Stdio};
@@ -157,7 +161,7 @@ mod legacy {
 }
 
 /// Nothing was ever stored with `secret-tool` here.
-#[cfg(not(any(all(unix, not(any(target_os = "macos", target_os = "ios"))), test)))]
+#[cfg(not(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))), test)))]
 mod legacy {
     use super::Cookie;
 
@@ -198,8 +202,12 @@ fn secret_lookup(user: &str, legacy_attrs: &[&str]) -> Option<Cookie> {
     if keyring_disabled() {
         return None;
     }
-    if let Ok(Some(v)) = crate::store::load(user) {
-        return Cookie::new(&String::from_utf8_lossy(&v));
+    match crate::store::load(user) {
+        Ok(Some(v)) => return Cookie::new(&String::from_utf8_lossy(&v)),
+        Ok(None) => {}
+        // Don't fall back to an older `secret-tool` copy on a transient keyring
+        // error, or a stale cookie could replace/masquerade as the active one.
+        Err(_) => return None,
     }
     let c = legacy::lookup(legacy_attrs)?;
     if crate::store::save(user, c.0.as_bytes()).is_ok() {
@@ -474,17 +482,17 @@ fn session_agent_with_timeout(timeout: Option<std::time::Duration>) -> ureq::Age
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .timeout_per_read(Some(Duration::from_secs(60)))
         .timeout_per_write(Some(Duration::from_secs(60)))
-        // Asset downloads run a dozen at a time on a shared copy of the
-        // session (`downloader`); with ureq's default of 3 idle
-        // connections per host the rest reconnected (TLS and all) per asset.
-        .max_idle_connections_per_host(8)
-        .max_idle_connections(24)
+        // Asset downloads run up to 32 at a time on a shared copy of the
+        // session (`downloader`); keep enough idle connections per host so
+        // CDN workers reuse TLS connections instead of re-handshaking.
+        .max_idle_connections_per_host(32)
+        .max_idle_connections(64)
         .user_agent(concat!(
             "Mozilla/5.0 (X11; Linux x86_64) rustudio/",
             env!("CARGO_PKG_VERSION")
         ))
         .build();
-    ureq::Agent::from(config)
+    crate::http::agent_with_config(config)
 }
 
 /// A validated session.
@@ -1069,10 +1077,109 @@ impl Session {
     /// changed. Every reply is checked anyway (`apply_rotation`); this is for
     /// a session that has not talked to a rotating endpoint since the value
     /// went stale.
-    fn refresh_cookie(&self) -> Result<bool> {
+    pub fn refresh_cookie(&self) -> Result<bool> {
         let before = self.held();
         let (status, _) = self.get(AUTHENTICATED_URL)?;
         Ok(status == 200 && self.held().0 != before.0)
+    }
+
+    /// Downloads an asset's bytes from a CDN location resolved by
+    /// [`Self::resolve_asset_batch`].
+    pub fn download_asset_location(
+        &self,
+        asset_id: u64,
+        location: &str,
+    ) -> std::result::Result<Vec<u8>, AssetDownloadError> {
+        let response = self.get_bytes_response(location, false)?;
+        if let Some(error) = AssetDownloadError::transient_response(asset_id, "download", &response) {
+            return Err(error);
+        }
+        let status = response.status().as_u16();
+        let bytes = Self::read_bytes(response)?;
+        if !(200..300).contains(&status) {
+            return Err(Error(format!(
+                "asset {asset_id}: download returned HTTP {status}"
+            )).into());
+        }
+        Ok(bytes)
+    }
+
+    /// Resolves up to ~100 asset CDN locations in one `POST /v2/assets/batch`
+    /// call over the login session (preserving `Roblox-Place-Id`, CSRF token
+    /// rotation, and cookie rotation on auth refusal).
+    pub fn resolve_asset_batch(
+        &self,
+        items: &[(u64, Option<u64>)],
+    ) -> std::result::Result<Vec<std::result::Result<String, AssetDownloadError>>, AssetDownloadError>
+    {
+        let first = self.resolve_asset_batch_at(items);
+        if let Ok(list) = &first {
+            let needs_refresh = list.iter().any(|r| {
+                matches!(
+                    r,
+                    Err(AssetDownloadError::Refused(e) | AssetDownloadError::Other(e))
+                        if e.0.contains("Authentication required")
+                )
+            });
+            if needs_refresh && self.refresh_cookie().unwrap_or(false) {
+                return self.resolve_asset_batch_at(items);
+            }
+        }
+        first
+    }
+
+    fn resolve_asset_batch_at(
+        &self,
+        items: &[(u64, Option<u64>)],
+    ) -> std::result::Result<Vec<std::result::Result<String, AssetDownloadError>>, AssetDownloadError>
+    {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let body = crate::api::encode_batch_body(items);
+        let place = PLACE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed);
+        let place_str = (place != 0).then(|| place.to_string());
+        for _ in 0..=CSRF_MAX_RETRIES {
+            let token = self.csrf.lock().ok().and_then(|g| g.clone());
+            let mut req = self
+                .agent
+                .post(crate::api::PUBLIC_ASSET_BATCH_URL)
+                .header("Cookie", &self.held().header())
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json");
+            if let Some(p) = &place_str {
+                req = req.header("Roblox-Place-Id", p);
+            }
+            if let Some(t) = &token {
+                req = req.header("X-CSRF-TOKEN", t);
+            }
+            let r = req.send(body.as_bytes()).map_err(Error::from)?;
+            self.apply_rotation(&r);
+            if r.status().as_u16() == 403 {
+                if let Some(fresh) = r
+                    .headers()
+                    .get("x-csrf-token")
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                {
+                    if token.as_deref() != Some(fresh.as_str()) {
+                        if let Ok(mut g) = self.csrf.lock() {
+                            *g = Some(fresh);
+                        }
+                        continue;
+                    }
+                }
+            }
+            if let Some(error) =
+                AssetDownloadError::transient_response(items[0].0, "asset batch", &r)
+            {
+                return Err(error);
+            }
+            let (status, text) = text_of(r)?;
+            return crate::api::parse_batch_locations(items, status, &text, "asset delivery");
+        }
+        Err(Error::new("Roblox kept refusing the CSRF token").into())
     }
 
     /// One asset delivery attempt.

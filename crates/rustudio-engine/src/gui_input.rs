@@ -133,6 +133,37 @@ struct Root {
     target: Target,
     canvas: [f32; 2],
     abs_offset: [f32; 2],
+    /// One of CoreGui's (the CoreScripts' UI): timed apart in a bench
+    /// (`gui_core_root`).
+    core: bool,
+}
+
+/// Wraps epaint's `Tessellator` so non-text shapes can feather at `ppp_shapes`
+/// (e.g. a scaled Device Simulator screen) while `Shape::Text` always tessellates
+/// at the galley's own layout `pixels_per_point` (avoiding dpi-mismatch warnings
+/// and keeping glyph pixel snapping exact).
+struct GuiTessellator {
+    shapes: Tessellator,
+    text: Option<Tessellator>,
+}
+
+impl GuiTessellator {
+    fn new(ppp_shapes: f32, ppp_text: f32, atlas: [usize; 2]) -> Self {
+        let shapes = Tessellator::new(ppp_shapes, TessellationOptions::default(), atlas, Vec::new());
+        let text = (ppp_shapes != ppp_text)
+            .then(|| Tessellator::new(ppp_text, TessellationOptions::default(), atlas, Vec::new()));
+        Self { shapes, text }
+    }
+
+    fn tessellate_shape(&mut self, shape: Shape, out: &mut Mesh) {
+        if matches!(shape, Shape::Text(_)) {
+            if let Some(text) = &mut self.text {
+                text.tessellate_shape(shape, out);
+                return;
+            }
+        }
+        self.shapes.tessellate_shape(shape, out);
+    }
 }
 
 impl Gui {
@@ -141,14 +172,220 @@ impl Gui {
     /// would otherwise leave the editor's keys going to a box that's gone).
     pub fn drop_focus(&mut self) {
         self.focus = None;
+        self.tb_script_focus = false;
         self.tb_cursor = -1;
         self.tb_sel = -1;
         self.tb_selecting = None;
         self.tb_held_key = None;
+        self.clear_ime_focus();
         let mut sh = super::share();
         sh.focus = None;
         sh.focus_req.clear();
         sh.focus_events.clear();
+    }
+
+    fn hit_screen_rect(&self, h: &Hit) -> Rect {
+        let mut r = Rect::from_points(&h.quad);
+        if let Some(c) = h.clip {
+            r = r.intersect(Rect::from_points(&c));
+        }
+        if !r.is_positive() {
+            return Rect::NOTHING;
+        }
+        if let Some(m) = self.pointer_map {
+            let inv = m.inverse();
+            r = Rect::from_min_max(inv * r.min, inv * r.max);
+        }
+        r
+    }
+
+    /// Returns true when `r` is an actually rendered, visible, on-screen `TextBox`
+    /// (not a hidden/offscreen/0-size/fully-transparent plugin hotkey sink).
+    fn textbox_is_visible_on_screen(&self, doc: &Document, ctx: &egui::Context, r: Ref) -> bool {
+        if !boolp(doc, r, "Visible", true) {
+            return false;
+        }
+        let bg_t = num(doc, r, "BackgroundTransparency", 0.0);
+        let text_t = num(doc, r, "TextTransparency", 0.0);
+        if bg_t >= 0.99 && text_t >= 0.99 {
+            return false;
+        }
+        let Some(h) = self.hits.iter().rev().find(|h| h.r == r) else {
+            return false;
+        };
+        let sr = self.hit_screen_rect(h);
+        if sr.width() < 6.0 || sr.height() < 6.0 {
+            return false;
+        }
+        let cr = ctx.content_rect();
+        if cr.is_positive() {
+            let vis = sr.intersect(cr);
+            vis.width() >= 6.0 && vis.height() >= 6.0
+        } else {
+            true
+        }
+    }
+
+    fn ime_rect_for(&self, ctx: &egui::Context, r: Ref) -> Rect {
+        if let Some(h) = self.hits.iter().rev().find(|h| h.r == r) {
+            let sr = self.hit_screen_rect(h);
+            if sr.is_positive() {
+                return sr;
+            }
+        }
+        let cr = ctx.content_rect();
+        if cr.is_positive() {
+            cr
+        } else {
+            Rect::from_min_size(Pos2::ZERO, egui::Vec2::splat(1.0))
+        }
+    }
+
+    /// Publishes `PlatformOutput::ime` and `mutable_text_under_cursor` while a
+    /// Roblox `TextBox` or Edit-mode inline text edit is focused so `eframe`
+    /// (Web) focuses its hidden `text_agent` `<input>` for mobile/iOS/Android
+    /// virtual keyboards and `egui-winit` enables OS/iOS IME input.
+    fn emit_ime_output(&mut self, ctx: &egui::Context, r: Ref) {
+        let rect = self.ime_rect_for(ctx, r);
+        let changed = self.tb_ime_last_focus != Some(r);
+        if changed {
+            self.tb_ime_last_focus = Some(r);
+            self.tb_focus_at = ui_time(ctx);
+            #[cfg(target_os = "ios")]
+            rustudio_core::ios_ffi::show_keyboard();
+            #[cfg(target_os = "android")]
+            rustudio_core::android_ffi::show_keyboard();
+        }
+        ctx.output_mut(|o| {
+            o.mutable_text_under_cursor = true;
+            if o.ime.is_none() {
+                o.ime = Some(egui::output::IMEOutput {
+                    rect,
+                    cursor_rect: rect,
+                    should_interrupt_composition: changed,
+                    purpose: egui::IMEPurpose::Normal,
+                });
+            }
+        });
+    }
+
+    fn clear_ime_focus(&mut self) {
+        if self.tb_ime_last_focus.take().is_some() {
+            #[cfg(target_os = "ios")]
+            rustudio_core::ios_ffi::hide_keyboard();
+            #[cfg(target_os = "android")]
+            rustudio_core::android_ffi::hide_keyboard();
+        }
+    }
+
+    /// Cleanly releases keyboard focus on the active `TextBox` (e.g. when the
+    /// user dismisses the mobile OS soft keyboard with iOS "Done"), firing
+    /// `FocusLost(false, nil)` and `UserInputService.TextBoxFocusReleased`.
+    pub fn blur_focus(&mut self, ctx: &egui::Context) {
+        let Some(f) = self.focus.take() else {
+            self.clear_ime_focus();
+            return;
+        };
+        self.tb_cursor = -1;
+        self.tb_sel = -1;
+        self.tb_selecting = None;
+        self.tb_held_key = None;
+        self.clear_ime_focus();
+        let mut sh = super::share();
+        sh.focus_events.push((f, false, false, None));
+        sh.focus = None;
+        sh.tb_cursor.insert(f, -1);
+        sh.tb_sel.insert(f, -1);
+        ctx.request_repaint();
+    }
+
+    /// Seconds elapsed since the currently focused `TextBox` or inline text edit
+    /// gained focus (used to ignore stale browser blur events on opening frames).
+    pub fn focus_age_secs(&self, ctx: &egui::Context) -> f64 {
+        (ui_time(ctx) - self.tb_focus_at).max(0.0)
+    }
+
+    /// Returns `(single_tap, double_tap)` canvas-CSS-pixel rectangles `[x0, y0, x1, y1]`
+    /// for unobscured text-editable GUI objects so mobile web browsers (especially iOS
+    /// Safari) can synchronously focus eframe's hidden `text_agent` inside `touchend`
+    /// even on fast taps or release-triggered Edit-mode clicks.
+    pub fn web_text_hit_rects(
+        &self,
+        doc: &Document,
+        ctx: &egui::Context,
+        vp_layer: Option<egui::LayerId>,
+        playing: bool,
+        inline_target: Option<Ref>,
+    ) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
+        if ctx.memory(|m| m.top_modal_layer()).is_some() {
+            return (Vec::new(), Vec::new());
+        }
+        let zoom = ctx.zoom_factor().max(1e-3);
+        let is_vp_layer = |pos: Pos2| -> bool {
+            match vp_layer {
+                None => true,
+                Some(vp) => match ctx.layer_id_at(pos) {
+                    None => true,
+                    Some(l) => l == vp || l.order == egui::Order::Background,
+                },
+            }
+        };
+        let mut single = Vec::new();
+        let mut double = Vec::new();
+        for (idx, h) in self.hits.iter().enumerate() {
+            let is_inline = inline_target == Some(h.r);
+            let is_editable_tb = h.textbox && (!playing || boolp(doc, h.r, "TextEditable", true));
+            let is_edit_label = !playing
+                && !is_editable_tb
+                && !is_inline
+                && doc
+                    .class_of(h.r)
+                    .is_some_and(|c| matches!(c.as_str(), "TextLabel" | "TextButton"));
+            if !is_editable_tb && !is_inline && !is_edit_label {
+                continue;
+            }
+            let mut rect = self.hit_screen_rect(h);
+            if !rect.is_positive() {
+                continue;
+            }
+            // In Play mode, trim any right-edge overlap from a later GuiButton
+            // drawn over the TextBox pill (e.g. ExperienceChat's SendButton) so
+            // tapping the button does not trigger synchronous keyboard focus.
+            if playing && is_editable_tb {
+                for above in &self.hits[idx + 1..] {
+                    if !above.button {
+                        continue;
+                    }
+                    let br = self.hit_screen_rect(above);
+                    if !br.is_positive() || !rect.intersects(br) {
+                        continue;
+                    }
+                    if br.min.x > rect.min.x + 8.0 && br.max.x >= rect.max.x - 4.0 {
+                        rect.max.x = rect.max.x.min(br.min.x);
+                    } else if br.max.x < rect.max.x - 8.0 && br.min.x <= rect.min.x + 4.0 {
+                        rect.min.x = rect.min.x.max(br.max.x);
+                    }
+                }
+                if !rect.is_positive() {
+                    continue;
+                }
+            }
+            if !is_vp_layer(rect.center()) {
+                continue;
+            }
+            let css = [
+                rect.min.x * zoom,
+                rect.min.y * zoom,
+                rect.max.x * zoom,
+                rect.max.y * zoom,
+            ];
+            if is_editable_tb || is_inline {
+                single.push(css);
+            } else {
+                double.push(css);
+            }
+        }
+        (single, double)
     }
 
     /// Keeps the list of SurfaceGuis / BillboardGuis under Workspace from the
@@ -159,6 +396,7 @@ impl Gui {
         let marks = d.marks_for(doc::Reader::Gui);
         self.cache_marks(d, &marks);
         let ws = d.workspace();
+        let cg = d.find_child(d.dom.root_ref(), "CoreGui");
         let layer = |d: &Document, r: Ref| {
             d.dom
                 .get_by_ref(r)
@@ -191,11 +429,22 @@ impl Gui {
             doc::Marks::Some(marks) if d.id == self.roots_doc => {
                 for m in marks {
                     let doc::Mark::Tree(t) = m else { continue };
+                    // (the CoreGui plan changes only if a container or layered
+                    // GUI it went through moved, or one came into one of them:
+                    // not for the Frames React makes and drops under CoreGui)
+                    if let Some(p) = self.core_plan.as_mut().filter(|p| !p.stale && p.key.0 == d.id) {
+                        p.stale = p.seen.contains(&t)
+                            || d.dom.get_by_ref(t).is_some_and(|i| {
+                                p.seen.contains(&i.parent())
+                                    && matches!(i.class.as_str(), "ScreenGui" | "Folder" | "BillboardGui" | "SurfaceGui")
+                            });
+                    }
                     for r in d.subtree(t) {
-                        let adorn = d.dom.get_by_ref(r).is_some_and(|i| {
-                            doc::is_a(&i.class, "HandleAdornment") || doc::is_a(&i.class, "HandlesBase")
-                        });
-                        if adorn && ws.is_some_and(|w| d.is_ancestor(w, r)) {
+                        let adorn = d.dom.get_by_ref(r).is_some_and(|i| super::adorn::is_adornment(&i.class));
+                        if adorn
+                            && (ws.is_some_and(|w| d.is_ancestor(w, r))
+                                || cg.is_some_and(|c| d.is_ancestor(c, r)))
+                        {
                             self.adorn_roots.insert(r);
                         } else {
                             self.adorn_roots.remove(&r);
@@ -232,9 +481,14 @@ impl Gui {
                         self.humanoid_roots_set.retain(|r| d.exists(*r));
                     }
                 }
+                // (every tree change up to now was looked at for it)
+                if let Some(p) = self.core_plan.as_mut().filter(|p| !p.stale && p.key.0 == d.id) {
+                    p.rev = d.tree_revision;
+                }
             }
             _ => {
                 self.roots_doc = d.id;
+                self.core_plan = None;
                 self.surface_specs.clear();
                 self.root_props.clear();
                 self.surface_geo.clear();
@@ -258,15 +512,16 @@ impl Gui {
                     None => Vec::new(),
                 };
                 self.humanoid_roots_set = self.humanoid_roots.iter().copied().collect();
-                self.adorn_roots = match ws {
-                    Some(ws) => d
-                        .dom
-                        .descendants_of(ws)
-                        .filter(|i| doc::is_a(&i.class, "HandleAdornment") || doc::is_a(&i.class, "HandlesBase"))
-                        .map(|i| i.referent())
-                        .collect(),
-                    None => HashSet::new(),
-                };
+                self.adorn_roots = ws
+                    .into_iter()
+                    .chain(cg)
+                    .flat_map(|top| {
+                        d.dom
+                            .descendants_of(top)
+                            .filter(|i| super::adorn::is_adornment(&i.class))
+                            .map(|i| i.referent())
+                    })
+                    .collect();
                 self.root_boxes.clear();
                 self.layout.clear();
                 self.layout_from.clear();
@@ -377,7 +632,12 @@ impl Gui {
             match marks {
                 doc::Marks::Some(marks) if d.id == self.roots_doc => {
                     for mark in marks {
-                        if let doc::Mark::Prop(r, _) = mark {
+                        if let doc::Mark::Prop(r, key) = mark {
+                            // SurfaceGui/BillboardGui never own CFrame or Transform.
+                            let k = key.as_str();
+                            if k == "Transform" || k == "CFrame" {
+                                continue;
+                            }
                             self.surface_specs.remove(r);
                             self.root_props.remove(r);
                         }
@@ -394,6 +654,9 @@ impl Gui {
             match marks {
                 doc::Marks::Some(marks) if d.id == self.roots_doc => {
                     for mark in marks {
+                        if self.billboard_model_centers.is_empty() {
+                            break;
+                        }
                         match *mark {
                             doc::Mark::Tree(_) => {
                                 self.billboard_model_centers.clear();
@@ -428,6 +691,7 @@ impl Gui {
         let why_on = debug_env(DebugEnv::Why);
         for m in marks {
             let r = match *m {
+                doc::Mark::Prop(_, key) if key.as_str() == "Transform" => continue,
                 doc::Mark::Prop(r, _) | doc::Mark::Tree(r) => r,
             };
             self.invalidate_billboard_archive(r);
@@ -527,11 +791,25 @@ impl Gui {
     /// Keeps what ScreenGui `g`'s walk read (`walk_reads`, `walk_kids`) for
     /// `cache_marks`, in place of what its last walk read.
     fn cache_own(&mut self, g: Ref) {
+        let mut reads = std::mem::take(&mut self.walk_reads);
+        let mut kids = std::mem::take(&mut self.walk_kids);
+        reads.push((g, g));
+        // The same reads as its last walk, each still its own (a property
+        // changed, nothing moved: a pulsing badge walks a whole lobby GUI
+        // every frame): the maps already say all this would write.
+        if self.cache_owned.get(&g).is_some_and(|(old_reads, old_kids)| {
+            *old_reads == reads
+                && *old_kids == kids
+                && reads.iter().all(|(x, by)| self.cache_owner.get(x).is_some_and(|o| o.0 == g && o.1 == *by))
+                && kids.iter().all(|x| self.cache_kids.get(x) == Some(&g))
+        }) {
+            reads.clear();
+            kids.clear();
+            (self.walk_reads, self.walk_kids) = (reads, kids);
+            return;
+        }
         self.own_gen = self.own_gen.wrapping_add(1);
         let gen = self.own_gen;
-        let mut reads = std::mem::take(&mut self.walk_reads);
-        let kids = std::mem::take(&mut self.walk_kids);
-        reads.push((g, g));
         for (x, by) in &reads {
             self.cache_owner.insert(*x, (g, *by, gen));
         }
@@ -609,7 +887,7 @@ impl Gui {
         ppp_out: f32,
         atlas: &mut [usize; 2],
         atlas_gen: &mut u64,
-        tess: &mut Tessellator,
+        tess: &mut GuiTessellator,
         out: &mut [Shape],
         world_parts: &mut [WorldPart],
         surface_jobs: &mut [SurfaceJob],
@@ -675,10 +953,10 @@ impl Gui {
         }
         *atlas = cur_atlas;
         *atlas_gen = cur_gen;
-        *tess = Tessellator::new(ppp_out, TessellationOptions::default(), cur_atlas, Vec::new());
+        *tess = GuiTessellator::new(ppp_out, ctx.pixels_per_point(), cur_atlas);
     }
 
-    fn clear_billboard_canvases(&mut self) {
+    pub(crate) fn clear_billboard_canvases(&mut self) {
         self.billboard_canvases.clear();
         self.billboard_archive_owner.clear();
     }
@@ -763,6 +1041,35 @@ impl Gui {
         }
     }
 
+    /// The GUIs drawn without an image that has since landed (decoded, or
+    /// failed), or that can now start decoding (downloaded, and a decode
+    /// slot free): their objects and the GUI are walked again, as a walk
+    /// each frame while it loaded would have drawn them.
+    fn wake_image_waiters(&mut self, d: &Document, store: &mut AssetStore, doc_dir: Option<&std::path::Path>) {
+        if self.image_waiters.is_empty() {
+            return;
+        }
+        let room = self.images_decoding.len() + self.images_ready.len() < GUI_DECODES_IN_FLIGHT;
+        let landed: Vec<String> = self
+            .image_waiters
+            .keys()
+            .filter(|id| {
+                if self.images.contains_key(id.as_str()) {
+                    return true;
+                }
+                !self.images_decoding.contains(id.as_str()) && room && !matches!(store.content(id, doc_dir), Fetch::Pending)
+            })
+            .cloned()
+            .collect();
+        for id in landed {
+            for (g, r) in self.image_waiters.remove(&id).unwrap_or_default() {
+                self.invalidate_billboard_archive(r);
+                self.cache.remove(&g);
+                self.memo_up(d, r, g);
+            }
+        }
+    }
+
     /// The outside state cached GUIs were drawn with changed: drop those it
     /// touches (hover / press / focus / selection), or all (font atlas).
     fn cache_check(&mut self, ctx: &egui::Context, d: &Document, render_state: Option<&egui_wgpu::RenderState>) {
@@ -800,9 +1107,10 @@ impl Gui {
             ppp,
         };
         let was = std::mem::replace(&mut self.cache_with, now);
-        // Skip speculative font-atlas prewarming on mobile wasm32: pre-allocating
+        // Skip speculative font-atlas prewarming on mobile (wasm32/iOS): pre-allocating
         // doubled atlas + mip textures burns 16-32 MB of GPU memory up front.
-        let skip_prewarm = cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui();
+        let skip_prewarm = cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+            && rustudio_core::rustudio_settings::mobile_ui();
         if let Some(rs) = render_state.filter(|_| !skip_prewarm) {
             // Large first-use clears can hold wgpu's submission lock while
             // the driver allocates backing pages, even on the prewarm worker.
@@ -933,8 +1241,21 @@ impl Gui {
         self.hits.clear();
         self.world_batches.clear();
         super::note_text_pass(ctx);
+        let retry_epoch = inp.store.retry_epoch();
+        if retry_epoch != self.last_retry_epoch {
+            self.last_retry_epoch = retry_epoch;
+            let prev_img = self.images.len();
+            self.images.retain(|_, v| !matches!(v, Img::Failed));
+            self.fx_images.retain(|_, v| !matches!(v, FxImg::Failed));
+            if self.images.len() != prev_img {
+                self.memo.clear();
+                self.cache.clear();
+                self.clear_billboard_canvases();
+            }
+        }
         self.poll_images(ctx);
         self.cache_check(ctx, inp.doc, inp.render_state);
+        self.wake_image_waiters(inp.doc, &mut *inp.store, inp.doc_dir);
         let verify = debug_env(DebugEnv::Verify);
         self.text_fit.begin_frame(ctx, !verify && !inp.fixed_step);
         if self.retry_missing_faces(inp.store) {
@@ -1029,6 +1350,7 @@ impl Gui {
                             target,
                             canvas,
                             abs_offset,
+                            core: false,
                         });
                         // BillboardGuis / SurfaceGuis kept in a ScreenGui (the
                         // proximity prompts' ProximityPrompts gui) draw at
@@ -1059,15 +1381,30 @@ impl Gui {
         // CoreGui during Play: Roblox's built-in in-experience UIs (ExperienceChat,
         // bubbleChat BillboardGuis, top-bar chat toggle) live in CoreGui, respecting
         // ScreenInsets / DisplayOrder just like PlayerGui.
+        let core_layered = layered.len();
         if inp.playing && inp.roots == Roots::View && !self.hide_core_gui {
             if let Some(core) = d.find_child(root, "CoreGui") {
-                let mut stack: Vec<Ref> = children(d, core);
-                stack.reverse();
-                while let Some(g) = stack.pop() {
-                    let Some(class) = d.class_of(g) else { continue };
-                    match class.as_str() {
-                        "ScreenGui" => {
+                // (where its GUIs are only changes with CoreGui's tree:
+                // listed again then, not walked every frame through
+                // RobloxGui's thousands of module Folders, nor on every
+                // tree change elsewhere: `sync_roots` marks it stale from
+                // the journal, and a tree change it didn't see rebuilds it)
+                let key = (d.id, core);
+                if self.core_plan.as_ref().is_none_or(|p| p.key != key || p.stale || p.rev != d.tree_revision) {
+                    let mut plan = CorePlan { key, nodes: Vec::new(), seen: Default::default(), rev: d.tree_revision, stale: false };
+                    plan.seen.insert(core);
+                    for c in children(d, core) {
+                        core_plan(d, c, &mut plan.nodes, &mut plan.seen);
+                    }
+                    self.core_plan = Some(plan);
+                }
+                let plan = &self.core_plan.as_ref().expect("planned").nodes;
+                let mut i = 0;
+                while i < plan.len() {
+                    match plan[i] {
+                        CoreNode::Screen { gui: g, end } => {
                             if !boolp(d, g, "Enabled", true) {
+                                i = end;
                                 continue;
                             }
                             let si = enum_u32(d.prop(g, "ScreenInsets"));
@@ -1086,42 +1423,22 @@ impl Gui {
                                 target,
                                 canvas,
                                 abs_offset,
+                                core: true,
                             });
-                            // Nested ScreenGuis (e.g. CoreGui.ExperienceChat.bubbleChat)
-                            // and BillboardGuis / SurfaceGuis inside CoreGui ScreenGuis.
-                            let mut sub: Vec<Ref> = children(d, g);
-                            sub.reverse();
-                            for c in sub {
-                                match d.class_of(c).as_deref() {
-                                    Some("BillboardGui" | "SurfaceGui") => {
-                                        if boolp(d, c, "Enabled", true)
-                                            && matches!(d.prop(c, "Adornee"), Some(Variant::Ref(a)) if d.exists(a))
-                                        {
-                                            layered.push(c);
-                                        }
-                                    }
-                                    Some("ScreenGui" | "Folder") => stack.push(c),
-                                    _ => {}
-                                }
-                            }
                         }
-                        "BillboardGui" | "SurfaceGui" => {
-                            if boolp(d, g, "Enabled", true)
-                                && matches!(d.prop(g, "Adornee"), Some(Variant::Ref(a)) if d.exists(a))
+                        CoreNode::Layered(c) => {
+                            if boolp(d, c, "Enabled", true)
+                                && matches!(d.prop(c, "Adornee"), Some(Variant::Ref(a)) if d.exists(a))
                             {
-                                layered.push(g);
+                                layered.push(c);
                             }
                         }
-                        "Folder" => {
-                            let mut k = children(d, g);
-                            k.reverse();
-                            stack.extend(k);
-                        }
-                        _ => {}
                     }
+                    i += 1;
                 }
             }
         }
+        let core_layered = core_layered..layered.len();
         match inp.roots {
             Roots::View => {}
             // A plugin's dock widget: its panel's content is the canvas, in
@@ -1138,6 +1455,7 @@ impl Gui {
                         target: Target::Screen(rect.min),
                         canvas: [rect.width(), rect.height()],
                         abs_offset: [0.0, 0.0],
+                        core: false,
                     });
                 }
             }
@@ -1162,6 +1480,7 @@ impl Gui {
                                     target: Target::Screen(rect.min),
                                     canvas: [rect.width(), rect.height()],
                                     abs_offset: [0.0, 0.0],
+                                    core: false,
                                 });
                             }
                         } else if !doc::is_a(&class, "LayerCollector") && !doc::is_a(&class, "GuiObject") {
@@ -1244,6 +1563,7 @@ impl Gui {
                     target,
                     canvas,
                     abs_offset: [0.0, 0.0],
+                    core: core_layered.contains(&i),
                 });
             }
         }
@@ -1288,12 +1608,7 @@ impl Gui {
         let (mut atlas, mut atlas_gen) = ctx.fonts(|f| (f.font_image_size(), f.font_atlas_generation()));
         // The renderer's reverse-Z projection: the depth the world GUI pass tests.
         let view_proj_rz = inp.cam.view_proj_reverse_z(rect);
-        let mut tess = Tessellator::new(
-            ppp_out,
-            TessellationOptions::default(),
-            atlas,
-            Vec::new(),
-        );
+        let mut tess = GuiTessellator::new(ppp_out, ctx.pixels_per_point(), atlas);
         let mut out: Vec<Shape> = Vec::new();
         // World GUI triangles in root order: each world root's own batches,
         // or a SurfaceGui reprojection job run after the loop (on several
@@ -1312,7 +1627,15 @@ impl Gui {
         let mut drawn_roots: Vec<Ref> = Vec::with_capacity(roots.len());
         // (RUSTUDIO_GUI_CACHE_WHY: say why each GUI was walked)
         let why_on = debug_env(DebugEnv::Why);
+        // Insertion index in `out` where ScreenGuis (layer >= 2) begin, so
+        // AlwaysOnTop Humanoid overhead nameplates render over 3D geometry and
+        // underneath ScreenGuis (HUD, menus, chat).
+        let mut screen_out_start: Option<usize> = None;
         for root in roots {
+            if root.layer >= 2 && screen_out_start.is_none() {
+                screen_out_start = Some(out.len());
+            }
+            let _core_scope = root.core.then(|| rustudio_core::bench::scope("gui_core_root"));
             let g = root.gui;
             let read_props = || {
                 let class = d.class_of(g).unwrap_or_default();
@@ -1548,6 +1871,8 @@ impl Gui {
                 None => {
                     self.cache.remove(&g);
                     self.no_cache = None;
+                    self.walk_waits.clear();
+                    self.walk_cur = Some(g);
                     self.walk_vfs.clear();
                     self.walk_reads.clear();
                     self.walk_kids.clear();
@@ -1556,6 +1881,9 @@ impl Gui {
                         if r != g {
                             self.layout.remove(&r);
                         }
+                    }
+                    if root.core {
+                        rustudio_core::bench::add("count: gui_core_walks", 1.0, 1);
                     }
                     let walk_scope = rustudio_core::bench::scope("gui_walk");
                     let fullscreen_ext_rects = if screen_gui && fullscreen_ext && screen != safe_rect {
@@ -1569,14 +1897,15 @@ impl Gui {
                     } else {
                         None
                     };
+                    let [n_items, n_hits, n_boxes] = self.walk_sizes.get(&g).copied().unwrap_or_default();
                     let mut w = Walk {
                         gui: self,
                         ctx,
                         input: &mut inp,
-                        items: Vec::new(),
-                        hits: Vec::new(),
+                        items: Vec::with_capacity(n_items),
+                        hits: Vec::with_capacity(n_hits),
                         seq: 0,
-                        boxes: Vec::new(),
+                        boxes: Vec::with_capacity(n_boxes),
                         global_z,
                         abs_offset: root.abs_offset,
                         screen: match root.target {
@@ -1609,8 +1938,12 @@ impl Gui {
                     drop(walk_scope);
                     let _mesh_scope = rustudio_core::bench::scope("gui_mesh");
                     let mut items = std::mem::take(&mut w.items);
-                    let hits = std::mem::take(&mut w.hits);
+                    let mut hits = std::mem::take(&mut w.hits);
                     let boxes = std::mem::take(&mut w.boxes);
+                    if self.walk_sizes.len() > 1024 {
+                        self.walk_sizes.clear();
+                    }
+                    self.walk_sizes.insert(g, [items.len(), hits.len(), boxes.len()]);
                     if verify {
                         // The same walk without memos must give the same.
                         let saved = (self.no_cache, self.walk_reads.len(), self.walk_kids.len(), self.walk_vfs.len());
@@ -1642,7 +1975,7 @@ impl Gui {
                         self.walk_reads.truncate(saved.1);
                         self.walk_kids.truncate(saved.2);
                         self.walk_vfs.truncate(saved.3);
-                        let tess_of = |tess: &mut Tessellator, it: &walk::Item| {
+                        let tess_of = |tess: &mut GuiTessellator, it: &walk::Item| {
                             let mut m = Mesh::default();
                             tess.tessellate_shape(it.shape.clone(), &mut m);
                             (m.vertices.iter().map(|v| (v.pos, v.uv, v.color)).collect::<Vec<_>>(), m.indices, m.texture_id)
@@ -1697,6 +2030,15 @@ impl Gui {
                     self.cache_own(g);
                     if global_z {
                         items.sort_by_key(|i| (i.z, i.seq));
+                        // The pointer hits what's drawn on top: a Global
+                        // root's objects by ZIndex across the whole GUI, then
+                        // in drawing order, so a close button at ZIndex 1000
+                        // takes the click from its title bar's full-width
+                        // button at 500 wherever each sits in the tree
+                        // [estimate: Roblox documents ZIndexBehavior as the
+                        // order rendering and input both follow; such a
+                        // window's close button works in the Roblox player].
+                        hits.sort_by_key(|h| h.z);
                     }
                     // Walking this root may have rasterized new glyphs and grown
                     // the font atlas taller mid-frame: refresh `tess` and rescale
@@ -1900,6 +2242,12 @@ impl Gui {
             if let Some(k) = kept.take() {
                 self.cache_verify(d, g, &k, screen_root, &out[out_from..], &self.hits[hits_from..], &citems, &lhits);
             }
+            for (id, r) in std::mem::take(&mut self.walk_waits) {
+                let at = self.image_waiters.entry(id).or_default();
+                if !at.contains(&(g, r)) {
+                    at.push((g, r));
+                }
+            }
             if self.no_cache.is_none() {
                 let (shapes, hits) = if screen_root {
                     (out[out_from..].to_vec(), self.hits[hits_from..].to_vec())
@@ -1934,18 +2282,18 @@ impl Gui {
                 );
             }
         }
-        // Native Humanoid overhead nameplates and health bars (depth-tested
-        // 3D billboards anchored 1.5 studs above each character's Head).
+        // Native Humanoid overhead nameplates and health bars anchored above
+        // each character's Head: rendered in the 2D overlay layer over 3D parts
+        // and hats (never Z-buffer clipped by accessories/geometry) and underneath
+        // ScreenGuis (HUD, menus, chat).
         if inp.roots == Roots::View && !self.humanoid_roots.is_empty() {
             let humanoids_start = world_parts.len();
-            self.append_humanoid_billboards(
+            let overlay_shapes = self.append_humanoid_billboards(
                 ctx,
                 &mut inp,
                 rect,
                 ppp_out,
                 &view_proj,
-                &view_proj_rz,
-                &mut world_parts,
             );
             // If humanoid nameplate glyph rasterization grew the font atlas,
             // rescale earlier roots from this frame (humanoid billboards were
@@ -1960,6 +2308,10 @@ impl Gui {
                 &mut world_parts[..humanoids_start],
                 &mut surface_jobs,
             );
+            if !overlay_shapes.is_empty() {
+                let at = screen_out_start.unwrap_or(out.len());
+                out.splice(at..at, overlay_shapes);
+            }
         }
         // The world SurfaceGuis' kept meshes (the GPU places them), then
         // every world root's in order.
@@ -2018,6 +2370,13 @@ impl Gui {
         let deferred = self.text_fit.take_deferred();
         if deferred > 0 {
             rustudio_core::bench::add("gui_text_deferred", 0.0, deferred);
+            ctx.request_repaint();
+        }
+        // `draw_world_gui` runs before `egui::Context::end_pass` uploads this
+        // frame's font atlas delta; request one follow-up repaint whenever
+        // world GUIs are visible and new glyphs or atlas rows are pending so
+        // idle Editor frames never stay stuck on stale/blank 3D text.
+        if !self.world_batches.is_empty() && ctx.fonts(|f| f.font_atlas_has_dirty()) {
             ctx.request_repaint();
         }
         rustudio_core::bench::add("gui_cached", 0.0, cached_roots);
@@ -2239,6 +2598,7 @@ impl Gui {
                         self.tb_sel = -1;
                         self.tb_selecting = None;
                         self.tb_held_key = None;
+                        self.clear_ime_focus();
                     }
                     for h in visible_under {
                         self.events
@@ -2260,8 +2620,15 @@ impl Gui {
                                 let now_s = ui_time(ctx);
                                 let click_pos = self.textbox_pos_from_screen(t.r, p);
                                 self.tb_blink = now_s;
+                                ctx.memory_mut(|m| {
+                                    if let Some(fid) = m.focused() {
+                                        m.surrender_focus(fid);
+                                    }
+                                });
                                 if self.focus != Some(t.r) {
                                     self.focus = Some(t.r);
+                                    self.tb_script_focus = false;
+                                    self.tb_focus_at = now_s;
                                     let pos = click_pos.unwrap_or(1);
                                     self.tb_cursor = pos as i32;
                                     self.tb_sel = -1;
@@ -2454,8 +2821,31 @@ impl Gui {
         let touching = self.touch_id.is_none()
             || ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released() || i.pointer.primary_pressed());
         let bounds = self.device.map_or(rect, |f| f.screen);
-        let pointer = self.pointer_override
-            .or(resp.hover_pos())
+        let (btn_event_pos, touch_event_pos): (Option<Pos2>, Option<Pos2>) = ctx.input(|i| {
+            let bp = i.events.iter().rev().find_map(|e| match *e {
+                egui::Event::PointerButton { pos, .. } => Some(pos),
+                _ => None,
+            });
+            let tp = i.events.iter().rev().find_map(|e| match *e {
+                egui::Event::Touch { pos, .. } => Some(pos),
+                _ => None,
+            });
+            (bp, tp)
+        });
+        let resp_layer = resp.layer_id;
+        let pointer = self
+            .pointer_override
+            .or_else(|| resp.hover_pos())
+            .or_else(|| resp.interact_pointer_pos().filter(|p| self.pointer_layer_ok(ctx, resp_layer, *p)))
+            .or_else(|| {
+                if resp.sense.interactive() {
+                    btn_event_pos
+                        .or(touch_event_pos)
+                        .filter(|p| rect.contains(*p) && self.pointer_layer_ok(ctx, resp_layer, *p))
+                } else {
+                    None
+                }
+            })
             .or_else(|| self.touch_id.and_then(|_| ctx.input(|i| i.pointer.latest_pos())))
             .map(|p| map.map_or(p, |m| m * p))
             .filter(|p| bounds.contains(*p) && touching);
@@ -2639,6 +3029,7 @@ impl Gui {
                     self.tb_sel = -1;
                     self.tb_selecting = None;
                     self.tb_held_key = None;
+                    self.clear_ime_focus();
                 }
                 let began_at = self.events.len();
                 for h in &under {
@@ -2690,8 +3081,15 @@ impl Gui {
                         });
                         self.tb_last_click = if is_dbl { None } else { Some((t.r, now_s, p)) };
                         self.tb_blink = now_s;
+                        ctx.memory_mut(|m| {
+                            if let Some(fid) = m.focused() {
+                                m.surrender_focus(fid);
+                            }
+                        });
                         if self.focus != Some(t.r) {
                             self.focus = Some(t.r);
+                            self.tb_script_focus = false;
+                            self.tb_focus_at = now_s;
                             let pos = click_pos.unwrap_or(1);
                             self.tb_cursor = pos as i32;
                             self.tb_sel = -1;
@@ -2915,8 +3313,9 @@ impl Gui {
                 std::mem::take(&mut sh.tb_script_sel),
             )
         };
+        let hide_core_gui = self.hide_core_gui;
         let in_hidden_core = |r: Ref| {
-            self.hide_core_gui
+            hide_core_gui
                 && doc
                     .find_child(doc.dom.root_ref(), "CoreGui")
                     .is_some_and(|c| doc.is_ancestor(c, r))
@@ -2928,7 +3327,13 @@ impl Gui {
             if req.is_some() && req != self.focus {
                 self.swallow = self.last_key_char.take().filter(|(_, at)| now - *at < WINDOW);
                 self.tb_blink = now_s;
+                self.tb_focus_at = now_s;
                 self.tb_held_key = None;
+                ctx.memory_mut(|m| {
+                    if let Some(fid) = m.focused() {
+                        m.surrender_focus(fid);
+                    }
+                });
                 if let Some(r) = req {
                     let sh = super::share();
                     let text_len = text_prop(doc, r, "Text").len() as i32;
@@ -2940,8 +3345,10 @@ impl Gui {
                 self.tb_sel = -1;
                 self.tb_selecting = None;
                 self.tb_held_key = None;
+                self.clear_ime_focus();
             }
             self.focus = req;
+            self.tb_script_focus = req.is_some();
         }
         for (r, cur, sel) in script_sels {
             if self.focus == Some(r) {
@@ -2957,13 +3364,17 @@ impl Gui {
         if self.swallow.as_ref().is_some_and(|(_, at)| now - *at >= WINDOW) {
             self.swallow = None;
         }
-        let Some(f) = self.focus else { return false };
+        let Some(f) = self.focus else {
+            self.clear_ime_focus();
+            return false;
+        };
         if !doc.exists(f) || in_hidden_core(f) {
             self.focus = None;
             self.tb_cursor = -1;
             self.tb_sel = -1;
             self.tb_selecting = None;
             self.tb_held_key = None;
+            self.clear_ime_focus();
             let mut sh = super::share();
             sh.focus = None;
             sh.tb_cursor.insert(f, -1);
@@ -3041,7 +3452,7 @@ impl Gui {
                 egui::Event::Copy => actions.push(textbox::EditAction::Copy),
                 egui::Event::Cut => actions.push(textbox::EditAction::Cut),
                 egui::Event::Paste(s) => actions.push(textbox::EditAction::Paste(s.clone())),
-                egui::Event::Text(t) => {
+                egui::Event::Text(t) | egui::Event::Ime(egui::ImeEvent::Commit(t)) => {
                     let mut s = t.as_str();
                     if let Some((c, _)) = self.swallow.as_ref() {
                         if let Some(rest) = s.strip_prefix(c.as_str()) {
@@ -3058,6 +3469,17 @@ impl Gui {
                         .collect();
                     if !clean.is_empty() {
                         actions.push(textbox::EditAction::InsertText(clean));
+                    }
+                }
+                egui::Event::Ime(egui::ImeEvent::DeleteSurrounding {
+                    before_chars,
+                    after_chars,
+                }) => {
+                    for _ in 0..(*before_chars).min(4096) {
+                        actions.push(textbox::EditAction::Backspace { word: false });
+                    }
+                    for _ in 0..(*after_chars).min(4096) {
+                        actions.push(textbox::EditAction::Delete { word: false });
                     }
                 }
                 egui::Event::Key { key, pressed: true, repeat, modifiers, .. } => {
@@ -3129,10 +3551,24 @@ impl Gui {
             sh.tb_cursor.insert(f, -1);
             sh.tb_sel.insert(f, -1);
             self.focus = None;
+            self.tb_script_focus = false;
             self.tb_cursor = -1;
             self.tb_sel = -1;
             self.tb_selecting = None;
             self.tb_held_key = None;
+            self.clear_ime_focus();
+        } else if editable {
+            let touch_device = cfg!(any(target_os = "android", target_os = "ios"))
+                || rustudio_core::rustudio_settings::touch_device();
+            let suppress_ime = (touch_device && self.tb_script_focus && self.suppress_script_ime)
+                || !self.textbox_is_visible_on_screen(doc, ctx, f);
+            if suppress_ime {
+                self.clear_ime_focus();
+            } else {
+                self.emit_ime_output(ctx, f);
+            }
+        } else {
+            self.clear_ime_focus();
         }
         true
     }
@@ -3305,6 +3741,31 @@ impl Gui {
             .map(|h| h.r)
     }
 
+    fn pointer_layer_ok(&self, ctx: &egui::Context, resp_layer: egui::LayerId, p: Pos2) -> bool {
+        ctx.layer_id_at(p).is_none_or(|l| {
+            l == resp_layer
+                || (resp_layer.order == egui::Order::Background && l.order == egui::Order::Background)
+                || (self.pass_through_layers.contains(&l) && self.core_hit_at(p).is_some())
+        })
+    }
+
+    /// Topmost painted or interactive (`GuiButton` / `TextBox` / `Active`)
+    /// `GuiObject` under screen point `p`. Used for plugin `CoreGui` overlays
+    /// (such as F3X toolbars) so transparent clickable buttons still capture
+    /// touches while empty non-active layout `Frame`s pass through.
+    pub fn core_hit_at(&self, p: Pos2) -> Option<Ref> {
+        let p = self.pointer_map.map_or(p, |m| m * p);
+        self.hits
+            .iter()
+            .rev()
+            .find(|h| {
+                (h.painted || h.button || h.textbox || h.sink)
+                    && point_in_quad(&h.quad, p)
+                    && h.clip.is_none_or(|c| point_in_quad(&c, p))
+            })
+            .map(|h| h.r)
+    }
+
     /// All drawn GuiObjects under a screen point, topmost first (used by
     /// Alt+Click click-through cycling in the edit viewport).
     pub fn objects_at(&self, p: Pos2) -> Vec<Ref> {
@@ -3356,8 +3817,15 @@ impl Gui {
     ) {
         let text = text_prop(doc, r, "Text");
         let now_s = ui_time(ctx);
+        ctx.memory_mut(|m| {
+            if let Some(fid) = m.focused() {
+                m.surrender_focus(fid);
+            }
+        });
         self.focus = Some(r);
+        self.tb_script_focus = false;
         self.tb_blink = now_s;
+        self.tb_focus_at = now_s;
         self.tb_held_key = None;
         if select_all {
             self.tb_cursor = (text.len() + 1) as i32;
@@ -3377,6 +3845,8 @@ impl Gui {
         sh.focus = Some(r);
         sh.tb_cursor.insert(r, self.tb_cursor);
         sh.tb_sel.insert(r, self.tb_sel);
+        drop(sh);
+        self.emit_ime_output(ctx, r);
         ctx.request_repaint();
     }
 
@@ -3388,6 +3858,7 @@ impl Gui {
             self.tb_sel = -1;
             self.tb_selecting = None;
             self.tb_held_key = None;
+            self.clear_ime_focus();
         }
         let mut sh = super::share();
         if sh.focus == Some(r) {
@@ -3530,13 +4001,24 @@ impl Gui {
                 egui::Event::Copy => actions.push(textbox::EditAction::Copy),
                 egui::Event::Cut => actions.push(textbox::EditAction::Cut),
                 egui::Event::Paste(s) => actions.push(textbox::EditAction::Paste(s.clone())),
-                egui::Event::Text(t) => {
+                egui::Event::Text(t) | egui::Event::Ime(egui::ImeEvent::Commit(t)) => {
                     let clean: String = t
                         .chars()
                         .filter(|c| !c.is_control() || *c == '\t' || (*c == '\n' && multi_line))
                         .collect();
                     if !clean.is_empty() {
                         actions.push(textbox::EditAction::InsertText(clean));
+                    }
+                }
+                egui::Event::Ime(egui::ImeEvent::DeleteSurrounding {
+                    before_chars,
+                    after_chars,
+                }) => {
+                    for _ in 0..(*before_chars).min(4096) {
+                        actions.push(textbox::EditAction::Backspace { word: false });
+                    }
+                    for _ in 0..(*after_chars).min(4096) {
+                        actions.push(textbox::EditAction::Delete { word: false });
                     }
                 }
                 egui::Event::Key { key, pressed: true, repeat, modifiers, .. } => {
@@ -3605,7 +4087,10 @@ impl Gui {
         }
 
         if finish.is_some() {
+            self.clear_ime_focus();
             ctx.request_repaint();
+        } else {
+            self.emit_ime_output(ctx, r);
         }
 
         InlineEditResult {
@@ -3620,9 +4105,12 @@ impl Gui {
         Some((h.quad.iter().fold(egui::Vec2::ZERO, |a, p| a + p.to_vec2()) / 4.0).to_pos2())
     }
 
-    /// Native Roblox Humanoid overhead nameplates and health bars, rendered as
-    /// depth-tested 3D billboards anchored 1.5 studs above each character Head.
-    #[allow(clippy::too_many_arguments)]
+    /// Native Roblox Humanoid overhead nameplates and health bars anchored
+    /// above each character Head.
+    ///
+    /// Returns screen-space overlay `Shape`s drawn over 3D parts/hats (matching
+    /// Roblox's built-in Humanoid nameplate layer, never Z-buffer clipped by
+    /// hats or accessories) and spliced underneath `ScreenGui`s.
     fn append_humanoid_billboards(
         &mut self,
         ctx: &egui::Context,
@@ -3630,23 +4118,22 @@ impl Gui {
         rect: Rect,
         ppp_out: f32,
         view_proj: &glam::Mat4,
-        view_proj_rz: &glam::Mat4,
-        world_parts: &mut Vec<WorldPart>,
-    ) {
+    ) -> Vec<Shape> {
         let d = inp.doc;
         let root = d.dom.root_ref();
         let players_svc = d.find_child(root, "Players");
-        let local_char = if inp.playing {
+        let local_player = if inp.playing {
             players_svc.and_then(|ps| match d.prop(ps, "LocalPlayer") {
-                Some(Variant::Ref(lp)) if d.exists(lp) => match d.prop(lp, "Character") {
-                    Some(Variant::Ref(ch)) if d.exists(ch) => Some(ch),
-                    _ => None,
-                },
+                Some(Variant::Ref(lp)) if d.exists(lp) => Some(lp),
                 _ => None,
             })
         } else {
             None
         };
+        let local_char = local_player.and_then(|lp| match d.prop(lp, "Character") {
+            Some(Variant::Ref(ch)) if d.exists(ch) => Some(ch),
+            _ => None,
+        });
         let find_head = |model: Ref| -> Option<Ref> {
             children(d, model).into_iter().find(|&c| {
                 d.dom
@@ -3654,31 +4141,36 @@ impl Gui {
                     .is_some_and(|i| i.name == "Head" && doc::is_a(&i.class, "BasePart"))
             })
         };
-        let local_hum = local_char.and_then(|ch| child_of_class(d, ch, "Humanoid"));
         let local_head_pos = local_char
             .and_then(find_head)
             .and_then(|h| match d.prop(h, "CFrame") {
                 Some(Variant::CFrame(cf)) => Some(Vec3::new(cf.position.x, cf.position.y, cf.position.z)),
                 _ => None,
             });
-        // Map Character Ref -> Team color [f32; 3] for non-neutral Players.
-        let mut char_team_colors: Vec<(Ref, [f32; 3])> = Vec::new();
+        // Map Character Ref -> (team RGB, Player.DisplayName) for Players.
+        let mut char_players: Vec<(Ref, Option<[f32; 3]>, Option<String>)> = Vec::new();
         if let Some(ps) = players_svc {
             for p in children(d, ps) {
                 if d.class_of(p).as_deref() != Some("Player") {
-                    continue;
-                }
-                if boolp(d, p, "Neutral", true) {
                     continue;
                 }
                 let Some(Variant::Ref(ch)) = d.prop(p, "Character") else { continue };
                 if !d.exists(ch) {
                     continue;
                 }
-                if let Some(Variant::BrickColor(bc)) = d.prop(p, "TeamColor") {
+                let team_rgb = if boolp(d, p, "Neutral", true) {
+                    None
+                } else if let Some(Variant::BrickColor(bc)) = d.prop(p, "TeamColor") {
                     let c = bc.to_color3uint8();
-                    char_team_colors.push((ch, [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0]));
-                }
+                    Some([c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0])
+                } else {
+                    None
+                };
+                let display_name = match d.prop(p, "DisplayName") {
+                    Some(Variant::String(s)) if !s.is_empty() => Some(s.clone()),
+                    _ => None,
+                };
+                char_players.push((ch, team_rgb, display_name));
             }
         }
         let fade_alpha = |dist: f32, max_d: f32| -> f32 {
@@ -3692,7 +4184,6 @@ impl Gui {
         };
         struct Entry {
             cam_dist: f32,
-            anchor: Vec3,
             center: Pos2,
             font_size: f32,
             name: String,
@@ -3723,7 +4214,11 @@ impl Gui {
                 continue;
             }
             let Some(Variant::CFrame(hcf)) = d.prop(head, "CFrame") else { continue };
-            let anchor = Vec3::new(hcf.position.x, hcf.position.y + 1.5, hcf.position.z);
+            let head_h = match d.prop(head, "Size") {
+                Some(Variant::Vector3(s)) if s.y.is_finite() && s.y > 0.0 => s.y,
+                _ => 1.0,
+            };
+            let anchor = Vec3::new(hcf.position.x, hcf.position.y + head_h * 0.5 + 1.0, hcf.position.z);
             let cam_dist = (anchor - inp.cam.pos).length();
             let eval_dist = local_head_pos.map_or(cam_dist, |lh| (anchor - lh).length());
             let (name_max, health_max) = if ddt == 1 {
@@ -3733,8 +4228,8 @@ impl Gui {
                 )
             } else {
                 (
-                    local_hum.map_or(100.0, |lh| num(d, lh, "NameDisplayDistance", 100.0)),
-                    local_hum.map_or(100.0, |lh| num(d, lh, "HealthDisplayDistance", 100.0)),
+                    local_player.map_or(100.0, |lp| num(d, lp, "NameDisplayDistance", 100.0)),
+                    local_player.map_or(100.0, |lp| num(d, lp, "HealthDisplayDistance", 100.0)),
                 )
             };
             if eval_dist >= name_max && eval_dist >= health_max {
@@ -3753,9 +4248,12 @@ impl Gui {
             let show_hp = health_alpha > 0.0
                 && max_hp > 0.0
                 && (hdt == 1 || (hdt == 0 && hp < max_hp));
+            let char_info = char_players.iter().find(|(ch, ..)| *ch == model);
             let name = match d.prop(hum, "DisplayName") {
                 Some(Variant::String(s)) if !s.is_empty() => s.clone(),
-                _ => d.dom.get_by_ref(model).map(|m| m.name.clone()).unwrap_or_default(),
+                _ => char_info
+                    .and_then(|(_, _, dn)| dn.clone())
+                    .unwrap_or_else(|| d.dom.get_by_ref(model).map(|m| m.name.clone()).unwrap_or_default()),
             };
             let show_name = name_alpha > 0.0 && !name.is_empty();
             if !show_name && !show_hp {
@@ -3784,14 +4282,11 @@ impl Gui {
             } else {
                 12.0
             };
-            let name_color = char_team_colors
-                .iter()
-                .find(|(ch, _)| *ch == model)
-                .map(|(_, c)| *c)
+            let name_color = char_info
+                .and_then(|(_, rgb, _)| *rgb)
                 .unwrap_or([1.0, 1.0, 1.0]);
             entries.push(Entry {
                 cam_dist,
-                anchor,
                 center,
                 font_size,
                 name: if show_name { name } else { String::new() },
@@ -3802,7 +4297,7 @@ impl Gui {
             });
         }
         if entries.is_empty() {
-            return;
+            return Vec::new();
         }
         entries.sort_unstable_by(|a, b| b.cam_dist.total_cmp(&a.cam_dist));
         let font_spec = ("SourceSans".to_string(), 700, false);
@@ -3811,15 +4306,11 @@ impl Gui {
             let h = fonts.row_height(&egui::FontId::new(100.0, family.clone()));
             if h > 1.0 { (100.0 / h).clamp(0.5, 1.2) } else { 0.85 }
         });
-        let width = rect.width().max(1.0);
-        let height = rect.height().max(1.0);
         // Pass 1: lay out all nameplate galleys before reading the final font
         // atlas dimensions so an atlas resize during entry N doesn't leave
         // entries 0..N-1 tessellated with stale UVs.
-        let mut laid_out: Vec<(f32, f32, Vec<Shape>)> = Vec::with_capacity(entries.len());
+        let mut laid_out: Vec<Vec<Shape>> = Vec::with_capacity(entries.len());
         for e in entries {
-            let clip_rz = *view_proj_rz * e.anchor.extend(1.0);
-            let depth = if clip_rz.w <= 1e-6 { 1.0 } else { clip_rz.z / clip_rz.w };
             let mut shapes: Vec<Shape> = Vec::new();
             if !e.name.is_empty() {
                 let c = e.name_color;
@@ -3888,43 +4379,23 @@ impl Gui {
                     ));
                 }
             }
-            laid_out.push((depth, e.cam_dist, shapes));
+            laid_out.push(shapes);
         }
         // Pass 2: tessellate all laid-out billboards with the final font atlas size.
         let atlas = ctx.fonts(|f| f.font_image_size());
-        let mut local_tess = Tessellator::new(
-            ppp_out,
-            TessellationOptions::default(),
-            atlas,
-            Vec::new(),
-        );
-        let mut world_part: Vec<rustudio_render::world_gui::GuiBatch> = Vec::new();
-        for (depth, cam_dist, shapes) in laid_out {
+        let mut local_tess = GuiTessellator::new(ppp_out, ctx.pixels_per_point(), atlas);
+        let mut overlay_shapes: Vec<Shape> = Vec::new();
+        for shapes in laid_out {
             for shape in shapes {
                 let mut mesh = Mesh::default();
                 local_tess.tessellate_shape(shape, &mut mesh);
                 if mesh.is_empty() {
                     continue;
                 }
-                let verts = mesh.vertices.iter().map(|v| rustudio_render::world_gui::GuiVertex {
-                    ndc: [
-                        (v.pos.x - rect.min.x) / width * 2.0 - 1.0,
-                        1.0 - (v.pos.y - rect.min.y) / height * 2.0,
-                    ],
-                    depth,
-                    uv: [v.uv.x, v.uv.y],
-                    color: v.color.to_array(),
-                    light: [1.0; 3],
-                    dist: cam_dist,
-                    alpha_mul: 1.0,
-                    ..Default::default()
-                });
-                rustudio_render::world_gui::push(&mut world_part, mesh.texture_id, verts, &mesh.indices);
+                overlay_shapes.push(Shape::Mesh(mesh.into()));
             }
         }
-        if !world_part.is_empty() {
-            world_parts.push(WorldPart::Batches(world_part));
-        }
+        overlay_shapes
     }
 }
 
@@ -3955,6 +4426,74 @@ fn contains_pixel_center(lo: f32, hi: f32, ppp: f32) -> bool {
     let lo = lo * ppp - 0.5;
     let hi = hi * ppp - 0.5;
     hi - lo > 1.0 || hi.floor() >= lo.ceil()
+}
+
+/// A CoreGui GUI root, in the order Play draws them (`core_plan`): a
+/// ScreenGui and, up to `end`, what is found inside it (skipped while it is
+/// disabled), or a BillboardGui / SurfaceGui drawn when it is enabled and
+/// adorned.
+#[derive(Clone, Copy)]
+pub(super) enum CoreNode {
+    Screen { gui: Ref, end: usize },
+    Layered(Ref),
+}
+
+/// The CoreGui roots (`core_plan`) as listed for (document, CoreGui), with
+/// CoreGui and every ScreenGui, Folder and layered GUI the listing went
+/// through: a tree mark on one of those, or one of those classes coming
+/// into one of them, makes it `stale` (`sync_roots`), and it was up to date
+/// at tree revision `rev`.
+pub(super) struct CorePlan {
+    key: (u64, Ref),
+    nodes: Vec<CoreNode>,
+    seen: rustc_hash::FxHashSet<Ref>,
+    rev: u64,
+    stale: bool,
+}
+
+/// Lists the CoreGui roots under `g` (a CoreGui child) in the order the
+/// per-frame walk found them: a ScreenGui's BillboardGuis / SurfaceGuis
+/// in reverse child order, then its ScreenGuis and Folders in order, and a
+/// Folder's children in order. `seen` gets the containers and layered GUIs.
+fn core_plan(d: &Document, g: Ref, plan: &mut Vec<CoreNode>, seen: &mut rustc_hash::FxHashSet<Ref>) {
+    let Some(class) = d.class_of(g) else { return };
+    match class.as_str() {
+        "ScreenGui" => {
+            seen.insert(g);
+            let at = plan.len();
+            plan.push(CoreNode::Screen { gui: g, end: 0 });
+            // Nested ScreenGuis (e.g. CoreGui.ExperienceChat.bubbleChat)
+            // and BillboardGuis / SurfaceGuis inside CoreGui ScreenGuis.
+            let sub = children(d, g);
+            let mut nested = Vec::new();
+            for &c in sub.iter().rev() {
+                match d.class_of(c).as_deref() {
+                    Some("BillboardGui" | "SurfaceGui") => {
+                        seen.insert(c);
+                        plan.push(CoreNode::Layered(c));
+                    }
+                    Some("ScreenGui" | "Folder") => nested.push(c),
+                    _ => {}
+                }
+            }
+            for &c in nested.iter().rev() {
+                core_plan(d, c, plan, seen);
+            }
+            let end = plan.len();
+            plan[at] = CoreNode::Screen { gui: g, end };
+        }
+        "BillboardGui" | "SurfaceGui" => {
+            seen.insert(g);
+            plan.push(CoreNode::Layered(g));
+        }
+        "Folder" => {
+            seen.insert(g);
+            for c in children(d, g) {
+                core_plan(d, c, plan, seen);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A Play ScreenGui's canvas: where it is drawn, its size and its
@@ -4201,15 +4740,7 @@ impl SurfaceSpec {
         let host = self.host;
         let xf = xform_of(d, host)?;
         let h = vec3_of(d.prop(host, "Size")).unwrap_or(Vec3::ONE) * 0.5;
-        // Face (NormalId): Right 0, Top 1, Back 2, Left 3, Bottom 4, Front 5 → (normal, canvas right, canvas up).
-        let (n, right, up) = match self.face {
-            0 => (Vec3::X, -Vec3::Z, Vec3::Y),
-            1 => (Vec3::Y, Vec3::X, -Vec3::Z),
-            2 => (Vec3::Z, Vec3::X, Vec3::Y),
-            3 => (-Vec3::X, Vec3::Z, Vec3::Y),
-            4 => (-Vec3::Y, Vec3::X, Vec3::Z),
-            _ => (-Vec3::Z, -Vec3::X, Vec3::Y),
-        };
+        let (n, right, up) = surface_face_axes(self.face);
         let (wr, hu) = ((right * h).length(), (up * h).length());
         let centre = n * (n * h).length() + n * mech::GUI_SURFACE_LIFT;
         let mid = xf.apply(centre);
@@ -4406,14 +4937,7 @@ impl SurfaceGeo {
         let host = spec.host;
         let xf = xform_of(d, host)?;
         let h = vec3_of(d.prop(host, "Size")).unwrap_or(Vec3::ONE) * 0.5;
-        let (n, right, up) = match spec.face {
-            0 => (Vec3::X, -Vec3::Z, Vec3::Y),
-            1 => (Vec3::Y, Vec3::X, -Vec3::Z),
-            2 => (Vec3::Z, Vec3::X, Vec3::Y),
-            3 => (-Vec3::X, Vec3::Z, Vec3::Y),
-            4 => (-Vec3::Y, Vec3::X, Vec3::Z),
-            _ => (-Vec3::Z, -Vec3::X, Vec3::Y),
-        };
+        let (n, right, up) = surface_face_axes(spec.face);
         let (wr, hu) = ((right * h).length(), (up * h).length());
         let centre = n * (n * h).length() + n * mech::GUI_SURFACE_LIFT;
         let mid = xf.apply(centre);
@@ -4430,6 +4954,22 @@ impl SurfaceGeo {
             bl: xf.apply(centre - right * wr - up * hu),
             canvas,
         })
+    }
+}
+
+/// A SurfaceGui's face (Enum.NormalId: Right 0, Top 1, Back 2, Left 3,
+/// Bottom 4, Front 5) in the part's own axes: (outward normal, canvas
+/// right, canvas up) [verified: matches Roblox]. Top and Bottom both run
+/// the canvas's right along −Z, with its top toward −X on Top and +X on
+/// Bottom.
+pub(crate) fn surface_face_axes(face: u32) -> (Vec3, Vec3, Vec3) {
+    match face {
+        0 => (Vec3::X, -Vec3::Z, Vec3::Y),
+        1 => (Vec3::Y, -Vec3::Z, -Vec3::X),
+        2 => (Vec3::Z, Vec3::X, Vec3::Y),
+        3 => (-Vec3::X, Vec3::Z, Vec3::Y),
+        4 => (-Vec3::Y, -Vec3::Z, Vec3::X),
+        _ => (-Vec3::Z, -Vec3::X, Vec3::Y),
     }
 }
 
@@ -4574,6 +5114,38 @@ mod surface_spec_tests {
         d.dom.destroy(part);
         assert!(!spec.current(&d));
         assert_eq!(SurfaceSpec::read(&d, sg).map(|s| s.host), Some(other));
+    }
+
+    /// Top and Bottom canvases lie as Roblox puts
+    /// them: right along −Z on both, the canvas's top toward −X on Top and
+    /// +X on Bottom; the sides keep their upright canvases.
+    #[test]
+    fn top_and_bottom_canvases_turn_like_studio() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let ws = d.insert(root, InstanceBuilder::new("Workspace"));
+        let part = d.insert(ws, InstanceBuilder::new("Part")
+            .with_property("Size", Vector3::new(4.0, 2.0, 6.0))
+            .with_property("CFrame", CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity())));
+        let l = mech::GUI_SURFACE_LIFT;
+        let mut corners = |face: u32, eye: Vec3| {
+            let sg = d.insert(part, InstanceBuilder::new("SurfaceGui")
+                .with_property("Face", rbx_dom_weak::types::Enum::from_u32(face)));
+            let spec = SurfaceSpec::read(&d, sg).unwrap();
+            let mut cam = Camera::default();
+            cam.pos = eye;
+            let Some((Target::Surface { tl, tr, bl }, _, _)) = spec.place(&d, &cam) else { panic!("face {face}") };
+            [tl, tr, bl]
+        };
+        let near = |a: [Vec3; 3], b: [Vec3; 3]| a.iter().zip(b).all(|(a, b)| (*a - b).length() < 1e-4);
+        let top = corners(1, Vec3::new(0.0, 10.0, 0.0));
+        assert!(near(top, [Vec3::new(-2.0, 1.0 + l, 3.0), Vec3::new(-2.0, 1.0 + l, -3.0), Vec3::new(2.0, 1.0 + l, 3.0)]), "{top:?}");
+        let bottom = corners(4, Vec3::new(0.0, -10.0, 0.0));
+        assert!(near(bottom, [Vec3::new(2.0, -1.0 - l, 3.0), Vec3::new(2.0, -1.0 - l, -3.0), Vec3::new(-2.0, -1.0 - l, 3.0)]), "{bottom:?}");
+        let right = corners(0, Vec3::new(10.0, 0.0, 0.0));
+        assert!(near(right, [Vec3::new(2.0 + l, 1.0, 3.0), Vec3::new(2.0 + l, 1.0, -3.0), Vec3::new(2.0 + l, -1.0, 3.0)]), "{right:?}");
+        let back = corners(2, Vec3::new(0.0, 0.0, 10.0));
+        assert!(near(back, [Vec3::new(-2.0, 1.0, 3.0 + l), Vec3::new(2.0, 1.0, 3.0 + l), Vec3::new(-2.0, -1.0, 3.0 + l)]), "{back:?}");
     }
 }
 
@@ -5023,6 +5595,82 @@ mod device_screen_tests {
         );
     }
 
+    /// A Global ScreenGui's pointer hits follow its drawing order, ZIndex
+    /// across the whole GUI: a window's close button (ZIndex 1000, in a
+    /// Folder under a ZIndex 102 frame) takes the press from the title
+    /// bar's full-width button (ZIndex 500). Under Sibling the close frame
+    /// sits below that button, which takes it.
+    #[test]
+    fn global_zindex_orders_pointer_hits() {
+        let hit_at = |behavior: u32| {
+            let mut d = Document::new_place();
+            let root = d.dom.root_ref();
+            let players = d.find_child(root, "Players").unwrap_or_else(|| d.insert(root, InstanceBuilder::new("Players").with_name("Players")));
+            let lp = d.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+            d.set_prop_live(players, "LocalPlayer".into(), Variant::Ref(lp));
+            let pg = d.insert(lp, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+            let sg = d.insert(
+                pg,
+                InstanceBuilder::new("ScreenGui")
+                    .with_name("Window")
+                    .with_property("ZIndexBehavior", Enum::from_u32(behavior)),
+            );
+            let px = |x: i32, y: i32| UDim2::new(UDim::new(0.0, x), UDim::new(0.0, y));
+            let topbar = d.insert(
+                sg,
+                InstanceBuilder::new("Frame").with_name("Topbar").with_property("Size", px(200, 40)).with_property("ZIndex", 100),
+            );
+            let bar = d.insert(
+                topbar,
+                InstanceBuilder::new("TextButton").with_name("Bar").with_property("Size", px(200, 40)).with_property("ZIndex", 500),
+            );
+            let buttons = d.insert(topbar, InstanceBuilder::new("Folder").with_name("Buttons"));
+            let close = d.insert(
+                buttons,
+                InstanceBuilder::new("Frame")
+                    .with_name("Close")
+                    .with_property("Position", px(160, 0))
+                    .with_property("Size", px(40, 40))
+                    .with_property("ZIndex", 102),
+            );
+            let hit = d.insert(
+                close,
+                InstanceBuilder::new("TextButton").with_name("Hit").with_property("Size", px(40, 40)).with_property("ZIndex", 1000),
+            );
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+            let ctx = egui::Context::default();
+            let mut gui = Gui::default();
+            let cam = Camera::default();
+            let mut store = AssetStore::default();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let mut painter = ui.painter().clone();
+                painter.set_clip_rect(rect);
+                gui.draw(
+                    ui.ctx(),
+                    &painter,
+                    DrawIn {
+                        render_state: None,
+                        doc: &d,
+                        cam: &cam,
+                        rect,
+                        store: &mut store,
+                        doc_dir: None,
+                        playing: true,
+                        fixed_step: true,
+                        roots: Roots::View,
+                    },
+                );
+            });
+            out.textures_delta.clear();
+            let p = Pos2::new(180.0, mech::GUI_TOP_INSET + 20.0);
+            (gui.object_at(p), bar, hit)
+        };
+        let (got, _, hit) = hit_at(0);
+        assert_eq!(got, Some(hit), "Global: the ZIndex 1000 close button is on top");
+        let (got, bar, _) = hit_at(1);
+        assert_eq!(got, Some(bar), "Sibling: the ZIndex 500 title bar button is on top");
+    }
+
     #[test]
     fn humanoid_overhead_nameplate_draws_and_skips_local_player() {
         let mut d = Document::new_place();
@@ -5056,7 +5704,7 @@ mod device_screen_tests {
         let mut gui = Gui::default();
         gui.sync_roots(&mut d);
         let mut store = AssetStore::default();
-        let mut draw_once = |gui: &mut Gui, d: &Document| {
+        let mut draw_once = |gui: &mut Gui, d: &Document| -> (usize, usize) {
             let mut out = ctx.run_ui(Default::default(), |ui| {
                 let mut painter = ui.painter().clone();
                 painter.set_clip_rect(rect);
@@ -5077,15 +5725,15 @@ mod device_screen_tests {
                 );
             });
             out.textures_delta.clear();
-            gui.world_batches.len()
+            (gui.drawn, gui.world_batches.len())
         };
         assert!(!gui.humanoid_roots.is_empty(), "sync_roots must track Workspace Humanoids (roots_doc={} doc_id={})", gui.roots_doc, d.id);
-        let batches = draw_once(&mut gui, &d);
-        assert!(batches > 0, "NPC Humanoid nameplate should emit world GUI batches (humanoids={})", gui.humanoid_roots.len());
+        let (overlay, batches) = draw_once(&mut gui, &d);
+        assert!(overlay > 0 && batches == 0, "Humanoid overhead nameplate must draw over 3D parts in overlay layer (overlay={overlay}, batches={batches})");
 
         // DisplayDistanceType = None (2) hides the nameplate.
         d.set_prop_live(hum, "DisplayDistanceType".into(), Variant::Enum(Enum::from_u32(2)));
-        assert_eq!(draw_once(&mut gui, &d), 0, "DisplayDistanceType=None must hide nameplate");
+        assert_eq!(draw_once(&mut gui, &d), (0, 0), "DisplayDistanceType=None must hide nameplate");
 
         // Re-enable, then mark as LocalPlayer.Character -> hidden.
         d.set_prop_live(hum, "DisplayDistanceType".into(), Variant::Enum(Enum::from_u32(0)));
@@ -5093,7 +5741,7 @@ mod device_screen_tests {
         let lp = d.insert(players, InstanceBuilder::new("Player").with_name("Local"));
         d.set_prop_live(players, "LocalPlayer".into(), Variant::Ref(lp));
         d.set_prop_live(lp, "Character".into(), Variant::Ref(npc));
-        assert_eq!(draw_once(&mut gui, &d), 0, "LocalPlayer's own Humanoid nameplate must be hidden");
+        assert_eq!(draw_once(&mut gui, &d), (0, 0), "LocalPlayer's own Humanoid nameplate must be hidden");
     }
 
     #[test]
@@ -5194,5 +5842,294 @@ mod device_screen_tests {
             up_events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Click", _) if *r == btn)),
             "Active=true child Frame must not block MouseButton1Click on parent ImageButton: {up_events:?}"
         );
+    }
+
+    /// Regression test: focusing a Roblox TextBox (Play mode) or Edit-mode inline
+    /// TextLabel/TextBox must populate `PlatformOutput::ime` and
+    /// `mutable_text_under_cursor` (so web/mobile browsers open the soft keyboard),
+    /// apply mobile IME `Commit` + `DeleteSurrounding` events, publish unobscured
+    /// web text hit rects, and clear IME output on blur.
+    #[test]
+    fn textbox_and_inline_edit_publish_ime_and_handle_mobile_ime_events() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let cg = d
+            .find_child(root, "CoreGui")
+            .unwrap_or_else(|| d.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui")));
+        let sg = d.insert(cg, InstanceBuilder::new("ScreenGui").with_name("ExperienceChat"));
+        let group = d.insert(
+            sg,
+            InstanceBuilder::new("Frame")
+                .with_name("InputGroup")
+                .with_property("Position", Variant::UDim2(UDim2::new(UDim::new(0.0, 16), UDim::new(0.0, 200))))
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(0.0, 260), UDim::new(0.0, 38)))),
+        );
+        let tb = d.insert(
+            group,
+            InstanceBuilder::new("TextBox")
+                .with_name("TextBox")
+                .with_property("Position", Variant::UDim2(UDim2::new(UDim::new(0.0, 16), UDim::new(0.0, 0))))
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(1.0, -56), UDim::new(1.0, 0))))
+                .with_property("Text", Variant::String("helo".into())),
+        );
+        let _send = d.insert(
+            group,
+            InstanceBuilder::new("TextButton")
+                .with_name("SendButton")
+                .with_property("Position", Variant::UDim2(UDim2::new(UDim::new(1.0, -35), UDim::new(0.0, 3))))
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(0.0, 32), UDim::new(0.0, 32)))),
+        );
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(480.0, 320.0));
+        let cam = Camera::default();
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        gui.input_inset = Some(0.0);
+        gui.sync_roots(&mut d);
+        let mut store = AssetStore::default();
+
+        // 1. Draw once in Play mode and verify web_text_hit_rects includes the
+        //    TextBox/pill while excluding SendButton on the right edge.
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(rect);
+        let mut out0 = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                let mut painter = ui.painter().clone();
+                painter.set_clip_rect(rect);
+                gui.draw(
+                    ui.ctx(),
+                    &painter,
+                    DrawIn {
+                        render_state: None,
+                        doc: &d,
+                        cam: &cam,
+                        rect,
+                        store: &mut store,
+                        doc_dir: None,
+                        playing: true,
+                        fixed_step: true,
+                        roots: Roots::View,
+                    },
+                );
+                let (single, double) = gui.web_text_hit_rects(
+                    &d,
+                    ui.ctx(),
+                    Some(ui.layer_id()),
+                    true,
+                    None,
+                );
+                assert!(!single.is_empty(), "Play-mode TextBox must appear in single-tap web rects");
+                assert!(double.is_empty(), "Play mode must not populate double-tap Edit-mode rects");
+                // Every single-tap rect must stop before SendButton (left edge at 16 + 260 - 35 = 241).
+                for r in &single {
+                    assert!(
+                        r[2] <= 241.5,
+                        "TextBox web rect must exclude overlapping SendButton on right edge: {r:?}"
+                    );
+                }
+            });
+        });
+        out0.textures_delta.clear();
+        assert!(out0.platform_output.ime.is_none(), "unfocused TextBox should not emit IME");
+
+        // 2. Tap the left padding of the chat InputGroup pill via multi-touch:
+        //    chat_pill_hit should focus `tb` and keyboard() should emit PlatformOutput::ime.
+        let pill_left_tap = Pos2::new(22.0, 219.0 + mech::GUI_TOP_INSET);
+        let mut raw1 = egui::RawInput::default();
+        raw1.screen_rect = Some(rect);
+        let mut out1 = ctx.run_ui(raw1, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                let _ = gui.input_touches(ui.ctx(), rect, &[(1, 0, pill_left_tap)]);
+                assert_eq!(gui.focus, Some(tb), "tapping chat pill padding must focus TextBox");
+                assert!(gui.keyboard(ui.ctx(), &d));
+            });
+        });
+        out1.textures_delta.clear();
+        assert!(
+            out1.platform_output.ime.is_some(),
+            "focused Play-mode TextBox must publish PlatformOutput::ime for mobile web keyboard"
+        );
+        assert!(
+            out1.platform_output.mutable_text_under_cursor,
+            "focused Play-mode TextBox must set mutable_text_under_cursor"
+        );
+
+        // 3. Move cursor to end, then apply mobile IME DeleteSurrounding + Commit
+        //    (e.g. Android Gboard / iOS autocorrect: "helo|" -> "hello!").
+        let mut raw2 = egui::RawInput::default();
+        raw2.screen_rect = Some(rect);
+        raw2.events = vec![
+            egui::Event::Key {
+                key: egui::Key::End,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Ime(egui::ImeEvent::DeleteSurrounding {
+                before_chars: 1,
+                after_chars: 0,
+            }),
+            egui::Event::Ime(egui::ImeEvent::Commit("lo!".into())),
+        ];
+        let mut out2 = ctx.run_ui(raw2, |ui| {
+            assert!(gui.keyboard(ui.ctx(), &d));
+        });
+        out2.textures_delta.clear();
+        let last_text = gui.events.iter().rev().find_map(|ev| match ev {
+            GuiEvent::TextBoxUpdate { r, text: Some(t), .. } if *r == tb => Some(t.clone()),
+            _ => None,
+        });
+        assert_eq!(last_text.as_deref(), Some("hello!"), "IME DeleteSurrounding + Commit must edit TextBox");
+        assert!(out2.platform_output.ime.is_some());
+
+        // 4. External blur clears focus and stops emitting IME.
+        let mut raw3 = egui::RawInput::default();
+        raw3.screen_rect = Some(rect);
+        let mut out3 = ctx.run_ui(raw3, |ui| {
+            gui.blur_focus(ui.ctx());
+            assert!(!gui.keyboard(ui.ctx(), &d));
+        });
+        out3.textures_delta.clear();
+        assert!(out3.platform_output.ime.is_none(), "blurred TextBox must stop emitting IME");
+
+        // 5. Edit-mode inline text edit on a TextLabel also publishes IME and handles IME Commit.
+        let lbl = d.insert(
+            sg,
+            InstanceBuilder::new("TextLabel")
+                .with_name("Title")
+                .with_property("Text", Variant::String("Hi".into())),
+        );
+        let mut raw4 = egui::RawInput::default();
+        raw4.screen_rect = Some(rect);
+        let mut out4 = ctx.run_ui(raw4, |ui| {
+            gui.focus_inline_edit(ui.ctx(), &d, lbl, None, false);
+        });
+        out4.textures_delta.clear();
+        assert!(
+            out4.platform_output.ime.is_some(),
+            "focus_inline_edit must emit PlatformOutput::ime on the opening frame"
+        );
+        let mut raw5 = egui::RawInput::default();
+        raw5.screen_rect = Some(rect);
+        raw5.events = vec![
+            egui::Event::Ime(egui::ImeEvent::DeleteSurrounding {
+                before_chars: 1,
+                after_chars: 0,
+            }),
+            egui::Event::Ime(egui::ImeEvent::Commit("ey".into())),
+        ];
+        let mut inline_res = InlineEditResult::default();
+        let mut out5 = ctx.run_ui(raw5, |ui| {
+            inline_res = gui.inline_edit_keyboard(ui.ctx(), &d, lbl, false);
+        });
+        out5.textures_delta.clear();
+        assert_eq!(inline_res.text.as_deref(), Some("Hey"));
+        assert!(out5.platform_output.ime.is_some());
+        gui.blur_inline_edit(lbl);
+    }
+
+    #[test]
+    fn core_gui_tap_passes_through_joystick_overlay_layer() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let cg = d.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui"));
+        let sg = d.insert(cg, InstanceBuilder::new("ScreenGui").with_name("F3XPanel"));
+        let btn = d.insert(
+            sg,
+            InstanceBuilder::new("TextButton")
+                .with_name("LocalBtn")
+                .with_property("BackgroundTransparency", Variant::Float32(1.0))
+                .with_property("Text", Variant::String(String::new()))
+                .with_property("Position", Variant::UDim2(rbx_dom_weak::types::UDim2::new(
+                    rbx_dom_weak::types::UDim::new(0.0, 60),
+                    rbx_dom_weak::types::UDim::new(0.0, 260),
+                )))
+                .with_property("Size", Variant::UDim2(rbx_dom_weak::types::UDim2::new(
+                    rbx_dom_weak::types::UDim::new(0.0, 80),
+                    rbx_dom_weak::types::UDim::new(0.0, 32),
+                ))),
+        );
+        let mut gui = Gui::default();
+        gui.input_inset = Some(0.0);
+        let joy_id = egui::Id::new("edit_fly_joystick_area");
+        gui.pass_through_layers.push(egui::LayerId::new(egui::Order::Middle, joy_id));
+        let mut store = AssetStore::default();
+        let cam = rustudio_render::camera::Camera::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 480.0));
+        let tap_pos = Pos2::new(90.0, 275.0);
+        let ctx = egui::Context::default();
+        let touch_dev = egui::TouchDeviceId(1);
+        let touch_id = egui::TouchId(7);
+
+        let mut raw0 = egui::RawInput::default();
+        raw0.screen_rect = Some(rect);
+        let mut out0 = ctx.run_ui(raw0, |ui| {
+            let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+            let painter = ui.painter_at(rect);
+            gui.draw(ui.ctx(), &painter, DrawIn {
+                render_state: None, doc: &d, cam: &cam, rect,
+                store: &mut store, doc_dir: None, playing: false,
+                fixed_step: true, roots: Roots::CoreGui,
+            });
+            let _ = gui.input(ui.ctx(), &resp, rect);
+            egui::Area::new(joy_id)
+                .order(egui::Order::Middle)
+                .fixed_pos(Pos2::new(0.0, 200.0))
+                .show(ui.ctx(), |ui| {
+                    let _ = ui.allocate_exact_size(egui::vec2(260.0, 260.0), egui::Sense::click_and_drag());
+                });
+        });
+        out0.textures_delta.clear();
+        assert_eq!(gui.core_hit_at(tap_pos), Some(btn), "core_hit_at must find transparent TextButton");
+
+        let mut raw1 = egui::RawInput::default();
+        raw1.screen_rect = Some(rect);
+        raw1.events = vec![
+            egui::Event::Touch { device_id: touch_dev, id: touch_id, phase: egui::TouchPhase::Start, pos: tap_pos, force: None },
+            egui::Event::PointerButton { pos: tap_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ];
+        let mut took1 = false;
+        let mut out1 = ctx.run_ui(raw1, |ui| {
+            let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+            let painter = ui.painter_at(rect);
+            gui.draw(ui.ctx(), &painter, DrawIn {
+                render_state: None, doc: &d, cam: &cam, rect,
+                store: &mut store, doc_dir: None, playing: false,
+                fixed_step: true, roots: Roots::CoreGui,
+            });
+            took1 = gui.input(ui.ctx(), &resp, rect);
+        });
+        out1.textures_delta.clear();
+        assert!(took1, "CoreGui button tap must pass through idle joystick overlay layer on frame 1");
+    }
+}
+
+#[cfg(test)]
+mod image_waiter_tests {
+    use super::*;
+    use rbx_dom_weak::InstanceBuilder;
+
+    /// A GUI drawn without an image is kept until that image lands, then
+    /// walked again; one still decoding keeps waiting.
+    #[test]
+    fn a_gui_waiting_on_an_image_is_walked_again_when_it_lands() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let g = d.insert(root, InstanceBuilder::new("ScreenGui"));
+        let label = d.insert(g, InstanceBuilder::new("ImageLabel"));
+        let mut gui = Gui::default();
+        let mut store = AssetStore::default();
+        for id in ["rbxassetid://1", "rbxassetid://2"] {
+            gui.image_waiters.insert(id.into(), vec![(g, label)]);
+            gui.images_decoding.insert(id.into());
+        }
+        gui.wake_image_waiters(&d, &mut store, None);
+        assert_eq!(gui.image_waiters.len(), 2, "nothing landed yet");
+        gui.images_decoding.remove("rbxassetid://1");
+        gui.images.insert("rbxassetid://1".into(), Img::Failed);
+        gui.wake_image_waiters(&d, &mut store, None);
+        assert!(!gui.image_waiters.contains_key("rbxassetid://1"));
+        assert!(gui.image_waiters.contains_key("rbxassetid://2"));
     }
 }

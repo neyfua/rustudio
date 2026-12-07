@@ -361,6 +361,9 @@ pub struct Hums {
     /// (`set_owned_movers`): under RUSTUDIO_SOLVER=studio they push through
     /// `apply_movers` (the solver's force item is built from the server's copy).
     pub(super) owned_movers: HashSet<Ref>,
+    /// The assemblies the last `add_owned_movers` found its client simulates
+    /// (`owned_joint_edits` reposes their parts from the client's joints).
+    pub(super) owned_asms: Vec<u32>,
     /// RUSTUDIO_SOLVER=studio: those movers' connector descriptions read from the client
     /// document (the owner's DataModel drives the connector, T13 / movement-nova), and
     /// the client part → server part map `studio_desc` resolves their attachments with.
@@ -935,10 +938,24 @@ impl Physics {
     /// with the server bodies' stand-ins and they with its stand-in
     /// (`OwnerHooks`), never with each other directly.
     pub fn set_ownership_split(&mut self, client: Option<Ref>, server: &[Ref]) {
+        let slice: &[Ref] = match &client {
+            Some(c) => std::slice::from_ref(c),
+            None => &[],
+        };
+        self.set_ownership_split_multi(slice, server);
+    }
+
+    pub fn set_ownership_split_multi(&mut self, clients: &[Ref], server: &[Ref]) {
         let mut want: HashMap<rp::RigidBodyHandle, OwnRole> = HashMap::default();
-        if !server.is_empty() {
-            if let Some(h) = client.and_then(|m| self.hums.by_model.get(&m)) {
-                want.insert(h.body, OwnRole::GhostOfClient);
+        if !server.is_empty() && !clients.is_empty() {
+            let mut any_client = false;
+            for c in clients {
+                if let Some(h) = self.hums.by_model.get(c) {
+                    want.insert(h.body, OwnRole::GhostOfClient);
+                    any_client = true;
+                }
+            }
+            if any_client {
                 for m in server {
                     if let Some(h) = self.hums.by_model.get(m) {
                         want.insert(h.body, OwnRole::GhostOfServer);
@@ -1183,6 +1200,31 @@ impl Physics {
             if let Some(c) = self.world.colliders.get_mut(p.collider) {
                 if c.is_sensor() == *on {
                     c.set_sensor(!*on);
+                }
+            }
+        }
+    }
+
+    /// Each of the character's colliders takes the CollisionGroup its part
+    /// has now (`groups`: part, group name). Roblox filters a character's
+    /// collisions part by part, by each part's own group [documented:
+    /// BasePart.CollisionGroup], and a game moves its characters between
+    /// groups as they play (a car game's passengers into a group its car
+    /// bodies don't collide with, and back once they are out). The body kept
+    /// the groups its parts had when it was built: a passenger getting out
+    /// of a moving car still collided with the body around its seat, was
+    /// pressed into the road and left lying there under the car.
+    pub fn sync_humanoid_groups<'a>(&mut self, model: Ref, groups: impl IntoIterator<Item = (Ref, &'a str)>) {
+        let Some(h) = self.hums.by_model.get(&model) else { return };
+        let colliders: Vec<(Ref, rp::ColliderHandle)> = h.parts.iter().map(|p| (p.part, p.collider)).collect();
+        for (r, name) in groups {
+            let Some(&(_, c)) = colliders.iter().find(|(p, _)| *p == r) else { continue };
+            let g = self.interaction(name);
+            let Some(col) = self.world.colliders.get_mut(c) else { continue };
+            if col.collision_groups() != g {
+                col.set_collision_groups(g);
+                if let Some(sv) = self.studio.as_mut() {
+                    sv.support_changed(c);
                 }
             }
         }
@@ -1875,7 +1917,20 @@ impl Physics {
             // one world tick. An adaptive body may integrate it over several
             // ticks at once, so a rigid correction can overshoot and grow.
             // Use the same solver rows as for server-created constraints.
-            if self.studio.is_some() && matches!(m.law, Law::LinearVelocity { .. } | Law::AlignOrientation { .. }) {
+            if self.studio.is_some()
+                && matches!(
+                    m.law,
+                    Law::LinearVelocity { .. }
+                        | Law::AlignOrientation { .. }
+                        | Law::AlignPosition { .. }
+                        | Law::BodyVelocity { .. }
+                        | Law::BodyGyro { .. }
+                        | Law::BodyPosition { .. }
+                        | Law::BodyAngularVelocity { .. }
+                        | Law::Force { .. }
+                )
+            {
+                self.hums.desc_remap.insert(m.part, sp);
                 let parts = [m.att0, m.att1].into_iter().flatten()
                     .filter_map(|a| rustudio_core::body::attachment_part(cd, a));
                 self.hums.desc_remap.extend(parts.filter_map(|p| c2s.get(&p).map(|s| (p, *s))));
@@ -1908,24 +1963,78 @@ impl Physics {
         }
     }
 
+    /// Clears all per-frame client-owned / foreign movers before populating
+    /// movers from one or more clients (`add_owned_movers` + `set_client_movers`).
+    pub fn clear_client_movers(&mut self) {
+        self.hums.owned_movers.clear();
+        self.hums.owned_descs.clear();
+        self.hums.foreign.clear();
+        self.hums.foreign_descs.clear();
+        self.hums.foreign_att.clear();
+        self.hums.owned_asms.clear();
+    }
+
     /// Assemblies the player's client simulates (SetNetworkOwner(player),
     /// the vehicle it sits in): their movers act with the values the client
     /// has, as in Studio, where the owner's own DataModel drives them (probe
     /// T13: the LocalScript sets the vehicle's VectorForce.Force; the server
     /// never sees it, and the vehicle accelerates at F / m all the same).
     pub fn set_owned_movers(&mut self, cd: &Document, s2c: &rustudio_core::RefMap, c2s: &rustudio_core::RefMap, owned: &[Ref]) {
-        self.hums.owned_movers.clear();
-        self.hums.owned_descs.clear();
-        self.hums.foreign.clear();
-        self.hums.foreign_descs.clear();
-        self.hums.foreign_att.clear();
+        self.clear_client_movers();
+        self.add_owned_movers(cd, s2c, c2s, owned);
+    }
+
+    /// Appends one client's owned-assembly movers without clearing earlier
+    /// clients' movers (used in multi-client Play after `clear_client_movers`).
+    /// `owned_joint_edits` then reposes this client's assemblies.
+    pub fn add_owned_movers(&mut self, cd: &Document, s2c: &rustudio_core::RefMap, c2s: &rustudio_core::RefMap, owned: &[Ref]) {
+        self.hums.owned_asms.clear();
         if owned.is_empty() {
             return;
         }
         let Some(cws) = cd.workspace() else { return };
-        let asms: HashSet<_> = owned.iter().filter_map(|r| self.parts.get(r).and_then(|p| p.asm)).collect();
+        let mut asms: HashSet<_> = owned.iter().filter_map(|r| self.parts.get(r).and_then(|p| p.asm)).collect();
         if asms.is_empty() {
             return;
+        }
+        // The joint constraints, with their attachments' parts (client, server).
+        let cons: Vec<(Ref, Ref, Vec<(Ref, Ref)>)> = self
+            .joint_cons
+            .iter()
+            .filter_map(|r| s2c.get(r).map(|c| (*r, *c)))
+            .map(|(r, cr)| {
+                let parts = ["Attachment0", "Attachment1"]
+                    .iter()
+                    .filter_map(|n| match cd.prop(cr, n) {
+                        Some(Variant::Ref(a)) if !a.is_none() => cd.dom.get_by_ref(a).map(|i| i.parent()),
+                        _ => None,
+                    })
+                    .filter_map(|cp| c2s.get(&cp).map(|sp| (cp, *sp)))
+                    .collect();
+                (r, cr, parts)
+            })
+            .collect();
+        // Ownership goes by mechanism, the assemblies constraints join (a
+        // car's wheels on their hinges, the knuckles its servos turn): Roblox
+        // gives a whole network ownership unit one owner [verified: matches
+        // Roblox; the mechanism as the unit is an inference].
+        // Only moving assemblies: a hinge to an anchored part ends the unit.
+        let asm_of = |sp: &Ref| {
+            self.parts
+                .get(sp)
+                .and_then(|p| p.asm)
+                .filter(|a| self.asms.get(a).and_then(|x| self.world.bodies.get(x.body)).is_some_and(|b| b.is_dynamic()))
+        };
+        loop {
+            let before = asms.len();
+            for (_, _, parts) in &cons {
+                if parts.iter().any(|(_, sp)| asm_of(sp).is_some_and(|a| asms.contains(&a))) {
+                    asms.extend(parts.iter().filter_map(|(_, sp)| asm_of(sp)));
+                }
+            }
+            if asms.len() == before {
+                break;
+            }
         }
         let list: Vec<Ref> = self
             .movers
@@ -1933,6 +2042,7 @@ impl Physics {
             .filter(|(_, m)| self.parts.get(&m.part).and_then(|p| p.asm).is_some_and(|a| asms.contains(&a)))
             .map(|(r, _)| *r)
             .collect();
+        let mut added: Vec<Ref> = Vec::new();
         for r in list {
             let Some(cr) = s2c.get(&r) else { continue };
             let Some(mut m) = read_mover(cd, cws, *cr) else { continue };
@@ -1950,12 +2060,12 @@ impl Physics {
             if ok {
                 self.movers.insert(r, m);
                 self.hums.owned_movers.insert(r);
+                added.push(r);
             }
         }
         // The solver's connector for each, from the client's values (studio_constraints).
         if self.studio.is_some() {
-            let owned: Vec<Ref> = self.hums.owned_movers.iter().copied().collect();
-            for r in owned {
+            for r in added {
                 let Some(cr) = s2c.get(&r).copied() else { continue };
                 self.hums.desc_remap.clear();
                 let parts = ["Attachment0", "Attachment1"]
@@ -1977,6 +2087,26 @@ impl Physics {
             }
             self.hums.desc_remap.clear();
         }
+        // Joint constraints on the unit act with the client's values too: a
+        // LocalScript driving its car's HingeConstraint motors and servos
+        // (AngularVelocity, TargetAngle) moves the car for everyone as its
+        // owner, though the server never hears the values (the owner steps
+        // its mechanism from its own DataModel, as with the movers above).
+        if self.studio.is_some() {
+            for (r, cr, parts) in cons {
+                if !parts.iter().any(|(_, sp)| self.parts.get(sp).and_then(|p| p.asm).is_some_and(|a| asms.contains(&a))) {
+                    continue;
+                }
+                self.hums.desc_remap.clear();
+                self.hums.desc_remap.extend(parts);
+                if let Some(d) = self.studio_desc(cd, cws, cr) {
+                    self.hums.owned_movers.insert(r);
+                    self.hums.owned_descs.insert(r, d);
+                }
+            }
+            self.hums.desc_remap.clear();
+        }
+        self.hums.owned_asms = asms.iter().copied().collect();
         // Movers created on the client (only in `cd`, not replicated from the
         // server) on any part of an assembly this player owns (e.g. a LocalScript
         // putting BodyThrust / BodyVelocity / BodyAngularVelocity on a car).
@@ -2040,6 +2170,45 @@ impl Physics {
         }
     }
 
+    /// Rigid joints (Weld, Motor6D, …) inside the assemblies this player's client
+    /// simulates hold their parts where the client's C0 / C1 / Transform put them:
+    /// the owner steps its mechanism from its own DataModel, so a LocalScript
+    /// turning its car's front wheels by a weld's C1 (a steering knuckle) turns
+    /// the wheels' constraint frames for everyone, though the server's weld never
+    /// changes [inferred: the owner simulates from its own values, as with the
+    /// movers and joint constraints above]. Called after that client's `add_owned_movers`.
+    pub fn owned_joint_edits(&mut self, server: &Document, cd: &Document, s2c: &rustudio_core::RefMap, c2s: &rustudio_core::RefMap) {
+        let asms = self.hums.owned_asms.clone();
+        for asm in asms {
+            let Some(parts) = self.asms.get(&asm).map(|a| a.parts.clone()) else { continue };
+            let mut edges: HashMap<Ref, rp::Pose> = HashMap::default();
+            for p in &parts {
+                let Some(js) = self.adj.get(p) else { continue };
+                for &j in js {
+                    let Some(&(p0, p1)) = self.joints.get(&j) else { continue };
+                    if p0 != *p {
+                        continue;
+                    }
+                    let local = |r: Ref| self.parts.get(&r).filter(|x| x.asm == Some(asm)).map(|x| x.local);
+                    let (Some(l0), Some(l1)) = (local(p0), local(p1)) else { continue };
+                    let Some(&cj) = s2c.get(&j) else { continue };
+                    let Some((cp0, cp1, c0, c1)) = joint_frames(cd, cj) else { continue };
+                    if c2s.get(&cp0) != Some(&p0) || c2s.get(&cp1) != Some(&p1) {
+                        continue;
+                    }
+                    let edge = pose(&c0) * joint_transform_pose(cd, cj) * pose(&c1).inverse();
+                    let now = l0.inverse() * l1;
+                    if (edge.translation - now.translation).length_squared() > 1e-8 || edge.rotation.dot(now.rotation).abs() < 1.0 - 1e-7 {
+                        edges.insert(j, edge);
+                    }
+                }
+            }
+            if !edges.is_empty() {
+                self.repose_assembly_with(server, asm, &HashSet::default(), &edges);
+            }
+        }
+    }
+
     /// An Anchored HumanoidRootPart holds the character where its root is
     /// (Studio 0.747: a server PivotTo of a player's character with the root
     /// anchored stays there, 5 studs up, in Freefall, for as long as it is
@@ -2088,7 +2257,10 @@ impl Physics {
 
     /// Sitting is a weld into the seat's assembly (SPEC §3): on an anchored
     /// seat the character is held where the SeatWeld puts its root; on a
-    /// loose one a fixed joint makes the two move as one.
+    /// loose one a fixed joint makes the two move as one. A character welded
+    /// to a loose part whose assembly it joins is held the same way (the
+    /// player's `weld_hold`), held while that part isn't dynamic here (a car
+    /// another machine simulates, moved by its states).
     pub fn seat_humanoid(&mut self, model: Ref, seat: Option<(Ref, Xform)>) {
         let Some(hb) = self.hums.by_model.get(&model) else { return };
         let body = hb.body;

@@ -58,14 +58,210 @@ pub struct Hull {
     pub flat: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BvhNode {
+    lo: Vec3,
+    hi: Vec3,
+    /// Leaf: first index in `order`, count > 0. Inner: left child index (`first + 1` is right), count 0.
+    first: u32,
+    count: u32,
+}
+
+/// Compact flat BVH over a slice of `(lo, hi)` bounds in `InitialSize` space,
+/// accelerating rays and overlap queries against high-piece `CSGPHS` meshes.
+#[derive(Debug, Default)]
+pub struct PieceBvh {
+    nodes: Vec<BvhNode>,
+    order: Vec<u32>,
+}
+
+impl PieceBvh {
+    fn build(bounds: &[(Vec3, Vec3)]) -> Self {
+        const LEAF: usize = 4;
+        let n = bounds.len();
+        if n == 0 {
+            return Self::default();
+        }
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        let centers: Vec<Vec3> = bounds.iter().map(|(lo, hi)| (*lo + *hi) * 0.5).collect();
+        let mut nodes = Vec::with_capacity(2 * n / LEAF + 1);
+        nodes.push(BvhNode { lo: Vec3::ZERO, hi: Vec3::ZERO, first: 0, count: n as u32 });
+        let mut stack = vec![0usize];
+        while let Some(i) = stack.pop() {
+            let (first, count) = (nodes[i].first as usize, nodes[i].count as usize);
+            let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+            let (mut clo, mut chi) = (lo, hi);
+            for &k in &order[first..first + count] {
+                let (blo, bhi) = bounds[k as usize];
+                let c = centers[k as usize];
+                lo = lo.min(blo);
+                hi = hi.max(bhi);
+                clo = clo.min(c);
+                chi = chi.max(c);
+            }
+            nodes[i].lo = lo;
+            nodes[i].hi = hi;
+            if count <= LEAF {
+                continue;
+            }
+            let ext = chi - clo;
+            let axis = if ext.x >= ext.y && ext.x >= ext.z {
+                0
+            } else if ext.y >= ext.z {
+                1
+            } else {
+                2
+            };
+            if ext[axis] <= 0.0 {
+                continue;
+            }
+            let mid = count / 2;
+            order[first..first + count].select_nth_unstable_by(mid, |a, b| {
+                centers[*a as usize][axis].total_cmp(&centers[*b as usize][axis])
+            });
+            let left = nodes.len();
+            nodes.push(BvhNode { lo, hi, first: first as u32, count: mid as u32 });
+            nodes.push(BvhNode { lo, hi, first: (first + mid) as u32, count: (count - mid) as u32 });
+            nodes[i].first = left as u32;
+            nodes[i].count = 0;
+            stack.push(left);
+            stack.push(left + 1);
+        }
+        Self { nodes, order }
+    }
+
+    /// Visits every item index whose node AABB overlaps `[qlo, qhi]`.
+    /// `visit` returns `true` to stop early.
+    pub fn walk_aabb(&self, qlo: Vec3, qhi: Vec3, mut visit: impl FnMut(usize) -> bool) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let nd = self.nodes[stack[sp] as usize];
+            if nd.hi.x < qlo.x || nd.lo.x > qhi.x
+                || nd.hi.y < qlo.y || nd.lo.y > qhi.y
+                || nd.hi.z < qlo.z || nd.lo.z > qhi.z
+            {
+                continue;
+            }
+            if nd.count > 0 {
+                for &k in &self.order[nd.first as usize..(nd.first + nd.count) as usize] {
+                    if visit(k as usize) {
+                        return;
+                    }
+                }
+            } else if sp + 2 <= stack.len() {
+                stack[sp] = nd.first;
+                stack[sp + 1] = nd.first + 1;
+                sp += 2;
+            } else {
+                for &k in &self.order {
+                    if visit(k as usize) {
+                        return;
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    /// Visits every item index whose node AABB intersects the ray `lo + t*ld`
+    /// with `t in [0, *best_t]` (expanded by `pad`). `visit` may tighten `*best_t`.
+    fn walk_ray(
+        &self,
+        lo: Vec3,
+        ld: Vec3,
+        pad: f32,
+        best_t: &mut f32,
+        mut visit: impl FnMut(usize, &mut f32),
+    ) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let inv = Vec3::new(
+            if ld.x.abs() >= 1e-12 { 1.0 / ld.x } else { f32::INFINITY },
+            if ld.y.abs() >= 1e-12 { 1.0 / ld.y } else { f32::INFINITY },
+            if ld.z.abs() >= 1e-12 { 1.0 / ld.z } else { f32::INFINITY },
+        );
+        let hit_node = |nd: &BvhNode, max_t: f32| -> Option<f32> {
+            let (mut a, mut b) = (0.0f32, max_t);
+            for k in 0..3 {
+                let nlo = nd.lo[k] - pad;
+                let nhi = nd.hi[k] + pad;
+                if ld[k].abs() < 1e-12 {
+                    if lo[k] < nlo || lo[k] > nhi {
+                        return None;
+                    }
+                } else {
+                    let t1 = (nlo - lo[k]) * inv[k];
+                    let t2 = (nhi - lo[k]) * inv[k];
+                    a = a.max(t1.min(t2));
+                    b = b.min(t1.max(t2));
+                }
+            }
+            (a <= b).then_some(a)
+        };
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let nd = self.nodes[stack[sp] as usize];
+            if hit_node(&nd, *best_t).is_none() {
+                continue;
+            }
+            if nd.count > 0 {
+                for &k in &self.order[nd.first as usize..(nd.first + nd.count) as usize] {
+                    visit(k as usize, best_t);
+                }
+            } else if sp + 2 <= stack.len() {
+                let l = nd.first as usize;
+                let r = l + 1;
+                let hl = hit_node(&self.nodes[l], *best_t);
+                let hr = hit_node(&self.nodes[r], *best_t);
+                match (hl, hr) {
+                    (Some(tl), Some(tr)) => {
+                        if tl <= tr {
+                            stack[sp] = r as u32;
+                            stack[sp + 1] = l as u32;
+                        } else {
+                            stack[sp] = l as u32;
+                            stack[sp + 1] = r as u32;
+                        }
+                        sp += 2;
+                    }
+                    (Some(_), None) => {
+                        stack[sp] = l as u32;
+                        sp += 1;
+                    }
+                    (None, Some(_)) => {
+                        stack[sp] = r as u32;
+                        sp += 1;
+                    }
+                    (None, None) => {}
+                }
+            } else {
+                for &k in &self.order {
+                    visit(k as usize, best_t);
+                }
+                return;
+            }
+        }
+    }
+}
+
 /// A part's decoded collision geometry.
 #[derive(Debug)]
 pub struct Pieces {
     /// Enum.CollisionFidelity the blob was made for.
     pub fidelity: u32,
     pub hulls: Vec<Hull>,
-    /// Explicit triangles (the extra block), both windings stored.
+    /// Explicit triangles (the extra block + 3-vertex/coplanar hulls).
     pub tris: Vec<[Vec3; 3]>,
+    pub hull_bvh: PieceBvh,
+    pub tri_bvh: PieceBvh,
 }
 
 /// What a PhysicalConfigData blob says.
@@ -173,6 +369,40 @@ fn hull_of(points: Vec<Vec3>) -> Option<Hull> {
     Some(Hull { points, planes, lo, hi, flat })
 }
 
+/// Projects a coplanar 4+ vertex hull onto its plane, orders its vertices
+/// around their centroid, and appends fan triangles to `out`.
+fn push_coplanar_fan(pts: &[Vec3], out: &mut Vec<[Vec3; 3]>) {
+    if pts.len() < 3 {
+        return;
+    }
+    let c = pts.iter().copied().sum::<Vec3>() / pts.len() as f32;
+    let mut normal = Vec3::ZERO;
+    for i in 1..pts.len() - 1 {
+        let n = (pts[i] - pts[0]).cross(pts[i + 1] - pts[0]);
+        if n.length_squared() > normal.length_squared() {
+            normal = n;
+        }
+    }
+    let Some(n) = normal.try_normalize() else {
+        return;
+    };
+    let ref_axis = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+    let u = n.cross(ref_axis).normalize();
+    let v = n.cross(u);
+    let mut ordered: Vec<(f32, Vec3)> = pts
+        .iter()
+        .map(|&p| {
+            let d = p - c;
+            (d.dot(v).atan2(d.dot(u)), p)
+        })
+        .collect();
+    ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let p0 = ordered[0].1;
+    for w in ordered[1..].windows(2) {
+        out.push([p0, w[0].1, w[1].1]);
+    }
+}
+
 /// Decodes a PhysicalConfigData blob (None: not a CSGPHS v8 blob this reads).
 pub fn decode(blob: &[u8]) -> Result<Geometry, String> {
     if blob.len() < 6 || &blob[..6] != b"CSGPHS" {
@@ -209,16 +439,32 @@ pub fn decode(blob: &[u8]) -> Result<Geometry, String> {
         Ok(Vec3::new(f32_at(&raw, o)?, f32_at(&raw, o + 4)?, f32_at(&raw, o + 8)?))
     };
     let mut hulls = Vec::with_capacity(nhull);
+    let mut tris = if extra > 0 { extra_tris(&raw[extra_at..clers_at])? } else { Vec::new() };
     let mut at = 0usize;
     for n in sizes {
         let pts: Vec<Vec3> = (at..at + n).map(vert).collect::<Result<_, _>>()?;
         at += n;
-        if let Some(hull) = hull_of(pts) {
+        if pts.len() == 3 {
+            // Studio encodes thin single-triangle pieces (e.g. terrain sheets in
+            // PreciseConvexDecomposition) as 3-vertex Edgebreaker hulls (0 C's,
+            // 2 double-sided faces). Keep them in `tris` so rays, sweeps,
+            // overlaps, and anchored physics colliders all see them.
+            tris.push([pts[0], pts[1], pts[2]]);
+        } else if let Some(hull) = hull_of(pts.clone()) {
             hulls.push(hull);
+        } else if pts.len() >= 4 {
+            // Coplanar 4+ vertex hull that 3D convex_hull couldn't triangulate.
+            push_coplanar_fan(&pts, &mut tris);
         }
     }
-    let tris = if extra > 0 { extra_tris(&raw[extra_at..clers_at])? } else { Vec::new() };
-    Ok(Geometry::Pieces(Arc::new(Pieces { fidelity, hulls, tris })))
+    let hull_bounds: Vec<(Vec3, Vec3)> = hulls.iter().map(|h| (h.lo, h.hi)).collect();
+    let tri_bounds: Vec<(Vec3, Vec3)> = tris
+        .iter()
+        .map(|t| (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2])))
+        .collect();
+    let hull_bvh = PieceBvh::build(&hull_bounds);
+    let tri_bvh = PieceBvh::build(&tri_bounds);
+    Ok(Geometry::Pieces(Arc::new(Pieces { fidelity, hulls, tris, hull_bvh, tri_bvh })))
 }
 
 /// The extra block's explicit triangle meshes.
@@ -261,6 +507,8 @@ struct Registry {
     pieces: Vec<Arc<Pieces>>,
     /// (id, Size / InitialSize bits, Size bits) → the sweep shapes.
     shapes: HashMap<(u32, [u32; 3], [u32; 3]), Arc<Vec<rapier3d::prelude::SharedShape>>>,
+    /// (id, Size / InitialSize bits) → unshrunk per-hull SharedShapes (1:1 with `Pieces.hulls`) for GetPartsInPart overlaps.
+    overlap_hulls: HashMap<(u32, [u32; 3]), Arc<Vec<Option<rapier3d::prelude::SharedShape>>>>,
 }
 
 fn registry() -> &'static Mutex<Registry> {
@@ -324,10 +572,77 @@ pub fn shapes(id: u32, scale: Vec3, size: Vec3) -> Option<Arc<Vec<rapier3d::prel
     out.extend(p.tris.iter().map(|t| SharedShape::triangle(v(t[0]), v(t[1]), v(t[2]))));
     let out = Arc::new(out);
     let mut reg = registry().lock().ok()?;
-    if reg.shapes.len() > 4096 {
+    let cap = if cfg!(any(target_os = "ios", target_os = "android")) { 256 } else { 4096 };
+    if reg.shapes.len() > cap {
         reg.shapes.clear();
     }
     reg.shapes.insert(key, out.clone());
+    Some(out)
+}
+
+type ColliderShapeKey = (u32, [u32; 3], bool, bool);
+static COLLIDER_SHAPES: OnceLock<Mutex<HashMap<ColliderShapeKey, Option<rapier3d::prelude::SharedShape>>>> =
+    OnceLock::new();
+
+/// Drops cached Rapier collider & sweep shapes derived from `PhysicalConfigData`
+/// under mobile/iOS memory pressure (rebuilt on demand).
+pub fn clear_shape_caches() {
+    if let Some(cache) = COLLIDER_SHAPES.get() {
+        if let Ok(mut c) = cache.lock() {
+            c.clear();
+        }
+    }
+    if let Ok(mut reg) = registry().lock() {
+        reg.shapes.clear();
+        reg.overlap_hulls.clear();
+    }
+}
+
+/// Drops all `PhysicalConfigData` caches including decoded convex pieces.
+/// Safe to call only when no live `Physics` world references registry ids (e.g. after Play stops).
+pub fn clear_all_caches() {
+    if let Some(cache) = COLLIDER_SHAPES.get() {
+        if let Ok(mut c) = cache.lock() {
+            c.clear();
+        }
+    }
+    if let Ok(mut reg) = registry().lock() {
+        reg.shapes.clear();
+        reg.overlap_hulls.clear();
+        reg.by_blob.clear();
+        reg.pieces.clear();
+    }
+}
+
+/// Cached unshrunk parry convex-hull shapes stretched by `scale`, indexed 1:1
+/// with `Pieces.hulls`, for BVH-accelerated overlap queries (`GetPartsInPart`).
+pub fn overlap_hull_shapes(
+    id: u32,
+    scale: Vec3,
+) -> Option<Arc<Vec<Option<rapier3d::prelude::SharedShape>>>> {
+    use rapier3d::prelude::{SharedShape, Vector};
+    let s = scale.abs().max(Vec3::splat(1e-6));
+    let key = (id, s.to_array().map(f32::to_bits));
+    if let Some(cached) = registry().lock().ok()?.overlap_hulls.get(&key) {
+        return Some(cached.clone());
+    }
+    let p = pieces(id)?;
+    let v = |q: Vec3| Vector::new(q.x * s.x, q.y * s.y, q.z * s.z);
+    let out: Vec<Option<SharedShape>> = p
+        .hulls
+        .iter()
+        .map(|h| {
+            let pts: Vec<Vector> = h.points.iter().map(|q| v(*q)).collect();
+            SharedShape::convex_hull(&pts)
+        })
+        .collect();
+    let out = Arc::new(out);
+    let mut reg = registry().lock().ok()?;
+    let cap = if cfg!(any(target_os = "ios", target_os = "android")) { 256 } else { 4096 };
+    if reg.overlap_hulls.len() > cap {
+        reg.overlap_hulls.clear();
+    }
+    reg.overlap_hulls.insert(key, out.clone());
     Some(out)
 }
 
@@ -352,35 +667,28 @@ pub fn ray(p: &Pieces, xf: &rustudio_core::math::Xform, scale: Vec3, o: Vec3, di
     let ld = (inv * dir) / s;
     // On a piece's surface counts as inside (Studio: from a point on a
     // PlanterCenter piece's face the ray passes the whole union).
-    let inside = |h: &Hull| {
-        !h.flat
+    let mut started_inside = false;
+    p.hull_bvh.walk_aabb(lo - Vec3::splat(1e-4), lo + Vec3::splat(1e-4), |idx| {
+        let h = &p.hulls[idx];
+        if !h.flat
             && lo.cmpge(h.lo - 1e-4).all()
             && lo.cmple(h.hi + 1e-4).all()
             && h.planes.iter().all(|(n, d)| n.dot(lo) <= *d + 1e-5)
-    };
-    if p.hulls.iter().any(inside) {
+        {
+            started_inside = true;
+            true
+        } else {
+            false
+        }
+    });
+    if started_inside {
         return None;
     }
     let mut best: Option<(f32, Vec3)> = None;
-    for h in &p.hulls {
-        // Bounds first.
-        let (mut a, mut b) = (0.0f32, best.map_or(len, |b| b.0));
-        let mut ok = true;
-        for k in 0..3 {
-            if ld[k].abs() < 1e-12 {
-                if lo[k] < h.lo[k] - 1e-4 || lo[k] > h.hi[k] + 1e-4 {
-                    ok = false;
-                    break;
-                }
-            } else {
-                let (t1, t2) = ((h.lo[k] - 1e-4 - lo[k]) / ld[k], (h.hi[k] + 1e-4 - lo[k]) / ld[k]);
-                a = a.max(t1.min(t2));
-                b = b.min(t1.max(t2));
-            }
-        }
-        if !ok || a > b {
-            continue;
-        }
+    let mut best_t = len;
+    let ld_world_len = (ld * s).length();
+    p.hull_bvh.walk_ray(lo, ld, 1e-4, &mut best_t, |idx, bt| {
+        let h = &p.hulls[idx];
         let mut enter = f32::NEG_INFINITY;
         let mut exit = f32::INFINITY;
         for (n, d) in &h.planes {
@@ -402,8 +710,8 @@ pub fn ray(p: &Pieces, xf: &rustudio_core::math::Xform, scale: Vec3, o: Vec3, di
         }
         // Only touching an edge or corner (no length inside) is a miss;
         // crossing a flat piece is a hit.
-        let chord = (exit - enter) * (ld * s).length();
-        if enter.is_finite() && enter >= 0.0 && (h.flat || chord > 1e-4) && enter <= len && best.is_none_or(|b| enter < b.0) {
+        let chord = (exit - enter) * ld_world_len;
+        if enter.is_finite() && enter >= 0.0 && (h.flat || chord > 1e-4) && enter <= *bt && best.is_none_or(|b| enter < b.0) {
             // The faces entered there: through an edge or corner, their
             // normals summed (as Studio does for a box's).
             let at = lo + ld * enter;
@@ -415,35 +723,38 @@ pub fn ray(p: &Pieces, xf: &rustudio_core::math::Xform, scale: Vec3, o: Vec3, di
                 .map(|n| n.normalize_or_zero())
                 .sum();
             best = Some((enter, (xf.rot * n).normalize_or_zero()));
+            *bt = enter;
         }
-    }
-    for t in &p.tris {
+    });
+    p.tri_bvh.walk_ray(lo, ld, 1e-4, &mut best_t, |idx, bt| {
+        let t = &p.tris[idx];
         let (e1, e2) = (t[1] - t[0], t[2] - t[0]);
         let q = ld.cross(e2);
         let det = e1.dot(q);
         if det.abs() < 1e-12 {
-            continue;
+            return;
         }
         let inv_det = 1.0 / det;
         let sv = lo - t[0];
         let u = sv.dot(q) * inv_det;
         if !(0.0..=1.0).contains(&u) {
-            continue;
+            return;
         }
         let r = sv.cross(e1);
         let w = ld.dot(r) * inv_det;
         if w < 0.0 || u + w > 1.0 {
-            continue;
+            return;
         }
         let dist = e2.dot(r) * inv_det;
-        if dist >= 0.0 && dist <= len && best.is_none_or(|b| dist < b.0) {
+        if dist >= 0.0 && dist <= *bt && best.is_none_or(|b| dist < b.0) {
             let mut n = e1.cross(e2);
             if n.dot(ld) > 0.0 {
                 n = -n;
             }
             best = Some((dist, (xf.rot * (n / s)).normalize_or_zero()));
+            *bt = dist;
         }
-    }
+    });
     best
 }
 
@@ -457,10 +768,8 @@ pub fn ray(p: &Pieces, xf: &rustudio_core::math::Xform, scale: Vec3, o: Vec3, di
 /// moving CanCollide=false part only reports touches). Cached.
 pub fn collider_shape(id: u32, scale: Vec3, touch_only: bool, fixed: bool) -> Option<rapier3d::prelude::SharedShape> {
     use rapier3d::prelude::{Pose, SharedShape, Vector};
-    type Key = (u32, [u32; 3], bool, bool);
-    static SHAPES: OnceLock<Mutex<HashMap<Key, Option<SharedShape>>>> = OnceLock::new();
-    let key = (id, scale.to_array().map(f32::to_bits), touch_only, fixed);
-    let cache = SHAPES.get_or_init(Default::default);
+    let key: ColliderShapeKey = (id, scale.to_array().map(f32::to_bits), touch_only, fixed);
+    let cache = COLLIDER_SHAPES.get_or_init(Default::default);
     if let Some(s) = cache.lock().ok()?.get(&key) {
         return s.clone();
     }
@@ -476,8 +785,32 @@ pub fn collider_shape(id: u32, scale: Vec3, touch_only: bool, fixed: bool) -> Op
             .filter_map(|h| SharedShape::convex_hull(&h.points.iter().map(v).collect::<Vec<_>>()))
             .map(|s| (Pose::IDENTITY, s))
             .collect();
-        if fixed {
-            parts.extend(p.tris.iter().map(|t| (Pose::IDENTITY, SharedShape::triangle(v(&t[0]), v(&t[1]), v(&t[2])))));
+        if fixed && !p.tris.is_empty() {
+            // Parry forbids nesting a composite shape (TriMesh) inside a Compound:
+            // use a TriMesh only when there are no solid hulls alongside it, and
+            // primitive Triangles when combined with convex hulls in one Compound.
+            if parts.is_empty() && p.tris.len() > 1 {
+                let mut verts = Vec::with_capacity(p.tris.len() * 3);
+                let mut indices = Vec::with_capacity(p.tris.len());
+                for t in &p.tris {
+                    let base = verts.len() as u32;
+                    verts.push(v(&t[0]));
+                    verts.push(v(&t[1]));
+                    verts.push(v(&t[2]));
+                    indices.push([base, base + 1, base + 2]);
+                }
+                if let Ok(tm) = SharedShape::trimesh(verts, indices) {
+                    parts.push((Pose::IDENTITY, tm));
+                } else {
+                    parts.extend(p.tris.iter().map(|t| {
+                        (Pose::IDENTITY, SharedShape::triangle(v(&t[0]), v(&t[1]), v(&t[2])))
+                    }));
+                }
+            } else {
+                parts.extend(p.tris.iter().map(|t| {
+                    (Pose::IDENTITY, SharedShape::triangle(v(&t[0]), v(&t[1]), v(&t[2])))
+                }));
+            }
         }
         match parts.len() {
             0 => None,
@@ -486,7 +819,8 @@ pub fn collider_shape(id: u32, scale: Vec3, touch_only: bool, fixed: bool) -> Op
         }
     };
     if let Ok(mut c) = cache.lock() {
-        if c.len() > 4096 {
+        let cap = if cfg!(any(target_os = "ios", target_os = "android")) { 256 } else { 4096 };
+        if c.len() > cap {
             c.clear();
         }
         c.insert(key, shape.clone());
@@ -884,20 +1218,20 @@ fn integrate_hulls_mass_props(hulls: &[CanonicalHull], fallback_size: Vec3) -> (
     (total_vol as f32, c.as_vec3(), diags, off_diags)
 }
 
-/// Computes `PhysicalConfigData` (`CSGPHS` v8) and `Unscaled*` mass/inertia
-/// properties for a mesh's triangle-list vertex positions at `initial_size` and
-/// `fidelity` (`Enum.CollisionFidelity`).
-pub fn build_physical_config(positions: &[Vec3], initial_size: Vec3, fidelity: u32) -> PhysicalConfig {
+/// Encodes `PhysicalConfigData` (`CSGPHS` v8) and `Unscaled*` mass/inertia
+/// properties from already-decomposed unit-box convex hulls (`[-0.5, 0.5]`).
+pub fn build_physical_config_from_hulls(
+    unit_hulls: &[Vec<Vec3>],
+    initial_size: Vec3,
+    fidelity: u32,
+) -> PhysicalConfig {
     let size = initial_size.max(Vec3::splat(0.05));
-    if fidelity == FIDELITY_BOX {
+    if fidelity == FIDELITY_BOX || unit_hulls.is_empty() {
         return build_box_physical_config(size);
     }
-    let Some(unit_hulls) = crate::collision::compute_from_positions(positions, fidelity) else {
-        return build_box_physical_config(size);
-    };
     let scaled_hulls: Vec<Vec<Vec3>> = unit_hulls
-        .into_iter()
-        .map(|pts| pts.into_iter().map(|u| u * size).collect())
+        .iter()
+        .map(|pts| pts.iter().map(|&u| u * size).collect())
         .collect();
     let canonical: Vec<CanonicalHull> = scaled_hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
     let Ok(data) = encode_hulls(fidelity, &scaled_hulls) else {
@@ -912,6 +1246,20 @@ pub fn build_physical_config(positions: &[Vec3], initial_size: Vec3, fidelity: u
         unscaled_vol_inertia_diags,
         unscaled_vol_inertia_off_diags,
     }
+}
+
+/// Computes `PhysicalConfigData` (`CSGPHS` v8) and `Unscaled*` mass/inertia
+/// properties for a mesh's triangle-list vertex positions at `initial_size` and
+/// `fidelity` (`Enum.CollisionFidelity`).
+pub fn build_physical_config(positions: &[Vec3], initial_size: Vec3, fidelity: u32) -> PhysicalConfig {
+    let size = initial_size.max(Vec3::splat(0.05));
+    if fidelity == FIDELITY_BOX {
+        return build_box_physical_config(size);
+    }
+    let Some(unit_hulls) = crate::collision::compute_from_positions(positions, fidelity) else {
+        return build_box_physical_config(size);
+    };
+    build_physical_config_from_hulls(&unit_hulls, size, fidelity)
 }
 
 /// (runtime_ext's raycast test in the root crate builds this hull, so it is
@@ -959,6 +1307,49 @@ pub(crate) mod tests {
         assert_eq!(p.hulls[0].points.len(), 8);
         assert_eq!(p.hulls[0].planes.len(), 6);
         assert_eq!(p.hulls[0].lo, Vec3::splat(-1.0));
+    }
+
+    /// Studio's PreciseConvexDecomposition encodes single-triangle terrain sheets
+    /// as 3-vertex Edgebreaker hulls (CLERS symbol `E` = 0b111, 0 C's -> 3 verts,
+    /// 2 double-sided faces). `decode` must keep them in `tris` so rays and
+    /// overlaps hit them instead of dropping half of a terrain mesh.
+    #[test]
+    fn decodes_three_vertex_triangle_hulls_into_tris() {
+        let tri = [
+            Vec3::new(-1.0, 0.0, -1.0),
+            Vec3::new(1.0, 0.0, -1.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ];
+        // Header: 1 hull, 3 verts, 2 tris, max_v=3, max_t=2, extra=0, nbits=3, clers=4, verts=36
+        let mut raw = Vec::new();
+        for v in [1u32, 3, 2, 3, 2, 0, 3, 4, 36] {
+            raw.extend(v.to_le_bytes());
+        }
+        for v in [-1.0f32, 0.0, -1.0, 1.0, 0.0, 1.0] {
+            raw.extend(v.to_bits().to_le_bytes());
+        }
+        // Single CLERS symbol `E` (111), right-aligned in the partial word -> 0b111 = 7.
+        raw.extend(7u32.to_le_bytes());
+        for p in tri {
+            for c in p.to_array() {
+                raw.extend(c.to_bits().to_le_bytes());
+            }
+        }
+        let mut blob = b"CSGPHS".to_vec();
+        blob.extend(8u32.to_le_bytes());
+        blob.extend([3u8, 0]);
+        blob.extend(zstd::stream::encode_all(&raw[..], 3).unwrap());
+
+        let Geometry::Pieces(p) = decode(&blob).expect("decode 3-vertex hull") else {
+            panic!("expected Pieces");
+        };
+        assert_eq!(p.fidelity, FIDELITY_PRECISE);
+        assert_eq!(p.tris.len(), 1);
+        let xf = rustudio_core::math::Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY };
+        let hit = ray(&p, &xf, Vec3::ONE, Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y, 10.0);
+        let (dist, n) = hit.expect("ray must hit 3-vertex hull triangle");
+        assert!((dist - 5.0).abs() < 1e-4, "dist={dist}");
+        assert!(n.y > 0.99, "normal={n:?}");
     }
 
     #[test]

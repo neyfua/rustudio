@@ -29,23 +29,22 @@ pub fn restore(lua:&Lua,category:u8)->mlua::Result<()>{
     })}
 }
 thread_local!{
-    /// Threads the GC destroyed, per VM (callbacks pointer), not yet
-    /// dropped from `Memory::active`.
-    static DEAD:std::cell::RefCell<Vec<(usize,usize)>>=const{std::cell::RefCell::new(Vec::new())};
+    /// Threads the GC destroyed, by VM (callbacks pointer), not yet
+    /// dropped from `Memory::active`. (One list for every VM was scanned
+    /// whole at each new script thread, entries of VMs long gone included:
+    /// after a few sessions, ~25k instructions per signal handler.)
+    static DEAD:std::cell::RefCell<rustc_hash::FxHashMap<usize,Vec<usize>>>=std::cell::RefCell::new(Default::default());
 }
 /// Luau's thread destruction (security::userthread): no Lua access there.
 pub fn thread_died(vm:usize,thread:usize){
-    DEAD.with(|d|{let mut d=d.borrow_mut();if d.len()<1<<20{d.push((vm,thread));}});
+    DEAD.with(|d|{let mut d=d.borrow_mut();let v=d.entry(vm).or_default();if v.len()<1<<20{v.push(thread);}});
 }
 /// Drops this VM's destroyed threads from the map (before a new thread can
 /// reuse an address).
 fn drain_dead(lua:&Lua){
-    if DEAD.with(|d|d.borrow().is_empty()){return}
     let vm=lua.app_data_ref::<Memory>().map_or(0,|m|m.vm);
     if vm==0{return}
-    let dead:Vec<usize>=DEAD.with(|d|{let mut d=d.borrow_mut();if d.is_empty(){return Vec::new()}
-        let mut mine=Vec::new();d.retain(|&(v,t)|if v==vm{mine.push(t);false}else{true});mine});
-    if dead.is_empty(){return}
+    let Some(dead)=DEAD.with(|d|d.borrow_mut().remove(&vm))else{return};
     if let Some(mut memory)=lua.app_data_mut::<Memory>(){for t in dead{memory.active.remove(&t);}}
 }
 pub fn script_thread(lua:&Lua,thread:&mlua::Thread,r:Ref)->mlua::Result<()>{
@@ -67,15 +66,65 @@ pub fn script_thread(lua:&Lua,thread:&mlua::Thread,r:Ref)->mlua::Result<()>{
 /// The interned "script" key, kept per VM (pushing the &str re-hashed and
 /// looked it up in the string table on every signal delivery).
 struct ScriptKey(mlua::String);
+/// The script `f` was written in (its environment's `script`), if any.
+fn script_of(lua:&Lua,f:&mlua::Function)->mlua::Result<Option<Ref>>{
+    let found=lua.app_data_ref::<ScriptKey>().map(|key|f.environment().and_then(|e|e.raw_get::<Value>(&key.0).ok()));
+    Ok(match found{
+        Some(v)=>v,
+        None=>{let k=lua.create_string("script")?;let v=f.environment().and_then(|e|e.raw_get::<Value>(&k).ok());lua.set_app_data(ScriptKey(k));v}
+    }.as_ref().and_then(opt_inst))
+}
 pub fn create_thread(lua:&Lua,f:mlua::Function)->mlua::Result<mlua::Thread>{
-    if lua.app_data_ref::<ScriptKey>().is_none(){let k=lua.create_string("script")?;lua.set_app_data(ScriptKey(k));}
-    let script={
-        let key=lua.app_data_ref::<ScriptKey>().expect("script key");
-        f.environment().and_then(|e|e.raw_get::<Value>(&key.0).ok())
-    }.as_ref().and_then(opt_inst);
+    let script=script_of(lua,&f)?;
     let thread=lua.create_thread(f)?;
     if let Some(r)=script{script_thread(lua,&thread,r)?;}
     Ok(thread)
+}
+/// Signal-handler threads that finished without yielding, erroring or being
+/// handed to a script (`coroutine.running`, security::exposed): nothing can
+/// tell one from a new thread, so the next handler runs on one instead of a
+/// new thread and its collection (~45% of a handler's cost, luau_bench).
+#[derive(Default)]
+struct SpareThreads(Vec<mlua::Thread>);
+/// A thread for the signal handler `f` at identity `ident`: a spare one
+/// (`recycle`) set up as `lua_newthread` sets a new one up from the running
+/// thread (its globals; the script's memory category), else a new one;
+/// and whether it may be recycled after (`f` belongs to a script).
+pub fn handler_thread(lua:&Lua,f:mlua::Function,ident:u8)->mlua::Result<(mlua::Thread,bool)>{
+    let script=script_of(lua,&f)?;
+    // (A function no script owns keeps a new thread: its memory category
+    // is the running thread's, which a reused one can't be given.)
+    let spare=script.and_then(|_|lua.app_data_mut::<SpareThreads>().and_then(|mut s|s.0.pop()));
+    let thread=match spare{
+        Some(th)=>{
+            // SAFETY: `th` is a reset, unreferenced thread of this VM; the
+            // function and the running thread's globals move onto its stack.
+            unsafe{lua.exec_raw::<()>((th.clone(),f),|l|{
+                let t=mlua::ffi::lua_tothread(l,-2);
+                mlua::ffi::lua_xmove(l,t,1);
+                mlua::ffi::lua_pushvalue(l,mlua::ffi::LUA_GLOBALSINDEX);
+                mlua::ffi::lua_xmove(l,t,1);
+                mlua::ffi::lua_replace(t,mlua::ffi::LUA_GLOBALSINDEX);
+            })}?;
+            th
+        }
+        None=>lua.create_thread(f)?,
+    };
+    if let Some(r)=script{script_thread(lua,&thread,r)?;}
+    crate::runtime::security::set_fresh(&thread,ident);
+    Ok((thread,script.is_some()))
+}
+/// Keeps a handler's thread for the next handler when it finished cleanly
+/// and no script was given it (see `SpareThreads`).
+pub fn recycle(lua:&Lua,thread:mlua::Thread){
+    if thread.status()!=mlua::thread::ThreadStatus::Finished||crate::runtime::security::exposed(&thread){return}
+    if lua.app_data_ref::<SpareThreads>().is_none(){lua.set_app_data(SpareThreads::default());}
+    let Some(mut spare)=lua.app_data_mut::<SpareThreads>()else{return};
+    if spare.0.len()>=rustudio_core::mech::HANDLER_SPARE_THREADS{return}
+    // SAFETY: a finished thread is inactive with only its base frame:
+    // lua_resetthread clears its stack back to a new thread's.
+    unsafe{mlua::ffi::lua_resetthread(thread.state())};
+    spare.0.push(thread);
 }
 /// The script a thread was created for (script profiler), by thread pointer.
 pub fn thread_script(lua:&Lua,thread:usize)->Option<Ref>{

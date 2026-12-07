@@ -277,6 +277,7 @@ pub fn write_acts(class: &str, key: &str) -> bool {
 }
 
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
+    replenish_camera(lua)?;
     let doc_id = match world(lua) {
         Ok(w) => w.d().id,
         Err(_) => return Ok(()),
@@ -309,6 +310,32 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             world(lua)?.fire(cam, "InterpolationFinished", vec![]);
         }
     }
+    Ok(())
+}
+
+/// A Workspace.CurrentCamera a script destroyed, set to nil or moved out of
+/// Workspace is replaced at the frame's Heartbeat (`Document::
+/// replenish_camera`: the first Camera child of Workspace, else a new one),
+/// so scripts see nil only until then. [verified: Studio 0.747
+/// `Workspace::onHeartbeat` calls `Workspace::replenishCamera` every
+/// Heartbeat; neither the CurrentCamera setter nor
+/// `Workspace::onDescendantRemoving` does]
+fn replenish_camera(lua: &Lua) -> mlua::Result<()> {
+    let (ws, cam, made) = {
+        let mut w = world(lua)?;
+        let d = w.dm();
+        let Some(ws) = d.workspace() else { return Ok(()) };
+        let Some((cam, made)) = d.replenish_camera() else { return Ok(()) };
+        if made {
+            d.mark_tree(cam);
+        }
+        d.mark_prop(ws, rbx_dom_weak::ustr("CurrentCamera"));
+        (ws, cam, made)
+    };
+    if made {
+        fire_parent_signals(lua, cam, Ref::none(), ws, vec![cam])?;
+    }
+    notify_prop_in(lua, ws, "CurrentCamera");
     Ok(())
 }
 
@@ -378,5 +405,43 @@ mod tests {
             .eval()
             .expect("camera subject test");
         assert!(ok && hum.is_some());
+    }
+
+    /// A destroyed CurrentCamera is replaced by a new one at the next
+    /// Heartbeat; set to nil with a Camera still in Workspace, that one
+    /// becomes current again (Studio's `Workspace::replenishCamera`).
+    #[test]
+    fn a_lost_current_camera_is_replenished_at_heartbeat() {
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let rt = Runtime::new().expect("runtime");
+        rt.enter(World::new(doc, RunMode::Play));
+        rt.bind_globals().expect("globals");
+        rt.lua.load(r#"
+            _G.old = workspace.CurrentCamera
+            assert(_G.old ~= nil and _G.old.Parent == workspace)
+            _G.added = 0
+            workspace.ChildAdded:Connect(function(c) if c:IsA("Camera") then _G.added += 1 end end)
+            _G.old:Destroy()
+        "#).exec().expect("destroy");
+        rt.step(1.0 / 60.0);
+        rt.lua.load(r#"
+            local cam = workspace.CurrentCamera
+            assert(cam ~= nil and cam ~= _G.old, "no new camera")
+            assert(cam:IsA("Camera") and cam.Parent == workspace and cam.Name == "Camera")
+            assert(_G.added == 1, "ChildAdded " .. _G.added)
+            _G.kept = cam
+            workspace.CurrentCamera = nil
+        "#).exec().expect("set nil");
+        rt.step(1.0 / 60.0);
+        rt.lua.load(r#"
+            assert(workspace.CurrentCamera == _G.kept, "the Camera child became current again")
+            local n = 0
+            for _, c in workspace:GetChildren() do
+                if c:IsA("Camera") then n += 1 end
+            end
+            assert(n == 1, "cameras: " .. n)
+        "#).exec().expect("kept");
+        rt.leave();
     }
 }

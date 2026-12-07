@@ -14,7 +14,7 @@
 #[global_allocator]
 static ALLOC: rustudio_core::profiler::alloc::CountingAlloc = rustudio_core::profiler::alloc::CountingAlloc;
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 use rustudio_core::ios_dialog as rfd;
 
 fn should_show_startup_dialog() -> bool {

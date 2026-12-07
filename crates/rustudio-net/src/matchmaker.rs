@@ -109,6 +109,11 @@ impl LiveJoinConsent {
     }
 }
 
+/// Maximum total time spent waiting on Roblox's matchmaker before giving up.
+/// Cold Team Create servers occasionally take ~2–3 minutes when Roblox is
+/// allocating or failing over an RCC instance; cancelling exits immediately.
+pub const MAX_MATCHMAKER_WAIT_SECS: u64 = 180;
+
 /// Polling budget: Studio uses `FIntStudioTeamCreateGamejoinRequestTimeoutMs`
 /// = 10000 per attempt (docs/TEAMCREATE.md §3.3).
 #[derive(Debug, Clone, Copy)]
@@ -119,9 +124,10 @@ pub struct PollBudget {
 impl Default for PollBudget {
     fn default() -> Self {
         PollBudget {
-            // A cold Team Create server (nobody in the place) takes well
-            // over 10 s to start; Studio keeps polling, so wait up to ~90 s.
-            attempts: 90,
+            // Warm/normal joins finish in 1–15 s; cold starts or RCC failovers
+            // can take 90–180 s. Stepped polling (`poll_delay_ms`) keeps early
+            // polls at 1 s and eases to 2–3 s for longer waits.
+            attempts: 120,
             delay_ms: 1000,
         }
     }
@@ -227,45 +233,112 @@ impl<'a> Matchmaker<'a> {
         &self,
         universe_id: u64,
         place_id: u64,
-        _consent: LiveJoinConsent,
+        consent: LiveJoinConsent,
         budget: PollBudget,
         progress: &mut dyn FnMut(u32, &str),
     ) -> Result<JoinResult> {
+        let never_cancel = std::sync::atomic::AtomicBool::new(false);
+        self.join_with_progress_cancel(universe_id, place_id, consent, budget, &never_cancel, progress)
+    }
+
+    /// [`Self::join_with_progress`], stopping promptly when `cancel` is set.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn join_with_progress_cancel(
+        &self,
+        universe_id: u64,
+        place_id: u64,
+        _consent: LiveJoinConsent,
+        budget: PollBudget,
+        cancel: &std::sync::atomic::AtomicBool,
+        progress: &mut dyn FnMut(u32, &str),
+    ) -> Result<JoinResult> {
+        use std::sync::atomic::Ordering;
         let started = rustudio_core::time::Instant::now();
-        let total = rustudio_core::time::Duration::from_secs(90);
+        let total = rustudio_core::time::Duration::from_secs(MAX_MATCHMAKER_WAIT_SECS);
+        if cancel.load(Ordering::Acquire) {
+            return Err(NetError::Other("Cancelled".into()));
+        }
         self.can_collaborate(universe_id)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(NetError::Other("Cancelled".into()));
+        }
         let attempt_id = new_attempt_id();
-        let body = TeamCreateRequest::new(place_id, attempt_id.clone()).to_json();
+        let body = TeamCreateRequest::new(place_id, attempt_id).to_json();
         // The pre-warm reply is informational ({status, message}); Studio
         // carries on regardless of it.
-        let _ = self.post(GAMEJOIN_TEAM_CREATE_PREEMPTIVE, &body);
+        match self.post(GAMEJOIN_TEAM_CREATE_PREEMPTIVE, &body) {
+            Ok((200, _)) => {}
+            Ok((status, _)) => {
+                log::warn!("Team Create pre-warm (place={place_id}): HTTP {status}");
+            }
+            Err(err) => {
+                log::warn!("Team Create pre-warm (place={place_id}) failed: {err}");
+            }
+        }
         let mut last = String::new();
+        let mut last_logged_state: Option<(i64, Option<String>, Option<i64>)> = None;
+        let mut consecutive_errors: u32 = 0;
+        let mut polls: u32 = 0;
         for attempt in 0..budget.attempts {
-            progress(attempt as u32 + 1, &last);
+            if cancel.load(Ordering::Acquire) {
+                log::info!("Team Create matchmaker cancelled (place={place_id}, attempt={})", attempt + 1);
+                return Err(NetError::Other("Cancelled".into()));
+            }
+            progress(attempt + 1, &last);
             let remaining = total.saturating_sub(started.elapsed());
-            if remaining.is_zero() { break; }
-            let reply = self.post_timeout(GAMEJOIN_TEAM_CREATE, &body,
-                remaining.min(rustudio_core::time::Duration::from_secs(10)));
+            if remaining.is_zero() {
+                break;
+            }
+            polls = attempt + 1;
+            let reply = self.post_timeout(
+                GAMEJOIN_TEAM_CREATE,
+                &body,
+                remaining.min(rustudio_core::time::Duration::from_secs(10)),
+            );
             let (status, text) = match reply {
                 Ok((status, _)) if retryable_http(status) => {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
                     last = format!("Temporary server error (HTTP {status}); retrying");
-                    progress(attempt + 1, &last);
-                    std::thread::sleep(rustudio_core::time::Duration::from_millis(budget.delay_ms)
-                        .min(total.saturating_sub(started.elapsed())));
+                    log::warn!(
+                        "Team Create matchmaker (place={place_id}, attempt={polls}): HTTP {status}; retrying"
+                    );
+                    progress(polls, &last);
+                    let wait = rustudio_core::time::Duration::from_millis(retry_delay_ms(
+                        budget.delay_ms,
+                        consecutive_errors,
+                    ))
+                    .min(total.saturating_sub(started.elapsed()));
+                    if sleep_cancellable(wait, cancel) {
+                        log::info!("Team Create matchmaker cancelled (place={place_id}, attempt={polls})");
+                        return Err(NetError::Other("Cancelled".into()));
+                    }
                     continue;
                 }
                 Ok(reply) => reply,
-                Err(_) => {
-                    last = "Request timed out or connection failed; retrying".into();
-                    progress(attempt + 1, &last);
-                    std::thread::sleep(rustudio_core::time::Duration::from_millis(budget.delay_ms)
-                        .min(total.saturating_sub(started.elapsed())));
+                Err(err) => {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    last = format!("Request timed out or connection failed ({err}); retrying");
+                    log::warn!(
+                        "Team Create matchmaker (place={place_id}, attempt={polls}): request failed: {err}"
+                    );
+                    progress(polls, &last);
+                    let wait = rustudio_core::time::Duration::from_millis(retry_delay_ms(
+                        budget.delay_ms,
+                        consecutive_errors,
+                    ))
+                    .min(total.saturating_sub(started.elapsed()));
+                    if sleep_cancellable(wait, cancel) {
+                        log::info!("Team Create matchmaker cancelled (place={place_id}, attempt={polls})");
+                        return Err(NetError::Other("Cancelled".into()));
+                    }
                     continue;
                 }
             };
             if status != 200 {
+                log::warn!("Team Create matchmaker (place={place_id}, attempt={polls}): HTTP {status}");
                 return Err(NetError::Http { what: "Team Create request".into(), status });
             }
+            consecutive_errors = 0;
             let resp: GameJoinResponse = serde_json::from_str(&text)?;
             if resp.is_ready() {
                 let raw = match resp.join_script.as_ref() {
@@ -276,20 +349,43 @@ impl<'a> Matchmaker<'a> {
                 return Ok(JoinResult { join: resp.parse_join_script()?, raw: crate::Redacted::new(raw) });
             }
             if !resp.is_waiting() {
+                let msg = resp.message.unwrap_or_default();
+                log::warn!(
+                    "Team Create matchmaker rejected (place={place_id}, attempt={polls}): status={}, message={msg:?}",
+                    resp.status
+                );
                 return Err(NetError::Other(format!(
-                    "matchmaker status {}: {}",
-                    resp.status,
-                    resp.message.unwrap_or_default()
+                    "matchmaker status {}: {msg}",
+                    resp.status
                 )));
             }
-            last = resp.message.unwrap_or_default();
-            std::thread::sleep(rustudio_core::time::Duration::from_millis(budget.delay_ms)
-                .min(total.saturating_sub(started.elapsed())));
+            let state_key = (resp.status, resp.message.clone(), resp.queue_position);
+            if last_logged_state.as_ref() != Some(&state_key) || polls % 15 == 0 {
+                log::info!(
+                    "Team Create matchmaker waiting (place={place_id}, attempt={polls}): status={}, message={:?}, queue={:?}",
+                    resp.status,
+                    resp.message,
+                    resp.queue_position
+                );
+                last_logged_state = Some(state_key);
+            }
+            last = waiting_summary(&resp);
+            progress(polls, &last);
+            let wait = rustudio_core::time::Duration::from_millis(poll_delay_ms(
+                budget.delay_ms,
+                polls,
+            ))
+            .min(total.saturating_sub(started.elapsed()));
+            if sleep_cancellable(wait, cancel) {
+                log::info!("Team Create matchmaker cancelled (place={place_id}, attempt={polls})");
+                return Err(NetError::Other("Cancelled".into()));
+            }
         }
-        if !last.is_empty() {
-            eprintln!("rustudio: matchmaker still waiting: {last}");
-        }
-        Err(NetError::MatchmakerTimeout)
+        log::warn!(
+            "Team Create matchmaker timed out (place={place_id}, attempts={polls}, elapsed={:.1}s): last={last:?}",
+            started.elapsed().as_secs_f32()
+        );
+        Err(NetError::MatchmakerTimeout(last))
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -350,15 +446,26 @@ impl<'a> Matchmaker<'a> {
     ) -> Result<JoinResult> {
         use std::sync::atomic::Ordering;
         let started = rustudio_core::time::Instant::now();
-        let total = rustudio_core::time::Duration::from_secs(90);
+        let total = rustudio_core::time::Duration::from_secs(MAX_MATCHMAKER_WAIT_SECS);
         self.can_collaborate_async(universe_id).await?;
         if cancel.load(Ordering::Acquire) {
             return Err(NetError::Other("Cancelled".into()));
         }
         let attempt_id = new_attempt_id();
         let body = TeamCreateRequest::new(place_id, attempt_id).to_json();
-        let _ = self.post_async(GAMEJOIN_TEAM_CREATE_PREEMPTIVE, &body).await;
+        match self.post_async(GAMEJOIN_TEAM_CREATE_PREEMPTIVE, &body).await {
+            Ok((200, _)) => {}
+            Ok((status, _)) => {
+                log::warn!("Team Create pre-warm (place={place_id}): HTTP {status}");
+            }
+            Err(err) => {
+                log::warn!("Team Create pre-warm (place={place_id}) failed: {err}");
+            }
+        }
         let mut last = String::new();
+        let mut last_logged_state: Option<(i64, Option<String>, Option<i64>)> = None;
+        let mut consecutive_errors: u32 = 0;
+        let mut polls: u32 = 0;
         for attempt in 0..budget.attempts {
             if cancel.load(Ordering::Acquire) {
                 return Err(NetError::Other("Cancelled".into()));
@@ -368,32 +475,49 @@ impl<'a> Matchmaker<'a> {
             if remaining.is_zero() {
                 break;
             }
+            polls = attempt + 1;
             let reply = self.post_async(GAMEJOIN_TEAM_CREATE, &body).await;
             let (status, text) = match reply {
                 Ok((status, _)) if retryable_http(status) => {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
                     last = format!("Temporary server error (HTTP {status}); retrying");
-                    progress(attempt + 1, &last);
-                    let wait = rustudio_core::time::Duration::from_millis(budget.delay_ms)
-                        .min(total.saturating_sub(started.elapsed()));
+                    log::warn!(
+                        "Team Create matchmaker (place={place_id}, attempt={polls}): HTTP {status}; retrying"
+                    );
+                    progress(polls, &last);
+                    let wait = rustudio_core::time::Duration::from_millis(retry_delay_ms(
+                        budget.delay_ms,
+                        consecutive_errors,
+                    ))
+                    .min(total.saturating_sub(started.elapsed()));
                     rustudio_account::web::web_http::sleep_ms(wait.as_millis() as u32).await;
                     continue;
                 }
                 Ok(reply) => reply,
-                Err(_) => {
-                    last = "Request timed out or connection failed; retrying".into();
-                    progress(attempt + 1, &last);
-                    let wait = rustudio_core::time::Duration::from_millis(budget.delay_ms)
-                        .min(total.saturating_sub(started.elapsed()));
+                Err(err) => {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    last = format!("Request timed out or connection failed ({err}); retrying");
+                    log::warn!(
+                        "Team Create matchmaker (place={place_id}, attempt={polls}): request failed: {err}"
+                    );
+                    progress(polls, &last);
+                    let wait = rustudio_core::time::Duration::from_millis(retry_delay_ms(
+                        budget.delay_ms,
+                        consecutive_errors,
+                    ))
+                    .min(total.saturating_sub(started.elapsed()));
                     rustudio_account::web::web_http::sleep_ms(wait.as_millis() as u32).await;
                     continue;
                 }
             };
             if status != 200 {
+                log::warn!("Team Create matchmaker (place={place_id}, attempt={polls}): HTTP {status}");
                 return Err(NetError::Http {
                     what: "Team Create request".into(),
                     status,
                 });
             }
+            consecutive_errors = 0;
             let resp: GameJoinResponse = serde_json::from_str(&text)?;
             if resp.is_ready() {
                 let raw = match resp.join_script.as_ref() {
@@ -407,23 +531,101 @@ impl<'a> Matchmaker<'a> {
                 });
             }
             if !resp.is_waiting() {
+                let msg = resp.message.unwrap_or_default();
+                log::warn!(
+                    "Team Create matchmaker rejected (place={place_id}, attempt={polls}): status={}, message={msg:?}",
+                    resp.status
+                );
                 return Err(NetError::Other(format!(
-                    "matchmaker status {}: {}",
-                    resp.status,
-                    resp.message.unwrap_or_default()
+                    "matchmaker status {}: {msg}",
+                    resp.status
                 )));
             }
-            last = resp.message.unwrap_or_default();
-            let wait = rustudio_core::time::Duration::from_millis(budget.delay_ms)
-                .min(total.saturating_sub(started.elapsed()));
+            let state_key = (resp.status, resp.message.clone(), resp.queue_position);
+            if last_logged_state.as_ref() != Some(&state_key) || polls % 15 == 0 {
+                log::info!(
+                    "Team Create matchmaker waiting (place={place_id}, attempt={polls}): status={}, message={:?}, queue={:?}",
+                    resp.status,
+                    resp.message,
+                    resp.queue_position
+                );
+                last_logged_state = Some(state_key);
+            }
+            last = waiting_summary(&resp);
+            progress(polls, &last);
+            let wait = rustudio_core::time::Duration::from_millis(poll_delay_ms(
+                budget.delay_ms,
+                polls,
+            ))
+            .min(total.saturating_sub(started.elapsed()));
             rustudio_account::web::web_http::sleep_ms(wait.as_millis() as u32).await;
         }
-        Err(NetError::MatchmakerTimeout)
+        log::warn!(
+            "Team Create matchmaker timed out (place={place_id}, attempts={polls}, elapsed={:.1}s): last={last:?}",
+            started.elapsed().as_secs_f32()
+        );
+        Err(NetError::MatchmakerTimeout(last))
     }
 }
 
 pub(crate) fn retryable_http(status: u16) -> bool {
     matches!(status, 408 | 429 | 500..=599)
+}
+
+/// Stepped poll cadence while waiting on `status = 0 | 1`: fast (1× base) for
+/// the first 10 polls so warm/normal joins connect immediately, then 2× for
+/// polls 11..=25, then 3× (capped at 3 s) for longer cold starts so we don't
+/// hammer `gamejoin.roblox.com` at 1 Hz over a multi-minute boot.
+pub(crate) fn poll_delay_ms(base_ms: u64, polls: u32) -> u64 {
+    let mult = match polls {
+        0..=10 => 1,
+        11..=25 => 2,
+        _ => 3,
+    };
+    base_ms.saturating_mul(mult).min(3_000)
+}
+
+/// Bounded exponential backoff for consecutive HTTP 408/429/5xx or transport
+/// errors during matchmaking so rate limits aren't hammered at 1 Hz.
+pub(crate) fn retry_delay_ms(base_ms: u64, consecutive_errors: u32) -> u64 {
+    let shift = consecutive_errors.saturating_sub(1).min(4);
+    base_ms.saturating_mul(1u64 << shift).min(10_000)
+}
+
+/// Human-readable summary of a waiting `GameJoinResponse` (no secrets).
+pub(crate) fn waiting_summary(resp: &GameJoinResponse) -> String {
+    if let Some(msg) = resp.message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        return msg.to_string();
+    }
+    let base = match resp.status {
+        1 => "server is loading the place (status 1)",
+        _ => "waiting for Roblox to allocate a server (status 0)",
+    };
+    match resp.queue_position {
+        Some(pos) if pos > 0 => format!("{base}, queue position {pos}"),
+        _ => base.to_string(),
+    }
+}
+
+/// Sleeps up to `duration`, returning `true` immediately if `cancel` is set.
+#[cfg(not(target_arch = "wasm32"))]
+fn sleep_cancellable(
+    duration: rustudio_core::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    let started = rustudio_core::time::Instant::now();
+    let step = rustudio_core::time::Duration::from_millis(50);
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return true;
+        }
+        let remaining = duration.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(step));
+    }
 }
 
 /// A fresh GUID-shaped join-attempt id. Not a secret.
@@ -490,5 +692,64 @@ mod tests {
         assert_eq!(parts.len(), 5);
         assert_eq!(parts[0].len(), 8);
         assert_eq!(parts[4].len(), 12);
+    }
+
+    #[test]
+    fn poll_delay_steps_up_for_slow_cold_starts() {
+        assert_eq!(poll_delay_ms(1000, 1), 1000);
+        assert_eq!(poll_delay_ms(1000, 10), 1000);
+        assert_eq!(poll_delay_ms(1000, 11), 2000);
+        assert_eq!(poll_delay_ms(1000, 25), 2000);
+        assert_eq!(poll_delay_ms(1000, 26), 3000);
+        assert_eq!(poll_delay_ms(1000, 100), 3000);
+        assert_eq!(poll_delay_ms(0, 50), 0);
+    }
+
+    #[test]
+    fn default_poll_budget_covers_max_wait() {
+        let budget = PollBudget::default();
+        let total_sleep_ms: u64 = (1..=budget.attempts)
+            .map(|p| poll_delay_ms(budget.delay_ms, p))
+            .sum();
+        assert!(total_sleep_ms >= MAX_MATCHMAKER_WAIT_SECS * 1000);
+    }
+
+    #[test]
+    fn retry_backoff_scales_and_caps() {
+        assert_eq!(retry_delay_ms(1000, 1), 1000);
+        assert_eq!(retry_delay_ms(1000, 2), 2000);
+        assert_eq!(retry_delay_ms(1000, 3), 4000);
+        assert_eq!(retry_delay_ms(1000, 4), 8000);
+        assert_eq!(retry_delay_ms(1000, 5), 10_000);
+        assert_eq!(retry_delay_ms(1000, 20), 10_000);
+    }
+
+    #[test]
+    fn waiting_summary_describes_status_and_message() {
+        let with_msg: GameJoinResponse =
+            serde_json::from_str(r#"{"status":0,"message":"Waiting for an available server"}"#)
+                .unwrap();
+        assert_eq!(waiting_summary(&with_msg), "Waiting for an available server");
+
+        let status0: GameJoinResponse = serde_json::from_str(r#"{"status":0}"#).unwrap();
+        assert!(waiting_summary(&status0).contains("status 0"));
+
+        let status1: GameJoinResponse =
+            serde_json::from_str(r#"{"status":1,"queuePosition":3}"#).unwrap();
+        let summary = waiting_summary(&status1);
+        assert!(summary.contains("status 1"));
+        assert!(summary.contains("queue position 3"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn sleep_cancellable_exits_immediately_when_cancelled() {
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let started = std::time::Instant::now();
+        assert!(sleep_cancellable(
+            rustudio_core::time::Duration::from_secs(5),
+            &cancel
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
     }
 }

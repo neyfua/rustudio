@@ -1,11 +1,11 @@
 [workspace]
-members = [".", "crates/rustudio-addons", "crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-web", "crates/rustudio-ios"]
+members = [".", "crates/rustudio-addons", "crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-web", "crates/rustudio-ios", "crates/rustudio-android"]
 resolver = "2"
 
 [workspace.package]
 edition = "2021"
 license = "GPL-3.0-only"
-version = "0.9.1"
+version = "0.10.0"
 
 [package]
 name = "rustudio"
@@ -70,7 +70,7 @@ notify = "8"
 # services domain: HttpService (real HTTP), EncodingService (zstd, hashes)
 ureq = "3"
 # HttpService:CreateWebStreamClient (WebSocket type)
-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 zstd = "0.13"
 dirs = "6"
 
@@ -118,8 +118,12 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSString", "NSError", "NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSObject", "NSData", "NSArray"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSMenu", "NSMenuItem", "NSEvent", "NSPasteboard"] }
 
-[target.'cfg(not(target_os = "ios"))'.dependencies]
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 rfd = "0.15"
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.36", default-features = false, features = ["wgpu", "android-native-activity", "default_fonts", "links"] }
+android-activity = { version = "0.6", features = ["native-activity"] }
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))'.dependencies]
 # Custom-MIME OS clipboard for Roblox Studio interoperability (os_clipboard.rs).

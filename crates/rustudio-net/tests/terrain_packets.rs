@@ -131,11 +131,8 @@ fn apply_chunks(
                         for dz in 0..scale {
                             let local = [bx + dx, by + dy, bz + dz];
                             if chunk.boxes.is_empty()
-                                || chunk.boxes.iter().any(|(offset, extent)| {
-                                    (0..3).all(|a| {
-                                        let s = i32::from(offset[a]);
-                                        (s..s + i32::from(extent[a])).contains(&local[a])
-                                    })
+                                || chunk.boxes.iter().any(|(min, max)| {
+                                    (0..3).all(|a| (i32::from(min[a])..i32::from(max[a])).contains(&local[a]))
                                 })
                             {
                                 let pos = [
@@ -298,4 +295,24 @@ fn terrain_packet_decodes_all_studio_modes_and_rejects_invalid() {
     };
     assert_eq!(chunks[0].mode, None);
     assert_eq!(chunks[0].origin, [16, 32, 48]);
+}
+
+#[test]
+fn terrain_boxes_are_a_start_and_an_end() {
+    // One empty 16³ chunk at the origin with the box a server sent for its
+    // script's 12×24×12 FillBlock at (24, 12, 0) (bytes 74 50 fe): voxels
+    // x 4..8, y 0..6, z 14..16 (as Roblox reads it).
+    let raw = [0x04u8, 0, 0, 0, 1, 1, 0x74, 0x50, 0xfe];
+    let compressed = zstd::bulk::compress(&raw, 0).unwrap();
+    let mut frame = vec![0x8d, 1, 0x86, 0x2f, 0, 0];
+    frame.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&compressed);
+
+    let mut dec = Decoder::new();
+    dec.decode_frame(0x81, &[0, 0, 0, 0, 0, 0, 0]);
+    let ops = dec.decode_frame(frame[0], &frame[1..]);
+    assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+    let [RepOp::Terrain { chunks, .. }] = ops.as_slice() else { panic!("{ops:?}") };
+    assert_eq!(chunks[0].boxes, [([4, 0, 14], [8, 6, 16])]);
 }

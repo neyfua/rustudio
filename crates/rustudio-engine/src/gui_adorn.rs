@@ -18,7 +18,114 @@ use rustudio_render::scene::{vec3_of, xform_of};
 const HANDLE_R: f32 = 0.55;
 
 pub(super) fn is_adornment(class: &str) -> bool {
-    doc::is_a(class, "HandleAdornment") || doc::is_a(class, "HandlesBase")
+    doc::is_a(class, "HandleAdornment")
+        || doc::is_a(class, "HandlesBase")
+        || matches!(
+            class,
+            "SelectionBox"
+                | "SelectionSphere"
+                | "SelectionPartLasso"
+                | "SelectionPointLasso"
+                | "SurfaceSelection"
+                | "FloorWire"
+        )
+}
+
+fn adorn_rgb(d: &Document, a: Ref, key_c3: &str, key_bc: &str, default: [f32; 3]) -> [f32; 3] {
+    match d.prop(a, key_c3) {
+        Some(Variant::Color3(c)) => [c.r, c.g, c.b],
+        Some(Variant::Color3uint8(c)) => [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0],
+        _ => match d.prop(a, key_bc) {
+            Some(Variant::BrickColor(b)) => {
+                let u = b.to_color3uint8();
+                [u.r as f32 / 255.0, u.g as f32 / 255.0, u.b as f32 / 255.0]
+            }
+            _ => default,
+        },
+    }
+}
+
+fn humanoid_origin(d: &Document, a: Ref) -> Option<Vec3> {
+    let hum = match d.prop(a, "Humanoid") {
+        Some(Variant::Ref(r)) if d.exists(r) => r,
+        _ => return None,
+    };
+    let model = d.dom.get_by_ref(hum)?.parent();
+    if model.is_none() || !d.exists(model) {
+        return None;
+    }
+    let part = d
+        .find_named(model, "Torso")
+        .or_else(|| d.find_named(model, "UpperTorso"))
+        .or_else(|| d.find_named(model, "HumanoidRootPart"))?;
+    xform_of(d, part).map(|x| x.pos)
+}
+
+/// Draws a 3D-shaded glossy sphere handle (matching Roblox's Resize handle orbs).
+fn draw_shaded_sphere(painter: &egui::Painter, center: Pos2, px: f32, rgb: [f32; 3], alpha: f32) {
+    if px < 1.0 {
+        return;
+    }
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let dark = Color32::from_rgba_unmultiplied(
+        (rgb[0] * 0.55 * 255.0).clamp(0.0, 255.0) as u8,
+        (rgb[1] * 0.55 * 255.0).clamp(0.0, 255.0) as u8,
+        (rgb[2] * 0.55 * 255.0).clamp(0.0, 255.0) as u8,
+        a,
+    );
+    let mid = Color32::from_rgba_unmultiplied(
+        (rgb[0] * 255.0).clamp(0.0, 255.0) as u8,
+        (rgb[1] * 255.0).clamp(0.0, 255.0) as u8,
+        (rgb[2] * 255.0).clamp(0.0, 255.0) as u8,
+        a,
+    );
+    let hi = Color32::from_rgba_unmultiplied(
+        ((rgb[0] * 0.55 + 0.45) * 255.0).clamp(0.0, 255.0) as u8,
+        ((rgb[1] * 0.55 + 0.45) * 255.0).clamp(0.0, 255.0) as u8,
+        ((rgb[2] * 0.55 + 0.45) * 255.0).clamp(0.0, 255.0) as u8,
+        ((alpha * 0.85).clamp(0.0, 1.0) * 255.0).round() as u8,
+    );
+    let spec = Color32::from_rgba_unmultiplied(255, 255, 255, ((alpha * 0.55).clamp(0.0, 1.0) * 255.0).round() as u8);
+    painter.circle_filled(center, px, dark);
+    painter.circle_filled(center - egui::vec2(px * 0.08, px * 0.08), px * 0.88, mid);
+    if px >= 4.0 {
+        painter.circle_filled(center - egui::vec2(px * 0.22, px * 0.22), px * 0.52, hi);
+        painter.circle_filled(center - egui::vec2(px * 0.30, px * 0.32), px * 0.22, spec);
+    }
+}
+
+/// Draws a 3D beam/lasso between two world points (SelectionPartLasso / SelectionPointLasso / FloorWire).
+fn draw_lasso_beam(
+    vp: glam::Mat4,
+    cam: &Camera,
+    rect: Rect,
+    from: Vec3,
+    to: Vec3,
+    world_radius: f32,
+    rgb: [f32; 3],
+    alpha: f32,
+    painter: &egui::Painter,
+) {
+    let Some(seg) = clip_project_segment(vp, rect, from, to) else {
+        return;
+    };
+    let mid = (from + to) * 0.5;
+    let wpp = cam.world_per_px(rect, mid).max(1e-4);
+    let px = (world_radius * 2.0 / wpp).clamp(2.5, 10.0);
+    let outer = Color32::from_rgba_unmultiplied(
+        (rgb[0] * 0.65 * 255.0).clamp(0.0, 255.0) as u8,
+        (rgb[1] * 0.65 * 255.0).clamp(0.0, 255.0) as u8,
+        (rgb[2] * 0.65 * 255.0).clamp(0.0, 255.0) as u8,
+        (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+    );
+    let core = Color32::from_rgba_unmultiplied(
+        ((rgb[0] * 0.8 + 0.2) * 255.0).clamp(0.0, 255.0) as u8,
+        ((rgb[1] * 0.8 + 0.2) * 255.0).clamp(0.0, 255.0) as u8,
+        ((rgb[2] * 0.8 + 0.2) * 255.0).clamp(0.0, 255.0) as u8,
+        (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+    );
+    painter.line_segment(seg, Stroke::new(px, outer));
+    painter.line_segment(seg, Stroke::new((px * 0.5).max(1.5), core));
 }
 
 fn adornee(d: &Document, a: Ref) -> Option<(Xform, Vec3)> {
@@ -253,9 +360,46 @@ impl Gui {
             if !boolp(d, a, "Visible", true) {
                 continue;
             }
+            let alpha = (1.0 - num(d, a, "Transparency", 0.0)).clamp(0.0, 1.0);
+            if alpha <= 0.001 {
+                continue;
+            }
+            let rgb = adorn_rgb(d, a, "Color3", "Color", [13.0 / 255.0, 105.0 / 255.0, 172.0 / 255.0]);
+            let col = rgba(rgb, alpha);
+
+            // Non-Adornee 3D adornments: SelectionPartLasso, SelectionPointLasso, FloorWire.
+            match class.as_str() {
+                "SelectionPartLasso" => {
+                    if let (Some(from), Some(Variant::Ref(part))) = (humanoid_origin(d, a), d.prop(a, "Part")) {
+                        if d.exists(part) {
+                            if let Some(xf) = xform_of(d, part) {
+                                draw_lasso_beam(vp, cam, rect, from, xf.pos, 0.14, rgb, alpha, painter);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                "SelectionPointLasso" => {
+                    if let (Some(from), Some(to)) = (humanoid_origin(d, a), vec3_of(d.prop(a, "Point"))) {
+                        draw_lasso_beam(vp, cam, rect, from, to, 0.14, rgb, alpha, painter);
+                    }
+                    continue;
+                }
+                "FloorWire" => {
+                    let end = |k: &str| match d.prop(a, k) {
+                        Some(Variant::Ref(r)) if d.exists(r) => xform_of(d, r).map(|x| x.pos),
+                        _ => None,
+                    };
+                    if let (Some(from), Some(to)) = (end("From"), end("To")) {
+                        let wr = num(d, a, "WireRadius", 0.0625).max(0.03);
+                        draw_lasso_beam(vp, cam, rect, from, to, wr, rgb, alpha, painter);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+
             let Some((cf, size)) = adornee(d, a) else { continue };
-            let alpha = 1.0 - num(d, a, "Transparency", 0.0);
-            let col = rgba(color(d, a, "Color3", [13.0 / 255.0, 105.0 / 255.0, 172.0 / 255.0]), alpha.clamp(0.0, 1.0));
             let sphere = |c: Vec3, r: f32, colour: Color32| {
                 if let Some(p) = proj(c) {
                     let px = r / cam.world_per_px(rect, c);
@@ -263,12 +407,88 @@ impl Gui {
                 }
             };
             match class.as_str() {
+                "SelectionBox" => {
+                    let h = size * 0.5 + Vec3::splat(0.02);
+                    let pt = |x: f32, y: f32, z: f32| cf.apply(Vec3::new(x * h.x, y * h.y, z * h.z));
+                    let surf_t = num(d, a, "SurfaceTransparency", 1.0).clamp(0.0, 1.0);
+                    if surf_t < 0.999 {
+                        let srgb = adorn_rgb(d, a, "SurfaceColor3", "SurfaceColor", rgb);
+                        let scol = rgba(srgb, (1.0 - surf_t) * alpha);
+                        let faces = vec![
+                            vec![pt(1., -1., -1.), pt(1., 1., -1.), pt(1., 1., 1.), pt(1., -1., 1.)],
+                            vec![pt(-1., -1., -1.), pt(-1., -1., 1.), pt(-1., 1., 1.), pt(-1., 1., -1.)],
+                            vec![pt(-1., 1., -1.), pt(-1., 1., 1.), pt(1., 1., 1.), pt(1., 1., -1.)],
+                            vec![pt(-1., -1., -1.), pt(1., -1., -1.), pt(1., -1., 1.), pt(-1., -1., 1.)],
+                            vec![pt(-1., -1., 1.), pt(1., -1., 1.), pt(1., 1., 1.), pt(-1., 1., 1.)],
+                            vec![pt(-1., -1., -1.), pt(-1., 1., -1.), pt(1., 1., -1.), pt(1., -1., -1.)],
+                        ];
+                        draw_culled_faces(vp, cam.pos, rect, faces, scol, painter);
+                    }
+                    let lt = num(d, a, "LineThickness", 0.15).max(0.02);
+                    let wpp = cam.world_per_px(rect, cf.pos).max(1e-4);
+                    let stroke = Stroke::new((lt / wpp).clamp(1.75, 8.0), col);
+                    let corners = [
+                        pt(-1., -1., -1.), pt(1., -1., -1.), pt(1., 1., -1.), pt(-1., 1., -1.),
+                        pt(-1., -1., 1.), pt(1., -1., 1.), pt(1., 1., 1.), pt(-1., 1., 1.),
+                    ];
+                    const EDGES: [(usize, usize); 12] = [
+                        (0, 1), (1, 2), (2, 3), (3, 0),
+                        (4, 5), (5, 6), (6, 7), (7, 4),
+                        (0, 4), (1, 5), (2, 6), (3, 7),
+                    ];
+                    for (i, j) in EDGES {
+                        if let Some(seg) = clip_project_segment(vp, rect, corners[i], corners[j]) {
+                            painter.line_segment(seg, stroke);
+                        }
+                    }
+                }
+                "SelectionSphere" => {
+                    let rad = (size * 0.5).length().max(0.5);
+                    let surf_t = num(d, a, "SurfaceTransparency", 1.0).clamp(0.0, 1.0);
+                    if surf_t < 0.999 {
+                        if let Some(p) = proj(cf.pos) {
+                            let px = rad / cam.world_per_px(rect, cf.pos).max(1e-4);
+                            let srgb = adorn_rgb(d, a, "SurfaceColor3", "SurfaceColor", rgb);
+                            painter.circle_filled(p, px, rgba(srgb, (1.0 - surf_t) * alpha));
+                        }
+                    }
+                    let stroke = Stroke::new(2.0, col);
+                    for (u, v) in [(Vec3::X, Vec3::Y), (Vec3::X, Vec3::Z), (Vec3::Y, Vec3::Z)] {
+                        let pts: Vec<Vec3> = (0..48)
+                            .map(|i| {
+                                let t = i as f32 / 48.0 * std::f32::consts::TAU;
+                                cf.apply((u * t.cos() + v * t.sin()) * rad)
+                            })
+                            .collect();
+                        draw_clipped_polyline(vp, rect, &pts, true, stroke, painter);
+                    }
+                }
+                "SurfaceSelection" => {
+                    let face = rustudio_render::scene::enum_u32(d.prop(a, "TargetSurface")).unwrap_or(0);
+                    let h = size * 0.5 + Vec3::splat(0.02);
+                    let pt = |x: f32, y: f32, z: f32| cf.apply(Vec3::new(x * h.x, y * h.y, z * h.z));
+                    let quad = match face {
+                        0 => vec![pt(1., -1., -1.), pt(1., 1., -1.), pt(1., 1., 1.), pt(1., -1., 1.)],
+                        1 => vec![pt(-1., 1., -1.), pt(-1., 1., 1.), pt(1., 1., 1.), pt(1., 1., -1.)],
+                        2 => vec![pt(-1., -1., 1.), pt(1., -1., 1.), pt(1., 1., 1.), pt(-1., 1., 1.)],
+                        3 => vec![pt(-1., -1., -1.), pt(-1., -1., 1.), pt(-1., 1., 1.), pt(-1., 1., -1.)],
+                        4 => vec![pt(-1., -1., -1.), pt(1., -1., -1.), pt(1., -1., 1.), pt(-1., -1., 1.)],
+                        _ => vec![pt(-1., -1., -1.), pt(-1., 1., -1.), pt(1., 1., -1.), pt(1., -1., -1.)],
+                    };
+                    if let Some(screen) = clip_project_poly(vp, rect, &quad) {
+                        painter.add(Shape::convex_polygon(screen, rgba(rgb, alpha * 0.25), Stroke::NONE));
+                    }
+                    draw_clipped_polyline(vp, rect, &quad, true, Stroke::new(2.5, col), painter);
+                }
                 "Handles" => {
                     let faces = match d.prop(a, "Faces") {
                         Some(Variant::Faces(f)) => f,
                         _ => rbx_dom_weak::types::Faces::all(),
                     };
+                    // Enum.HandlesStyle: Resize = 0 (spheres), Movement = 1 (arrows/cones)
+                    let style = rustudio_render::scene::enum_u32(d.prop(a, "Style")).unwrap_or(0);
                     use rbx_dom_weak::types::Faces as F;
+                    let mut items: Vec<(f32, Vec3, Vec3, Vec3)> = Vec::with_capacity(6);
                     for (flag, n) in [
                         (F::RIGHT, Vec3::X),
                         (F::LEFT, -Vec3::X),
@@ -278,8 +498,43 @@ impl Gui {
                         (F::FRONT, -Vec3::Z),
                     ] {
                         if faces.contains(flag) {
-                            let out = (n * size).abs().max_element() * 0.5 + 2.0;
-                            sphere(cf.apply(n * out), HANDLE_R, col);
+                            let half = (n * size).abs().max_element() * 0.5;
+                            let world_base = cf.apply(n * half);
+                            let world_pos = cf.apply(n * (half + 2.0));
+                            let world_dir = (cf.rot * n).normalize_or_zero();
+                            items.push(((world_pos - cam.pos).length_squared(), world_base, world_pos, world_dir));
+                        }
+                    }
+                    items.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    for (_, world_base, world_pos, world_dir) in items {
+                        if style == 1 {
+                            let tip = world_pos + world_dir * 0.85;
+                            let base_cone = world_pos - world_dir * 0.35;
+                            if let Some(seg) = clip_project_segment(vp, rect, world_base, base_cone) {
+                                let wpp = cam.world_per_px(rect, world_pos).max(1e-4);
+                                painter.line_segment(seg, Stroke::new((0.18 / wpp).clamp(2.0, 6.0), col));
+                            }
+                            let up = if world_dir.y.abs() < 0.7 { Vec3::Y } else { Vec3::X };
+                            let u = world_dir.cross(up).normalize_or_zero();
+                            let v = world_dir.cross(u).normalize_or_zero();
+                            let segs = 12usize;
+                            let cr = 0.45;
+                            let mut cfaces = Vec::with_capacity(segs + 1);
+                            let mut cap = Vec::with_capacity(segs);
+                            for i in 0..segs {
+                                let t0 = i as f32 / segs as f32 * std::f32::consts::TAU;
+                                let t1 = ((i + 1) % segs) as f32 / segs as f32 * std::f32::consts::TAU;
+                                let p0 = base_cone + (u * t0.cos() + v * t0.sin()) * cr;
+                                let p1 = base_cone + (u * t1.cos() + v * t1.sin()) * cr;
+                                cfaces.push(vec![p0, p1, tip]);
+                                cap.push(p0);
+                            }
+                            cap.reverse();
+                            cfaces.push(cap);
+                            draw_culled_faces(vp, cam.pos, rect, cfaces, col, painter);
+                        } else if let Some(p) = proj(world_pos) {
+                            let px = HANDLE_R / cam.world_per_px(rect, world_pos).max(1e-4);
+                            draw_shaded_sphere(painter, p, px, rgb, alpha);
                         }
                     }
                 }
@@ -290,24 +545,30 @@ impl Gui {
                         _ => rbx_dom_weak::types::Axes::all(),
                     };
                     use rbx_dom_weak::types::Axes as A;
-                    for (flag, u, v, c) in [
-                        (A::X, Vec3::Y, Vec3::Z, Color32::from_rgb(220, 30, 30)),
-                        (A::Y, Vec3::X, Vec3::Z, Color32::from_rgb(40, 200, 40)),
-                        (A::Z, Vec3::X, Vec3::Y, Color32::from_rgb(40, 40, 230)),
+                    for (flag, u, v, arc_rgb) in [
+                        (A::X, Vec3::Y, Vec3::Z, [220.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0]),
+                        (A::Y, Vec3::X, Vec3::Z, [40.0 / 255.0, 200.0 / 255.0, 40.0 / 255.0]),
+                        (A::Z, Vec3::X, Vec3::Y, [40.0 / 255.0, 40.0 / 255.0, 230.0 / 255.0]),
                     ] {
                         if !axes.contains(flag) {
                             continue;
                         }
+                        let c = rgba(arc_rgb, alpha);
                         let pts: Vec<Vec3> = (0..64)
                             .map(|i| {
                                 let t = i as f32 / 64.0 * std::f32::consts::TAU;
                                 cf.apply((u * t.cos() + v * t.sin()) * radius)
                             })
                             .collect();
-                        draw_clipped_polyline(vp, rect, &pts, true, Stroke::new(1.5, c), painter);
+                        draw_clipped_polyline(vp, rect, &pts, true, Stroke::new(1.75, c), painter);
                         let spot = if flag == A::X { Vec3::Z } else if flag == A::Y { Vec3::X } else { Vec3::Y };
-                        sphere(cf.apply(spot * radius), HANDLE_R, c);
-                        sphere(cf.apply(-spot * radius), HANDLE_R, c);
+                        for sgn in [1.0_f32, -1.0] {
+                            let wp = cf.apply(spot * (sgn * radius));
+                            if let Some(p) = proj(wp) {
+                                let px = HANDLE_R / cam.world_per_px(rect, wp).max(1e-4);
+                                draw_shaded_sphere(painter, p, px, arc_rgb, alpha);
+                            }
+                        }
                     }
                 }
                 _ => {

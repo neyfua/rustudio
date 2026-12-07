@@ -13,6 +13,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Where reports go.
 pub fn dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    if let Some(ext) = crate::android_ffi::logs_dir() {
+        return ext.join("crash");
+    }
     crate::paths::cache().join("rustudio").join("crash")
 }
 

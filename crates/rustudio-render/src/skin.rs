@@ -188,6 +188,12 @@ pub fn cached_base(id: &str) -> Option<Arc<Base>> {
     BASES.lock().ok()?.get(id).cloned().flatten()
 }
 
+/// Tests: `id`'s skinned base, as if parsed from its bytes.
+#[cfg(test)]
+pub(crate) fn cache_base(id: &str, base: Base) {
+    BASES.lock().expect("bases").insert(id.to_string(), Some(Arc::new(base)));
+}
+
 /// A skinned part's triangles as drawn this frame (unit box, like
 /// assets::mesh_triangles), or None at rest / not skinned.
 pub fn posed_triangles(doc: &Document, part: Ref, id: &str) -> Option<Vec<[Vec3; 3]>> {

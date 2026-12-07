@@ -13,9 +13,10 @@
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use rustudio_engine::theme;
 
-#[cfg(not(target_arch = "wasm32"))]
-use super::settings::DEFAULT_PORT;
+use super::clip_text;
 use super::settings::{Confirm, Group};
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+use super::settings::DEFAULT_PORT;
 use crate::app::Editor;
 
 const SIDEBAR_WIDTH: f32 = 192.0;
@@ -125,7 +126,7 @@ impl Editor {
         if let Some(e) = &self.mcp.error {
             return (theme::error(), "Error", format!("Couldn't start: {e}"));
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         {
             if !self.mcp.auth_requests.is_empty() {
                 let n = self.mcp.auth_requests.len();
@@ -155,7 +156,7 @@ impl Editor {
                 }
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
             let Some(port) = self.mcp.port() else {
                 return (theme::text_dim(), "Off", "Server is turned off".into());
@@ -181,12 +182,12 @@ impl Editor {
     }
 
     fn mcp_current_url(&self) -> String {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
             let port = self.mcp.port().unwrap_or(self.mcp.settings.port);
             format!("http://127.0.0.1:{port}/mcp")
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         {
             self.mcp
                 .url()
@@ -206,7 +207,7 @@ impl Editor {
                 );
                 return 26.0 + g.size().x + 4.0;
             }
-            return 28.0;
+            return 24.0;
         }
         let label = if clients > 0 { format!("MCP {clients}") } else { "MCP".into() };
         let galley = ui
@@ -227,7 +228,7 @@ impl Editor {
                     theme::text(),
                 )
             });
-            let w = count_galley.as_ref().map_or(28.0, |g| 26.0 + g.size().x + 4.0);
+            let w = count_galley.as_ref().map_or(24.0, |g| 26.0 + g.size().x + 4.0);
             let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
             let bg = if self.mcp.panel_open {
                 theme::active_tab()
@@ -280,7 +281,7 @@ impl Editor {
 
     /// The Experience-Settings-style MCP dialog plus confirmation modals.
     pub fn mcp_windows(&mut self, ctx: &egui::Context) {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         self.mcp_auth_ui(ctx);
         self.mcp_confirm_ui(ctx);
         if !self.mcp.panel_open {
@@ -602,9 +603,9 @@ impl Editor {
     fn mcp_settings_ui(&mut self, ui: &mut egui::Ui, narrow: bool) {
         let mut changed = false;
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         let forced = std::env::var_os("RUSTUDIO_MCP").is_some_and(|v| !v.is_empty() && v != "0");
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         let forced = false;
 
         section_heading(ui, "Server");
@@ -624,14 +625,14 @@ impl Editor {
         section_heading(ui, "Transport");
         ui.add_space(8.0);
         setting_row(ui, narrow, "Protocol", |ui| {
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             ui.label(RichText::new("Streamable HTTP (WebSocket relay + OAuth 2.1)").size(12.5).color(theme::text()));
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             ui.label(RichText::new("Streamable HTTP (127.0.0.1)").size(12.5).color(theme::text()));
         });
         ui.add_space(8.0);
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
             setting_row(ui, narrow, "Port", |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -657,7 +658,7 @@ impl Editor {
             });
         }
 
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         {
             let url = self.mcp_current_url();
             setting_row(ui, narrow, "Endpoint URL", |ui| {
@@ -720,13 +721,15 @@ impl Editor {
             ui.add_space(8.0);
             let msg = if cfg!(target_arch = "wasm32") {
                 "Token auth is off — anyone with the URL can control this tab."
+            } else if cfg!(any(target_os = "ios", target_os = "android")) {
+                "Token auth is off — anyone with the URL can control this session."
             } else {
                 "Token auth is off — any local app can control Rustudio."
             };
             warning_banner(ui, msg);
         }
 
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         {
             if let Some(w) = &self.mcp.web {
                 let oauth = w.oauth_clients();
@@ -758,12 +761,14 @@ impl Editor {
                     }
                 }
             }
-            if rustudio_core::rustudio_settings::mobile_ui() {
+            if cfg!(any(target_os = "ios", target_os = "android")) || rustudio_core::rustudio_settings::mobile_ui() {
                 ui.add_space(10.0);
-                info_banner(
-                    ui,
-                    "Keep Rustudio Web in the foreground while an agent calls tools (iOS pauses background tabs).",
-                );
+                let hint = if cfg!(target_arch = "wasm32") {
+                    "Keep Rustudio Web in the foreground while an agent calls tools (iOS pauses background tabs)."
+                } else {
+                    "Keep Rustudio in the foreground while an agent calls tools (mobile OSes pause background apps)."
+                };
+                info_banner(ui, hint);
             }
         }
 
@@ -837,11 +842,11 @@ impl Editor {
         let token = self.mcp.settings.require_token.then_some(self.mcp.settings.token.as_str());
         let sn = snippets(&url, token);
 
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         {
-            snippet_card(ui, "Streamable HTTP JSON", &sn.json_http, 7);
-            ui.add_space(10.0);
             snippet_card(ui, "MCP Endpoint URL", &url, 1);
+            ui.add_space(10.0);
+            snippet_card(ui, "Streamable HTTP JSON", &sn.json_http, 7);
             if let Some(t) = token {
                 ui.add_space(10.0);
                 let hdr = format!("Authorization: Bearer {t}");
@@ -849,7 +854,7 @@ impl Editor {
             }
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
             snippet_card(ui, "Streamable HTTP JSON", &sn.json_http, 7);
             ui.add_space(10.0);
@@ -910,10 +915,7 @@ impl Editor {
                             ui.add_space(4.0);
                             ui.label(RichText::new("Result").size(11.0).color(theme::text_dim()));
                             let mut r = a.result.clone();
-                            if r.len() > 1500 {
-                                r.truncate(1500);
-                                r.push('…');
-                            }
+                            clip_text(&mut r, 1500);
                             ui.label(RichText::new(r).monospace().size(11.5).color(theme::text()));
                         } else if waiting {
                             ui.add_space(6.0);
@@ -935,7 +937,7 @@ impl Editor {
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     fn mcp_auth_ui(&mut self, ctx: &egui::Context) {
         let Some(req) = self.mcp.auth_requests.front().cloned() else { return };
         let left = 120.0 - req.asked.elapsed().as_secs_f32();
@@ -992,10 +994,7 @@ impl Editor {
         let Some((job, act, at)) = self.mcp.confirm.front() else { return };
         let (tool, client, act) = (job.tool.clone(), job.client.clone(), *act);
         let mut args = serde_json::to_string_pretty(&job.args).unwrap_or_default();
-        if args.len() > 4000 {
-            args.truncate(4000);
-            args.push('…');
-        }
+        clip_text(&mut args, 4000);
         let left = 120.0 - at.elapsed().as_secs_f32();
         let live = self.live_team_create_ids().is_some();
         let mut answer = None;
@@ -1194,7 +1193,7 @@ fn warning_banner(ui: &mut egui::Ui, text: &str) {
         });
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 fn info_banner(ui: &mut egui::Ui, text: &str) {
     egui::Frame::NONE
         .fill(Color32::from_rgba_unmultiplied(0, 162, 255, 22))

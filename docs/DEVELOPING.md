@@ -90,6 +90,15 @@ FindPartOnRayWithIgnoreList", "index Position") with their call counts.
 `RUSTUDIO_HITCH=1` prints every Lua resume over 10 ms (with the engine
 calls inside one over 300 ms) and every engine call over 5 ms, to find
 hitches.
+`RUSTUDIO_BENCH_SLOW=MS` prints `BENCH_SLOW <end> <ms> <work ms>` for each
+measured frame of MS or more, `<end>` in CLOCK_MONOTONIC seconds, so samples
+from `perf record -k CLOCK_MONOTONIC` can be matched to the slow frames.
+The cost of script execution per operation (pure Luau, property reads and
+writes, methods, datatypes, event handlers, task.spawn / defer / wait) is
+measured offline by an ignored engine test, in ns and user-space
+instructions per op (crates/rustudio-engine/src/luau_bench.rs; `_FILTER`,
+`_OUT=file.json` and `_MS` settings there):
+`cargo test --profile agent -p rustudio-engine --lib luau_bench -- --ignored --nocapture`.
 `RUSTUDIO_SAVE_PLACE=FILE.rbxl` writes the Workspace and Lighting as
 drawn at the first `--shots` / `--screenshot` shot (a played map, for
 offline repros; PackageLinks left out). `RUSTUDIO_CULL_OFF=LIST` switches
@@ -140,6 +149,11 @@ Use `cargo check --workspace --all-targets` and `cargo test --workspace` to chec
 | `src/script_editor.rs` | script tabs: highlighting, line numbers, syntax check |
 | `crates/rustudio-engine/src/replicate.rs` | server → client copy and per-frame replication |
 | `crates/rustudio-engine/src/rig.rs`, `crates/rustudio-engine/src/avatar.rs` | R15 / R6 rigs, posing from Motor6D.Transform, states; avatar loading and dressing |
+| `crates/rustudio-core/src/authority.rs` | Workspace.AuthorityMode: the five settings Server needs, set together in Properties and forced on in Play |
+| `crates/rustudio-core/src/fixed_sim.rs`, `crates/rustudio-player/src/play_fixed_sim.rs` | the fixed simulation: the 60 Hz clock, and Play's frame of simulation frames (BindToAnimation / BindToSimulation, the Humanoids, four world ticks each) |
+| `crates/rustudio-engine/src/sim_access.rs` | what a simulation callback may touch: the API dump's SimulationAccess / ThreadSafety and Studio's two messages |
+| `crates/rustudio-engine/src/input_stream.rs`, `crates/rustudio-engine/src/prediction.rs` | Server Authority: the client's inputs, ControlStates and camera reaching the server each simulation frame; GetPredictionStatus / SetPredictionMode |
+| `crates/rustudio-engine/src/stitch.rs` | Server Authority: keys for instances made in simulation callbacks; replicate.rs `stitch_arrive` makes the client's one the server's copy |
 | `crates/rustudio-core/src/default_scripts.rs` | Roblox's default player / character scripts, read from the Studio install at Play |
 | `crates/rustudio-core/src/mesh.rs`, `crates/rustudio-core/src/texture.rs`, `crates/rustudio-core/src/assets.rs` | mesh parsing (Roblox mesh 1–7, OBJ), PNG/JPEG/DDS, asset download and cache, clothing |
 | `crates/rustudio-engine/src/runtime_ext.rs`, `crates/rustudio-engine/src/library.luau` | engine members beyond the core API (ClickDetector, Sound, Mouse, tags, raycasts…) and services written in Luau (TweenService, Debris, DataStores…) |

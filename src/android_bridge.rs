@@ -28,23 +28,33 @@ pub fn safe_insets_dp(_ppp: f32) -> [f32; 4] {
     {
         return rustudio_core::ios_ffi::safe_insets_dp();
     }
+    #[cfg(target_os = "android")]
+    {
+        return rustudio_core::android_ffi::safe_insets_dp();
+    }
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(insets) = read_js_insets("__rswSafeInsets") {
             return insets;
         }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     [0.0; 4]
 }
 
 /// Returns `[left, top, right, bottom]` safe-area insets for Roblox Play mode
 /// (symmetrical horizontal notch insets and `bottom = 0` on iOS landscape,
 /// matching Roblox's native iOS client and Studio's Device Simulator).
-pub fn play_safe_insets_dp(ppp: f32) -> [f32; 4] {
+pub fn play_safe_insets_dp(_ppp: f32) -> [f32; 4] {
     #[cfg(target_os = "ios")]
     {
         let [l, t, r, b] = rustudio_core::ios_ffi::safe_insets_dp();
+        let horiz = l.max(r);
+        return if horiz > 0.0 { [horiz, t, horiz, 0.0] } else { [l, t, r, b] };
+    }
+    #[cfg(target_os = "android")]
+    {
+        let [l, t, r, b] = rustudio_core::android_ffi::safe_insets_dp();
         let horiz = l.max(r);
         return if horiz > 0.0 { [horiz, t, horiz, 0.0] } else { [l, t, r, b] };
     }
@@ -54,8 +64,8 @@ pub fn play_safe_insets_dp(ppp: f32) -> [f32; 4] {
             return insets;
         }
     }
-    #[cfg(not(target_os = "ios"))]
-    safe_insets_dp(ppp)
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    safe_insets_dp(_ppp)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -80,6 +90,10 @@ pub fn ime_height_dp(_ppp: f32) -> f32 {
     {
         return rustudio_core::ios_ffi::ime_height_dp();
     }
+    #[cfg(target_os = "android")]
+    {
+        return rustudio_core::android_ffi::ime_height_dp();
+    }
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(win) = web_sys::window() {
@@ -92,7 +106,7 @@ pub fn ime_height_dp(_ppp: f32) -> f32 {
             }
         }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     0.0
 }
 
@@ -107,6 +121,10 @@ pub fn take_input_blurred() -> bool {
     {
         return rustudio_core::ios_ffi::take_input_blurred();
     }
+    #[cfg(target_os = "android")]
+    {
+        return rustudio_core::android_ffi::take_input_blurred();
+    }
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(win) = web_sys::window() {
@@ -119,7 +137,7 @@ pub fn take_input_blurred() -> bool {
             }
         }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     false
 }
 
@@ -131,10 +149,14 @@ pub fn keep_keyboard_alive() {}
 pub fn show_keyboard_now() {
     #[cfg(target_os = "ios")]
     rustudio_core::ios_ffi::show_keyboard();
+    #[cfg(target_os = "android")]
+    rustudio_core::android_ffi::show_keyboard();
 }
 pub fn hide_keyboard_now() {
     #[cfg(target_os = "ios")]
     rustudio_core::ios_ffi::hide_keyboard();
+    #[cfg(target_os = "android")]
+    rustudio_core::android_ffi::hide_keyboard();
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(win) = web_sys::window() {
@@ -157,11 +179,67 @@ pub fn hide_keyboard_now() {
 }
 pub fn push_ime_text(_text: String) {}
 
+/// Publishes canvas-CSS-pixel rectangles `[x0, y0, x1, y1]` for text-editable
+/// Roblox GUI objects (`single_tap`: `TextBox` / active inline edit;
+/// `double_tap`: Edit-mode `TextLabel` / `TextButton`) so mobile web browsers
+/// (especially iOS / iPadOS Safari) can synchronously focus `eframe`'s hidden
+/// `text_agent` `<input>` inside `touchend` even on fast taps or release-triggered
+/// clicks. Cached so JS is only touched when the rectangles change.
+pub fn sync_web_text_rects(single_tap: &[[f32; 4]], double_tap: &[[f32; 4]]) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::cell::RefCell;
+        thread_local! {
+            static LAST: RefCell<(Vec<[u32; 4]>, Vec<[u32; 4]>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+        }
+        let quant = |rects: &[[f32; 4]]| -> Vec<[u32; 4]> {
+            rects
+                .iter()
+                .map(|r| r.map(|v| (v.round().clamp(-32768.0, 32768.0) as i32) as u32))
+                .collect()
+        };
+        let q_single = quant(single_tap);
+        let q_double = quant(double_tap);
+        let changed = LAST.with(|cell| {
+            let mut prev = cell.borrow_mut();
+            if prev.0 == q_single && prev.1 == q_double {
+                false
+            } else {
+                prev.0 = q_single;
+                prev.1 = q_double;
+                true
+            }
+        });
+        if !changed {
+            return;
+        }
+        if let Some(win) = web_sys::window() {
+            let to_js = |rects: &[[f32; 4]]| -> js_sys::Array {
+                let arr = js_sys::Array::new_with_length((rects.len() * 4) as u32);
+                for (i, r) in rects.iter().enumerate() {
+                    let base = (i * 4) as u32;
+                    arr.set(base, wasm_bindgen::JsValue::from_f64(r[0] as f64));
+                    arr.set(base + 1, wasm_bindgen::JsValue::from_f64(r[1] as f64));
+                    arr.set(base + 2, wasm_bindgen::JsValue::from_f64(r[2] as f64));
+                    arr.set(base + 3, wasm_bindgen::JsValue::from_f64(r[3] as f64));
+                }
+                arr
+            };
+            let _ = js_sys::Reflect::set(&win, &"__rswTextRects".into(), &to_js(single_tap));
+            let _ = js_sys::Reflect::set(&win, &"__rswDoubleTapTextRects".into(), &to_js(double_tap));
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (single_tap, double_tap);
+}
+
 pub fn set_orientation(mode: u8) {
     let clamped = mode.min(2);
     ORIENTATION_MODE.store(clamped, Ordering::Relaxed);
     #[cfg(target_os = "ios")]
     rustudio_core::ios_ffi::set_orientation(clamped);
+    #[cfg(target_os = "android")]
+    rustudio_core::android_ffi::set_orientation(clamped);
 }
 
 pub fn orientation_mode() -> u8 {
@@ -192,6 +270,10 @@ pub fn haptic(kind: HapticKind) {
     {
         rustudio_core::ios_ffi::haptic(kind as u8);
     }
+    #[cfg(target_os = "android")]
+    {
+        rustudio_core::android_ffi::haptic(kind as u8);
+    }
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(win) = web_sys::window() {
@@ -202,7 +284,7 @@ pub fn haptic(kind: HapticKind) {
             }
         }
     }
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     let _ = kind;
 }
 
@@ -212,6 +294,8 @@ pub fn clipboard_set(text: &str) {
     }
     #[cfg(target_os = "ios")]
     rustudio_core::ios_ffi::clipboard_set(text);
+    #[cfg(target_os = "android")]
+    rustudio_core::android_ffi::clipboard_set(text);
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(win) = web_sys::window() {
@@ -227,6 +311,13 @@ pub fn clipboard_set(text: &str) {
 pub fn clipboard_get() -> Option<String> {
     #[cfg(target_os = "ios")]
     if let Some(s) = rustudio_core::ios_ffi::clipboard_get() {
+        if let Ok(mut g) = LAST_CLIPBOARD.lock() {
+            *g = s.clone();
+        }
+        return Some(s);
+    }
+    #[cfg(target_os = "android")]
+    if let Some(s) = rustudio_core::android_ffi::clipboard_get() {
         if let Ok(mut g) = LAST_CLIPBOARD.lock() {
             *g = s.clone();
         }
@@ -257,6 +348,10 @@ pub fn share_text(title: &str, text: &str) -> bool {
     {
         return rustudio_core::ios_ffi::share_text(title, text);
     }
+    #[cfg(target_os = "android")]
+    {
+        return rustudio_core::android_ffi::share_text(title, text);
+    }
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(win) = web_sys::window() {
@@ -273,22 +368,24 @@ pub fn share_text(title: &str, text: &str) -> bool {
             }
         }
     }
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     let _ = (title, text);
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     false
 }
 
 pub fn open_url(url: &str) {
     #[cfg(target_os = "ios")]
     rustudio_core::ios_ffi::open_url(url);
+    #[cfg(target_os = "android")]
+    rustudio_core::android_ffi::open_url(url);
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(win) = web_sys::window() {
             let _ = win.open_with_url_and_target(url, "_blank");
         }
     }
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     {
         let _ = url;
     }
@@ -336,8 +433,28 @@ pub fn load_mobile_layout() -> rustudio_core::mobile_layout::MobileLayoutConfig 
     }
 }
 
-/// Detects whether the current browser is a touch phone/tablet (e.g. iPhone/iPad
-/// Safari) or explicitly requested `?mobile=1` in the URL query string.
+/// Detects whether the current browser is a touch-primary phone/tablet with no
+/// fine mouse pointer (ignores `?mobile=0` UI layout overrides).
+pub fn is_touch_browser() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(win) = web_sys::window() {
+            if let Ok(fn_val) = js_sys::Reflect::get(&win, &"__rswIsMobile".into()) {
+                if let Ok(func) = wasm_bindgen::JsCast::dyn_into::<js_sys::Function>(fn_val) {
+                    if let Ok(v) = func.call0(&wasm_bindgen::JsValue::NULL) {
+                        return v.as_bool().unwrap_or(false);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Detects whether the current browser should default to Mobile UI (a touch
+/// phone, or explicitly requested via `?mobile=1` / suppressed via `?mobile=0`).
+/// iPads and >=600dp Android tablets default to Desktop Studio layout while
+/// keeping `is_touch_browser() == true`.
 pub fn detect_mobile_browser() -> bool {
     #[cfg(target_arch = "wasm32")]
     {
@@ -352,14 +469,35 @@ pub fn detect_mobile_browser() -> bool {
                     }
                 }
             }
-            if let Ok(fn_val) = js_sys::Reflect::get(&win, &"__rswIsMobile".into()) {
-                if let Ok(func) = wasm_bindgen::JsCast::dyn_into::<js_sys::Function>(fn_val) {
-                    if let Ok(v) = func.call0(&wasm_bindgen::JsValue::NULL) {
-                        return v.as_bool().unwrap_or(false);
-                    }
+            if !is_touch_browser() {
+                return false;
+            }
+            let nav = win.navigator();
+            let ua = nav.user_agent().unwrap_or_default();
+            let is_ipad = ua.contains("iPad")
+                || (ua.contains("Macintosh") && nav.max_touch_points() > 1);
+            if is_ipad {
+                return false;
+            }
+            if ua.contains("Android") {
+                let sw = js_sys::Reflect::get(&win, &"screen".into())
+                    .ok()
+                    .and_then(|s| {
+                        let w = js_sys::Reflect::get(&s, &"width".into()).ok()?.as_f64()? as f32;
+                        let h = js_sys::Reflect::get(&s, &"height".into()).ok()?.as_f64()? as f32;
+                        (w > 0.0 && h > 0.0).then(|| w.min(h))
+                    })
+                    .unwrap_or_else(|| {
+                        let w = win.inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                        let h = win.inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                        w.min(h)
+                    });
+                if rustudio_core::rustudio_settings::android_prefers_desktop_ui(sw) {
+                    return false;
                 }
             }
+            return true;
         }
     }
-    false
+    is_touch_browser()
 }

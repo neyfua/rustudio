@@ -2781,6 +2781,16 @@ impl ContextImpl {
 
         let mut platform_output: PlatformOutput = core::mem::take(&mut viewport.output);
 
+        // rustudio: on Android, winit's `set_ime_allowed` calls
+        // `InputMethodManager.showSoftInput(decorView)` off the UI thread and
+        // `should_interrupt_composition` toggles hide+show back-to-back, causing
+        // severe keyboard flickering. Rustudio's own `ImeBridgeView` drives the
+        // Android IME cleanly from `app.rs` before `end_pass()` clears this.
+        #[cfg(target_os = "android")]
+        {
+            platform_output.ime = None;
+        }
+
         if self.memory.should_interrupt_ime()
             && let Some(ime) = &mut platform_output.ime
         {

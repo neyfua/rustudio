@@ -141,12 +141,18 @@ do
 	end
 end
 -- StarterGui:GetCore runs on the caller's thread (it yields while a
--- CoreScript handler does: services_core.luau __rs_core_get_core); a name no
--- handler registered gets the engine's answer (rs.get_core).
+-- CoreScript handler does: services_core.luau __rs_core_get_core). With
+-- Roblox's CoreScripts running, a name none of them registered fails, as
+-- SetCore's does (runtime_ext.rs) [verified: matches Roblox's error
+-- "GetCore: %s has not been registered by the CoreScripts"]; without them
+-- the engine answers (rs.get_core).
 function LM.GetCore(self, name)
 	if type(name) == "string" then
 		local found, value = __rs_core_get_core(name)
 		if found then return value end
+		if rs.core_scripts_running() then
+			fail(string.format("GetCore: %s has not been registered by the CoreScripts", name))
+		end
 	end
 	return rs.get_core(name)
 end
@@ -229,140 +235,342 @@ function M.GetStyledPropertyChangedSignal(self, prop)
 	return self:GetPropertyChangedSignal(prop)
 end
 
--- QueryDescendants: Studio's style selector language over descendants.
--- Compound selectors ("Part.Tag#Name[attr]"), descendant (" ") and child
--- (">") combinators, and "," lists.
-local function parse_compound(s, i)
-	local c = { tags = {}, attrs = {}, props = {} }
-	local n = #s
-	local any = false
-	while i <= n do
-		local ch = string.sub(s, i, i)
-		if string.match(ch, "[%a_]") then
-			local name, j = string.match(s, "^([%w_]+)()", i)
-			c.class = name; i = j; any = true
-		elseif ch == "." then
-			local name, j = string.match(s, "^%.([%w_%-]+)()", i)
-			if not name then return nil end
-			table.insert(c.tags, name); i = j; any = true
-		elseif ch == "#" then
-			local name, j = string.match(s, "^#([%w_%-]+)()", i)
-			if not name then return nil end
-			c.name = name; i = j; any = true
-		elseif ch == "[" then
-			local body, j = string.match(s, "^%[([^%]]*)%]()", i)
-			if not body then return nil end
-			local key, op, val = string.match(body, "^%s*(%$?[%w_]+)%s*(=?)%s*(.-)%s*$")
-			if not key then return nil end
-			if op == "" then val = nil else
-				val = string.gsub(val, '^"(.*)"$', "%1")
-				val = string.gsub(val, "^'(.*)'$", "%1")
-			end
-			table.insert(c.attrs, { key = key, val = val }); i = j; any = true
-		else
-			break
-		end
-	end
-	return any and c or nil, i
-end
+-- QueryDescendants: the query selector language, as Roblox reads it
+-- [verified: matches Roblox, error texts included]:
+--   list     := complex ("," complex)*                (whitespace around ",")
+--   complex  := [">" | ">>"] compound ((">" | ">>") compound)*
+--               the first step defaults to ">>"; whitespace alone is NOT a
+--               combinator: "Model Part" is one compound (both classes)
+--   compound := filter+ with optional whitespace between filters
+--   filter   := Class | "." tag | "#" name | "[" prop op value "]"
+--             | "[$" attr [op value] "]" | ":not(" list ")"
+--             | ":has(" list ")" (may start with a combinator)
+--             | ":in-radius(" number "," list ")"
+--   op       := "=" | "<" | "<=" | ">" | ">="
+--   value    := '"' printable ASCII but '"' and '\' '"' | [%w_%-%.]+
+-- Identifiers are [%w_%-]+. "[ClassName = X]" matches the exact class (not
+-- IsA). "*" isn't part of the grammar: it reads as a compound with no filter.
+-- A complex selector has at most 100 steps [verified: matches Roblox's
+-- default].
+local QUERY_DEPTH_LIMIT = 100
 
-local function parse_selector(sel)
-	local alts = {}
-	for part in string.gmatch(sel .. ",", "([^,]*),") do
-		local steps = {}
-		local i, n = 1, #part
-		local comb = " "
-		local s = part
-		while true do
-			local ws = string.match(s, "^%s*()", i); i = ws
-			if i > n then break end
-			if string.sub(s, i, i) == ">" then
-				comb = ">"; i += 1
-				i = string.match(s, "^%s*()", i)
+local function q_parse(s)
+	local i, n = 1, #s
+	local function peek(k) return string.sub(s, i + (k or 0), i + (k or 0)) end
+	-- The parser walks a NUL-terminated C string: an embedded "\0" ends it.
+	local nul = string.find(s, "\0", 1, true)
+	if nul then n = nul - 1 end
+	local function at_end() return i > n end
+	local function ws() i = string.match(s, "^%s*()", i) end
+	local function ident(what)
+		local id, j = string.match(s, "^([%w_%-]+)()", i)
+		if not id or j - 1 > n then fail("Expected identifier for " .. what) end
+		i = j
+		return id
+	end
+	local function token(what)
+		local v, j = string.match(s, "^([%w_%-%.]+)()", i)
+		if not v or j - 1 > n then fail("Expected " .. what) end
+		i = j
+		return v
+	end
+	local function str()
+		-- after the opening quote: printable ASCII and DEL, but '"' and '\'
+		local j = i
+		while j <= n do
+			local b = string.byte(s, j)
+			if b < 32 or b > 127 or b == 34 or b == 92 then break end
+			j += 1
+		end
+		local v = string.sub(s, i, j - 1)
+		i = j
+		if at_end() then fail("Expected '\"' to complete a string literal") end
+		if peek() ~= '"' then fail("String literal encountered an unsupported character: '" .. peek() .. "'") end
+		i += 1
+		return v
+	end
+	local list
+	local function compound()
+		local c = {}
+		while not at_end() do
+			local ch = peek()
+			if ch == "." then
+				i += 1
+				table.insert(c, { k = "tag", v = ident("a tag name") })
+			elseif ch == "#" then
+				i += 1
+				table.insert(c, { k = "name", v = ident("a name") })
+			elseif ch == "@" then
+				i += 1
+				fail("StyleQuery filters are not allowed")
+			elseif ch == "[" then
+				i += 1; ws()
+				local attr = peek() == "$"
+				if attr then i += 1 end
+				local key = ident(if attr then "an attribute name" else "a property name")
+				ws()
+				local op
+				local o = peek()
+				if o == "<" or o == ">" then
+					if peek(1) == "=" then op = o .. "="; i += 2 else op = o; i += 1 end
+				elseif o == "=" then
+					op = "="; i += 1
+				elseif not attr then
+					fail("comparison operator expected after property name")
+				end
+				local val
+				if op then
+					ws()
+					if peek() == '"' then
+						i += 1
+						val = str()
+					else
+						val = token(if attr then "an attribute value" else "a property value")
+					end
+				end
+				ws()
+				if peek() ~= "]" then fail("Expected ']' to complete a property filter") end
+				i += 1
+				if attr then
+					table.insert(c, { k = if op then "attr" else "has_attr", key = key, op = op, v = val })
+				elseif key == "ClassName" and op == "=" then
+					table.insert(c, { k = "class_is", v = val })
+				else
+					table.insert(c, { k = "prop", key = key, op = op, v = val })
+				end
+			elseif ch == ":" and peek(1) ~= ":" then
+				i += 1
+				local name = ident("a pseudo-class name")
+				if name == "not" or name == "has" then
+					ws()
+					if peek() ~= "(" then fail("'(' expected after '" .. name .. "'") end
+					i += 1
+					local inner = list(name == "has")
+					ws()
+					if peek() ~= ")" then fail("Expected ')' to complete a '" .. name .. "' filter") end
+					i += 1
+					table.insert(c, { k = name, v = inner })
+				elseif name == "in-radius" then
+					ws()
+					if peek() ~= "(" then fail("'(' expected after 'in-radius'") end
+					i += 1; ws()
+					local rtext = token("a radius")
+					ws()
+					if peek() ~= "," then
+						fail("':in-radius' requires a comma after the radius, e.g. :in-radius(20, .SafeZone)")
+					end
+					i += 1
+					local inner = list(true)
+					local r = tonumber(rtext)
+					if r == nil then fail("Invalid number '" .. rtext .. "'") end
+					if r < 0 then fail("':in-radius' radius must be non-negative, got '" .. rtext .. "'") end
+					ws()
+					if peek() ~= ")" then fail("Expected ')' to complete an 'in-radius' filter") end
+					i += 1
+					table.insert(c, { k = "radius", r = r, v = inner })
+				else
+					fail("Pseudo-class '" .. name .. "' filter is not supported")
+				end
+			elseif string.match(ch, "^[%w_%-]$") then
+				table.insert(c, { k = "class", v = ident("a class name") })
+			else
+				break
 			end
-			local c, j = parse_compound(s, i)
-			if not c then return nil end
+			ws()
+		end
+		if #c == 0 then fail("Expected at least one filter") end
+		return c
+	end
+	local function complex(lead)
+		ws()
+		if peek() == ">" and not lead and not at_end() then fail("Selector cannot start with a combinator here") end
+		local steps = {}
+		while not at_end() do
+			local comb
+			if peek() == ">" then
+				if peek(1) == ">" then comb = ">>"; i += 2 else comb = ">"; i += 1 end
+				ws()
+			elseif peek() == ":" and peek(1) == ":" then
+				fail("Pseudo-instance selectors are not allowed")
+			elseif #steps > 0 then
+				break
+			else
+				comb = ">>"
+			end
+			local c = compound()
 			c.comb = comb
 			table.insert(steps, c)
-			comb = " "
-			i = j
+			ws()
 		end
-		if #steps == 0 then return nil end
-		table.insert(alts, steps)
+		if #steps > QUERY_DEPTH_LIMIT then fail("Selector depth limit of " .. QUERY_DEPTH_LIMIT .. " reached") end
+		if #steps == 0 then fail("Expected at least one combinator or a filter") end
+		return steps
 	end
-	return alts
+	function list(lead)
+		local out = { complex(lead) }
+		ws()
+		while peek() == "," and not at_end() do
+			i += 1
+			table.insert(out, complex(lead))
+			ws()
+		end
+		return out
+	end
+	local top = list(true)
+	if not at_end() then fail("Unexpected trailing character: '" .. peek() .. "'") end
+	return top
 end
 
-local function matches(inst, c)
-	if c.class and not inst:IsA(c.class) then return false end
-	if c.name and inst.Name ~= c.name then return false end
-	for _, t in c.tags do
-		if not inst:HasTag(t) then return false end
+-- One value against a selector's text. Booleans compare with "true"/"false",
+-- numbers numerically, strings and enum items (by Name) for equality only
+-- [verified: matches Roblox; enum-by-Name is an estimate].
+local function q_compare(what, key, v, op, text)
+	local t = typeof(v)
+	if t == "number" then
+		local x = tonumber(text)
+		if x == nil then fail(`Cannot compare numerical {what} {key} to a value '{text}'`) end
+		if op == "=" then return v == x
+		elseif op == "<" then return v < x
+		elseif op == "<=" then return v <= x
+		elseif op == ">" then return v > x
+		else return v >= x end
 	end
-	for _, a in c.attrs do
-		local v
-		if string.sub(a.key, 1, 1) == "$" then
-			v = inst:GetAttribute(string.sub(a.key, 2))
-		else
-			local ok, pv = pcall(function() return inst[a.key] end)
-			v = if ok and typeof(pv) ~= "RBXScriptSignal" and type(pv) ~= "function" then pv else nil
-		end
-		if a.val == nil then
-			if v == nil or v == false then return false end
-		elseif tostring(v) ~= a.val and not (typeof(v) == "EnumItem" and v.Name == a.val) then
-			return false
-		end
+	local Kind = if what == "property" then "Property" else "Attribute"
+	local tname = if t == "boolean" then "bool" elseif t == "EnumItem" then "enum" else t
+	if t ~= "boolean" and t ~= "string" and not (t == "EnumItem" and what == "property") then
+		fail(`{Kind} {key} of type {t} is not supported for comparison`)
 	end
-	return true
+	if op ~= "=" then fail(`{Kind} {key} of type {tname} does not support ordered comparison`) end
+	if t == "boolean" then return text == (if v then "true" else "false") end
+	if t == "EnumItem" then return v.Name == text end
+	return v == text
 end
 
--- Does `inst` (under `root`) match the steps, last step first?
-local function match_steps(inst, steps, k, root)
-	local c = steps[k]
-	if not matches(inst, c) then return false end
-	if k == 1 then
-		if c.comb == ">" then return inst.Parent == root end
-		return true
-	end
-	if c.comb == ">" then
-		local p = inst.Parent
-		return p ~= nil and p ~= root and match_steps(p, steps, k - 1, root)
-	end
-	local p = inst.Parent
-	while p and p ~= root do
-		if match_steps(p, steps, k - 1, root) then return true end
-		p = p.Parent
+local function q_position(inst)
+	-- Where an instance is for :in-radius [estimate: parts by Position,
+	-- models by pivot, attachments by WorldPosition; others are nowhere].
+	if inst:IsA("BasePart") then return inst.Position end
+	if inst:IsA("Model") then return inst:GetPivot().Position end
+	if inst:IsA("Attachment") then return inst.WorldPosition end
+	return nil
+end
+
+local q_match_complex
+local function q_any(inst, sels, root, ctx)
+	for _, steps in sels do
+		if q_match_complex(inst, steps, root, ctx) then return true end
 	end
 	return false
 end
 
+local function q_filter(inst, f, root, ctx)
+	local k = f.k
+	if k == "class" then return inst:IsA(f.v)
+	elseif k == "class_is" then return inst.ClassName == f.v
+	elseif k == "tag" then return inst:HasTag(f.v)
+	elseif k == "name" then return inst.Name == f.v
+	elseif k == "has_attr" then return inst:GetAttribute(f.key) ~= nil
+	elseif k == "attr" then
+		local v = inst:GetAttribute(f.key)
+		if v == nil then return false end
+		return q_compare("attribute", f.key, v, f.op, f.v)
+	elseif k == "prop" then
+		if rs.member(inst.ClassName, f.key) ~= "Property" then return false end
+		local ok, v = pcall(function() return inst[f.key] end)
+		if not ok then return false end
+		return q_compare("property", f.key, v, f.op, f.v)
+	elseif k == "not" then return not q_any(inst, f.v, root, ctx)
+	elseif k == "has" then
+		for _, d in inst:GetDescendants() do
+			if q_any(d, f.v, inst, ctx) then return true end
+		end
+		return false
+	elseif k == "radius" then
+		local p = q_position(inst)
+		if not p then return false end
+		-- The inner list is evaluated once per query, over the whole query.
+		local near = ctx[f]
+		if not near then
+			near = {}
+			for _, d in ctx.root:GetDescendants() do
+				if q_any(d, f.v, ctx.root, ctx) then
+					local dp = q_position(d)
+					if dp then table.insert(near, dp) end
+				end
+			end
+			ctx[f] = near
+		end
+		for _, q in near do
+			if (q - p).Magnitude <= f.r then return true end
+		end
+		return false
+	end
+	return false
+end
+
+local function q_compound(inst, c, root, ctx)
+	-- (the array part only: `c.comb` is the step's combinator)
+	for _, f in ipairs(c) do
+		if not q_filter(inst, f, root, ctx) then return false end
+	end
+	return true
+end
+
+-- Does `inst` (a descendant of `root`) match `steps`, last step first?
+local function q_steps(inst, steps, k, root, ctx)
+	local c = steps[k]
+	if not q_compound(inst, c, root, ctx) then return false end
+	local p = inst.Parent
+	if k == 1 then
+		return c.comb == ">>" or p == root
+	end
+	if c.comb == ">" then
+		return p ~= nil and p ~= root and q_steps(p, steps, k - 1, root, ctx)
+	end
+	while p and p ~= root do
+		if q_steps(p, steps, k - 1, root, ctx) then return true end
+		p = p.Parent
+	end
+	return false
+end
+q_match_complex = function(inst, steps, root, ctx)
+	return q_steps(inst, steps, #steps, root, ctx)
+end
+
 function M.QueryDescendants(self, selector)
 	if type(selector) ~= "string" then fail("Argument 1 missing or nil") end
-	local alts = parse_selector(selector)
-	if not alts then fail("Expected at least one filter") end
+	local ok, sels = pcall(q_parse, selector)
+	if not ok then
+		-- The selector isn't in the error (Roblox's text has none); log it.
+		rs.diag(`QueryDescendants({string.format("%q", selector)}): {sels}`)
+		fail(sels)
+	end
+	local ctx = { root = self }
 	local out = {}
 	for _, d in self:GetDescendants() do
-		for _, steps in alts do
-			if match_steps(d, steps, #steps, self) then
-				table.insert(out, d)
-				break
-			end
-		end
+		if q_any(d, sels, self, ctx) then table.insert(out, d) end
 	end
 	return out
 end
 
 ---------------------------------------------------------------- RunService binds
--- BindToSimulation / BindToAnimation: run inside the physics step, between
+-- BindToSimulation / BindToAnimation.
+-- Classic places (no fixed simulation): run inside the physics step, between
 -- PreSimulation and PostSimulation (animation binds first, then simulation
--- binds, each by priority, lowest first), at a fixed StepFrequency; the
--- callback gets the step's nominal period (Hz30 → 1/30).
+-- binds, each by priority, lowest first), at most once a rendered frame; the
+-- callback gets the step's nominal period (Hz30 → 1/30). Studio 0.749 runs
+-- them there too, about once per rendered frame (measured in Studio 0.749).
+-- Fixed simulation (UseFixedSimulation, AuthorityMode Server): Play calls
+-- run_binds once per 60 Hz simulation frame and kind (Runtime::sim_binds).
 local HZ = { [0] = 60, [1] = 30, [2] = 15, [3] = 10, [4] = 5, [5] = 1 }
 local binds = { anim = {}, sim = {} }
 local bind_seq = 0
 local bind_hooked = false
+-- The last simulation frame run_binds ran (a binding made during or after
+-- it is due from the next one).
+local last_frame = -1
 
-local function run_binds(list, dt_frame)
+local function run_binds_classic(list, dt_frame)
 	-- Snapshot, so a bind that unbinds itself doesn't skip the next one.
 	for _, b in table.clone(list) do
 		if not b.conn.Connected then
@@ -387,15 +595,50 @@ local function sort_binds(list)
 end
 
 function M.on_sim_step(dt)
-	run_binds(binds.anim, dt)
-	run_binds(binds.sim, dt)
+	run_binds_classic(binds.anim, dt)
+	run_binds_classic(binds.sim, dt)
+end
+
+-- One simulation frame's callbacks of one kind ("anim" / "sim"): each whose
+-- StepFrequency period divides the frame number, lowest priority first; at
+-- equal priority the faster frequency first (Hz60 before Hz30 …) and, at the
+-- same frequency, the binding made later first (Studio 0.749: six
+-- frequencies bound Hz60 to Hz1 ran Hz60 to Hz1; two Hz60 bindings ran the
+-- second first; the two rules together are inferred from those runs), with
+-- deltaTime = period / 60. Each runs in its own thread like
+-- task.spawn: an error is reported like a script's and the binding stays
+-- (measured), a yield lets the others run, a Disconnect inside stops the next
+-- call (measured).
+function M.run_binds(kind, frame)
+	last_frame = frame
+	local list = binds[kind]
+	if #list == 0 then return end
+	local due = {}
+	for i = #list, 1, -1 do
+		local b = list[i]
+		if not b.conn.Connected then
+			table.remove(list, i)
+		elseif frame >= b.from and frame % b.every == 0 then
+			table.insert(due, b)
+		end
+	end
+	table.sort(due, function(x, y)
+		if x.priority ~= y.priority then return x.priority < y.priority end
+		if x.every ~= y.every then return x.every < y.every end
+		return x.seq > y.seq
+	end)
+	for _, b in due do
+		if b.conn.Connected then
+			task.spawn(b.fn, b.every / 60)
+		end
+	end
 end
 
 local function bind(self, kind, fname, fn, freq, priority)
 	if type(fn) ~= "function" then
 		fail(string.format("Unable to cast %s to Function", if fn == nil then "nil" elseif type(fn) == "number" then "double" else type(fn)))
 	end
-	local hz = 30
+	local hz, fv = 30, 1
 	if freq ~= nil then
 		local v
 		if typeof(freq) == "EnumItem" then
@@ -411,6 +654,7 @@ local function bind(self, kind, fname, fn, freq, priority)
 			fail("Unable to cast " .. typeof(freq) .. " to StepFrequency")
 		end
 		hz = HZ[v] or fail("Unable to cast double to StepFrequency")
+		fv = v
 	end
 	local p = 2000
 	if priority ~= nil then
@@ -426,7 +670,10 @@ local function bind(self, kind, fname, fn, freq, priority)
 	-- The returned connection is a real one (on a private signal): its
 	-- Disconnect / Connected are the bind's.
 	local conn = __rs_new_signal(self, "__svc_bind" .. bind_seq):Connect(fn)
-	local b = { fn = fn, hz = hz, priority = p, seq = bind_seq, acc = 1 / hz, conn = conn }
+	local b = {
+		fn = fn, hz = hz, priority = p, seq = bind_seq, acc = 1 / hz, conn = conn,
+		every = rs.sim_period(fv), from = last_frame + 1,
+	}
 	local list = binds[kind]
 	table.insert(list, b)
 	sort_binds(list)

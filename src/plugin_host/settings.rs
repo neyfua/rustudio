@@ -60,8 +60,13 @@ fn lock_settings_dir(dir: &std::path::Path, exclusive: bool) -> Result<Option<Fi
         .open(&lock_path)
         .map_err(|e| format!("{}: {e}", lock_path.display()))?;
     let res = if exclusive { file.lock() } else { file.lock_shared() };
-    res.map_err(|e| format!("{}: {e}", lock_path.display()))?;
-    Ok(Some(FileLockGuard(file)))
+    match res {
+        Ok(()) => Ok(Some(FileLockGuard(file))),
+        // Android (and some sandboxed/network filesystems) do not support
+        // `File::lock()`; in-process serialization is already guaranteed by `LOCK`.
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Ok(None),
+        Err(e) => Err(format!("{}: {e}", lock_path.display())),
+    }
 }
 
 pub fn data_root() -> PathBuf {

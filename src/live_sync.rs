@@ -189,7 +189,7 @@ pub fn plan(
     let mut props_seen = HashSet::new();
     for mark in marks {
         let Mark::Prop(r, name) = *mark else { continue };
-        if created.contains(&r) || !props_seen.insert((r, name)) || !in_place(doc, r) {
+        if created.contains(&r) || !in_place(doc, r) {
             continue;
         }
         let (Some(id), Some(inst)) = (model.server_id(r), doc.dom.get_by_ref(r)) else { continue };
@@ -200,30 +200,40 @@ pub fn plan(
         if name.as_str() == "CurrentCamera" && local_camera(doc, model).is_some_and(|c| doc.prop(r, "CurrentCamera") == Some(Variant::Ref(c))) {
             continue;
         }
-        // Not replicated (the server's schema has only TimeOfDay, its twin,
-        // which is marked with it): sending it would fail Lighting's edits.
-        if name.as_str() == "ClockTime" && inst.class.as_str() == "Lighting" {
-            continue;
-        }
-        if server_owned(inst.class.as_str(), name.as_str()) {
-            continue;
-        }
-        if name.as_str() == "Source" {
-            if let Some(Variant::String(text)) = doc.prop(r, "Source") {
-                out.ops.push(LiveOp::Source { id, text });
+        let class = inst.class.as_str();
+        let targets = canonical_live_props(class, name.as_str());
+        for target_name in targets {
+            let prop_ustr = rbx_dom_weak::ustr(target_name);
+            if !props_seen.insert((r, prop_ustr)) {
+                continue;
             }
-            continue;
-        }
-        let value = if name.as_str() == "Name" { Some(Variant::String(inst.name.clone())) } else { doc.prop(r, name.as_str()) };
-        match value.as_ref().and_then(|v| live_value(v, model)) {
-            Some(value) => out.ops.push(LiveOp::Property {
-                reference: r,
-                id,
-                class: inst.class.to_string(),
-                name: name.to_string(),
-                value,
-            }),
-            None => out.unsynced.push((r, format!("{}.{name}: Team Create cannot synchronize this value yet", path(doc, r)))),
+            if server_owned(class, target_name) {
+                continue;
+            }
+            if target_name == "Source" {
+                if let Some(Variant::String(text)) = doc.prop(r, "Source") {
+                    out.ops.push(LiveOp::Source { id, text });
+                }
+                continue;
+            }
+            let value = if target_name == "Name" {
+                Some(Variant::String(inst.name.clone()))
+            } else {
+                doc.prop(r, target_name)
+            };
+            match value.as_ref().and_then(|v| live_value(v, model)) {
+                Some(value) => out.ops.push(LiveOp::Property {
+                    reference: r,
+                    id,
+                    class: class.to_string(),
+                    name: target_name.to_string(),
+                    value,
+                }),
+                None => out.unsynced.push((
+                    r,
+                    format!("{}.{target_name}: Team Create cannot synchronize this value yet", path(doc, r)),
+                )),
+            }
         }
     }
     // Deepest first, so a child is never named after its server parent went.
@@ -273,27 +283,43 @@ fn in_place(doc: &Document, r: Ref) -> bool {
 /// wire form is left out and reported; the rest of the instance is created.
 fn create_props(doc: &Document, model: &LiveModel, r: Ref, skipped: &mut Vec<(Ref, String)>, deferred: &mut Vec<(Ref, String)>) -> Vec<(String, PropValue)> {
     let Some(inst) = doc.dom.get_by_ref(r) else { return Vec::new() };
+    let class = inst.class.as_str();
     let mut props = vec![("Name".to_string(), PropValue::String(inst.name.clone()))];
     let mut names: Vec<_> = inst.properties.iter().collect();
     names.sort_by_key(|(name, _)| name.as_str());
-    for (name, value) in names {
-        if server_owned(inst.class.as_str(), name.as_str()) {
-            continue;
-        }
-        let always = matches!(name.as_str(), "Source" | "ScriptGuid");
-        // The server's default is the constructor's (Studio's measured
-        // values where the reflection database is wrong: a Part's Smooth
-        // top, the database's default, has to be sent, or it is Studs).
-        if !always && rustudio_core::doc::class_default(inst.class.as_str(), name.as_str()).as_ref() == Some(value) {
-            continue;
-        }
-        if matches!(value, Variant::Ref(_)) {
-            deferred.push((r, name.to_string()));
-            continue;
-        }
-        match live_value(value, model) {
-            Some(value) => props.push((name.to_string(), value)),
-            None => skipped.push((r, format!("{}.{name}: its value has no Team Create form yet", path(doc, r)))),
+    let mut emitted: HashSet<rbx_dom_weak::Ustr> = HashSet::new();
+    for (name, raw_value) in names {
+        for target_name in canonical_live_props(class, name.as_str()) {
+            let target_ustr = rbx_dom_weak::ustr(target_name);
+            if !emitted.insert(target_ustr) {
+                continue;
+            }
+            if server_owned(class, target_name) {
+                continue;
+            }
+            let owned;
+            let value = if target_name == name.as_str() {
+                raw_value
+            } else {
+                let Some(v) = doc.prop(r, target_name) else { continue };
+                owned = v;
+                &owned
+            };
+            let always = matches!(target_name, "Source" | "ScriptGuid");
+            // The server's default is the constructor's (Studio's measured
+            // values where the reflection database is wrong: a Part's Smooth
+            // top, the database's default, has to be sent, or it is Studs).
+            if !always && rustudio_core::doc::class_default(class, target_name).as_ref() == Some(value) {
+                continue;
+            }
+            if matches!(value, Variant::Ref(_)) {
+                deferred.push((r, target_name.to_string()));
+                continue;
+            }
+            match live_value(value, model) {
+                Some(value) => props.push((target_name.to_string(), value)),
+                None => skipped.push((r, format!("{}.{target_name}: its value has no Team Create form yet", path(doc, r)))),
+            }
         }
     }
     props
@@ -348,6 +374,49 @@ pub fn renew_shared_script_guids(doc: &mut Document, model: &LiveModel, marks: &
     }
 }
 
+/// Maps a local/alias property name to the canonical replicated property name(s)
+/// the Team Create server schema accepts, so editing either side of a twin pair
+/// (even via a path that only marks the alias) always replicates once under the
+/// canonical name instead of being dropped or failing schema lookup.
+fn canonical_live_props<'a>(class: &str, name: &'a str) -> Vec<&'a str> {
+    match (class, name) {
+        ("Lighting", "ClockTime") => return vec!["TimeOfDay"],
+        ("ScreenGui", "IgnoreGuiInset") => return vec!["ScreenInsets"],
+        (c, "Enabled") if rustudio_core::doc::is_a(c, "BaseScript") => return vec!["Disabled"],
+        ("WeldConstraint", "Enabled") => return vec!["State"],
+        ("WeldConstraint", "Part0") => return vec!["Part0Internal"],
+        ("WeldConstraint", "Part1") => return vec!["Part1Internal"],
+        ("MaterialService", "Use2022Materials") => return vec!["Use2022MaterialsXml"],
+        (c, "BrickColor") if rustudio_core::doc::is_a(c, "BasePart") => return vec!["Color"],
+        ("BodyColors", "HeadColor") => return vec!["HeadColor3"],
+        ("BodyColors", "LeftArmColor") => return vec!["LeftArmColor3"],
+        ("BodyColors", "LeftLegColor") => return vec!["LeftLegColor3"],
+        ("BodyColors", "RightArmColor") => return vec!["RightArmColor3"],
+        ("BodyColors", "RightLegColor") => return vec!["RightLegColor3"],
+        ("BodyColors", "TorsoColor") => return vec!["TorsoColor3"],
+        ("Humanoid", "Health") => return vec!["Health_XML"],
+        ("TrussPart", "style") => return vec!["Style"],
+        ("Model", "WorldPivot") => return vec!["WorldPivotData"],
+        ("UICorner", "CornerRadius") => {
+            return vec!["TopLeftRadius", "TopRightRadius", "BottomLeftRadius", "BottomRightRadius"];
+        }
+        _ => {}
+    }
+    if class != "CharacterMesh" {
+        if let Some(twin) = rustudio_core::doc::content_twin(name) {
+            let db = rustudio_core::doc::db();
+            let has_twin = db
+                .classes
+                .get(class)
+                .is_some_and(|c| db.superclasses_iter(c).any(|s| s.properties.contains_key(twin)));
+            if has_twin {
+                return vec![twin];
+            }
+        }
+    }
+    vec![name]
+}
+
 /// State the server streams to clients and never takes back, or local/runtime
 /// state the server never replicates: an instance copied from the live
 /// DataModel keeps it, and sending it in a NewObject reset a test place's
@@ -385,7 +454,7 @@ pub fn server_owned(class: &str, name: &str) -> bool {
     {
         return true;
     }
-    let has_wire_alias = rustudio_net::writer::wire_name(name) != name;
+    let has_wire_alias = rustudio_net::writer::wire_name_for(class, name) != name;
     let db = rustudio_core::doc::db();
     if let Some(cls) = db.classes.get(class) {
         if let Some(p) = db.superclasses_iter(cls).find_map(|c| c.properties.get(name)) {
@@ -1033,6 +1102,153 @@ mod studio_parity_tests {
             _ => None,
         }).unwrap();
         assert!(!wrap_op.iter().any(|(n, _)| n == "HSRContent"));
+    }
+
+    #[test]
+    fn lighting_clock_time_edits_replicate_time_of_day_once() {
+        let mut doc = Document::new_place();
+        let lighting = doc.find_child(doc.dom.root_ref(), "Lighting").unwrap();
+        // Simulate Team Create join: Lighting holds only TimeOfDay.
+        if let Some(inst) = doc.dom.get_by_ref_mut(lighting) {
+            inst.properties.remove(&rbx_dom_weak::ustr("ClockTime"));
+            inst.properties.insert(rbx_dom_weak::ustr("TimeOfDay"), Variant::String("07:36:00".into()));
+        }
+        let mut model = LiveModel::new();
+        model.bind_local(1, doc.dom.root_ref());
+        model.bind_local(2, lighting);
+
+        // Slider drag path (`set_prop_live`).
+        let _ = doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
+        doc.set_prop_live(lighting, rbx_dom_weak::ustr("ClockTime"), Variant::Float32(9.0));
+        let rustudio_core::doc::Marks::Some(marks) = doc.marks_for(rustudio_core::doc::Reader::TeamCreate) else { panic!() };
+        let mut next = 100u64;
+        let p = plan(&doc, &mut model, &marks, &mut || { next += 1; Ok(next) });
+        assert!(p.unsynced.is_empty(), "{:?}", p.unsynced);
+        let props: Vec<_> = p.ops.iter().filter_map(|o| match o {
+            LiveOp::Property { class, name, value, .. } => Some((class.as_str(), name.as_str(), value.clone())),
+            _ => None,
+        }).collect();
+        assert_eq!(props, vec![("Lighting", "TimeOfDay", PropValue::String("09:00:00".into()))]);
+
+        // Even a bare ClockTime mark translates to TimeOfDay without sending ClockTime.
+        let p2 = plan(&doc, &mut model, &[Mark::Prop(lighting, rbx_dom_weak::ustr("ClockTime"))], &mut || { next += 1; Ok(next) });
+        assert!(p2.unsynced.is_empty(), "{:?}", p2.unsynced);
+        let props2: Vec<_> = p2.ops.iter().filter_map(|o| match o {
+            LiveOp::Property { class, name, value, .. } => Some((class.as_str(), name.as_str(), value.clone())),
+            _ => None,
+        }).collect();
+        assert_eq!(props2, vec![("Lighting", "TimeOfDay", PropValue::String("09:00:00".into()))]);
+    }
+
+    #[test]
+    fn twin_and_wire_aliased_properties_replicate_canonically() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rbx_types::{BrickColor, ContentId, Enum, UDim};
+
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let lighting = doc.find_child(doc.dom.root_ref(), "Lighting").unwrap();
+
+        let part = doc.insert(ws, InstanceBuilder::new("Part").with_name("P"));
+        let script = doc.insert(ws, InstanceBuilder::new("Script").with_name("S"));
+        let fire = doc.insert(part, InstanceBuilder::new("Fire").with_name("F"));
+        let smoke = doc.insert(part, InstanceBuilder::new("Smoke").with_name("Sm"));
+        let model_inst = doc.insert(ws, InstanceBuilder::new("Model").with_name("M"));
+        let hum = doc.insert(model_inst, InstanceBuilder::new("Humanoid").with_name("H"));
+        let truss = doc.insert(ws, InstanceBuilder::new("TrussPart").with_name("T"));
+        let bc = doc.insert(model_inst, InstanceBuilder::new("BodyColors").with_name("BC"));
+        let sg = doc.insert(ws, InstanceBuilder::new("ScreenGui").with_name("SG"));
+        let corner = doc.insert(sg, InstanceBuilder::new("UICorner").with_name("UC"));
+        let sky = doc.insert(lighting, InstanceBuilder::new("Sky").with_name("Sky"));
+        let decal = doc.insert(part, InstanceBuilder::new("Decal").with_name("D"));
+        let weld = doc.insert(part, InstanceBuilder::new("WeldConstraint").with_name("W"));
+
+        let mut model = LiveModel::new();
+        for (i, r) in [
+            doc.dom.root_ref(), ws, lighting, part, script, fire, smoke, model_inst, hum, truss, bc, sg, corner, sky, decal, weld,
+        ].into_iter().enumerate() {
+            model.bind_local((i + 1) as u64, r);
+        }
+
+        let _ = doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
+
+        doc.set_prop_live(part, rbx_dom_weak::ustr("BrickColor"), Variant::BrickColor(BrickColor::BrightRed));
+        doc.set_prop_live(script, rbx_dom_weak::ustr("Enabled"), Variant::Bool(false));
+        doc.set_prop_live(fire, rbx_dom_weak::ustr("Heat"), Variant::Float32(15.0));
+        doc.set_prop_live(fire, rbx_dom_weak::ustr("Size"), Variant::Float32(10.0));
+        doc.set_prop_live(smoke, rbx_dom_weak::ustr("Opacity"), Variant::Float32(0.8));
+        doc.set_prop_live(smoke, rbx_dom_weak::ustr("RiseVelocity"), Variant::Float32(4.0));
+        doc.set_prop_live(smoke, rbx_dom_weak::ustr("Size"), Variant::Float32(3.0));
+        doc.set_prop_live(model_inst, rbx_dom_weak::ustr("Scale"), Variant::Float32(2.0));
+        doc.set_prop_live(hum, rbx_dom_weak::ustr("Health"), Variant::Float32(55.0));
+        doc.set_prop_live(truss, rbx_dom_weak::ustr("Style"), Variant::Enum(Enum::from_u32(1)));
+        doc.set_prop_live(bc, rbx_dom_weak::ustr("HeadColor"), Variant::BrickColor(BrickColor::BrightBlue));
+        doc.set_prop_live(sg, rbx_dom_weak::ustr("IgnoreGuiInset"), Variant::Bool(true));
+        doc.set_prop_live(corner, rbx_dom_weak::ustr("CornerRadius"), Variant::UDim(UDim::new(0.0, 12)));
+        doc.set_prop_live(sky, rbx_dom_weak::ustr("SkyboxBk"), Variant::ContentId(ContentId::from("rbxassetid://999")));
+        doc.set_prop_live(decal, rbx_dom_weak::ustr("Texture"), Variant::ContentId(ContentId::from("rbxassetid://888")));
+        doc.set_prop_live(weld, rbx_dom_weak::ustr("Enabled"), Variant::Bool(false));
+
+        let rustudio_core::doc::Marks::Some(marks) = doc.marks_for(rustudio_core::doc::Reader::TeamCreate) else { panic!() };
+        let mut next = 100u64;
+        let p = plan(&doc, &mut model, &marks, &mut || { next += 1; Ok(next) });
+        assert!(p.unsynced.is_empty(), "{:?}", p.unsynced);
+
+        let sent: Vec<(&str, &str)> = p.ops.iter().filter_map(|o| match o {
+            LiveOp::Property { class, name, .. } => Some((class.as_str(), name.as_str())),
+            _ => None,
+        }).collect();
+
+        for want in [
+            ("Part", "Color"),
+            ("Script", "Disabled"),
+            ("Fire", "Heat"),
+            ("Fire", "Size"),
+            ("Smoke", "Opacity"),
+            ("Smoke", "RiseVelocity"),
+            ("Smoke", "Size"),
+            ("Model", "Scale"),
+            ("Humanoid", "Health_XML"),
+            ("TrussPart", "Style"),
+            ("BodyColors", "HeadColor3"),
+            ("ScreenGui", "ScreenInsets"),
+            ("UICorner", "TopLeftRadius"),
+            ("UICorner", "TopRightRadius"),
+            ("UICorner", "BottomLeftRadius"),
+            ("UICorner", "BottomRightRadius"),
+            ("Sky", "SkyboxBackContent"),
+            ("Decal", "TextureContent"),
+            ("WeldConstraint", "State"),
+        ] {
+            assert_eq!(
+                sent.iter().filter(|&&x| x == want).count(),
+                1,
+                "expected {want:?} sent once; got {sent:?}"
+            );
+        }
+        // None of the non-replicated legacy aliases should be sent directly.
+        for forbidden in [
+            ("Part", "BrickColor"),
+            ("Script", "Enabled"),
+            ("BodyColors", "HeadColor"),
+            ("ScreenGui", "IgnoreGuiInset"),
+            ("UICorner", "CornerRadius"),
+            ("Sky", "SkyboxBk"),
+            ("Decal", "Texture"),
+            ("WeldConstraint", "Enabled"),
+        ] {
+            assert!(!sent.contains(&forbidden), "should not send non-replicated {forbidden:?}; got {sent:?}");
+        }
+        // Verify class-aware wire names for Fire/Smoke/Model/TrussPart/Humanoid.
+        assert_eq!(rustudio_net::writer::wire_name_for("Fire", "Heat"), "heat_xml");
+        assert_eq!(rustudio_net::writer::wire_name_for("Fire", "Size"), "size_xml");
+        assert_eq!(rustudio_net::writer::wire_name_for("Part", "Size"), "size");
+        assert_eq!(rustudio_net::writer::wire_name_for("Smoke", "Opacity"), "opacity_xml");
+        assert_eq!(rustudio_net::writer::wire_name_for("Smoke", "RiseVelocity"), "riseVelocity_xml");
+        assert_eq!(rustudio_net::writer::wire_name_for("Smoke", "Size"), "size_xml");
+        assert_eq!(rustudio_net::writer::wire_name_for("Model", "Scale"), "ScaleFactor");
+        assert_eq!(rustudio_net::writer::wire_name_for("TrussPart", "Style"), "style");
+        assert_eq!(rustudio_net::writer::wire_name_for("Humanoid", "Health"), "Health_XML");
     }
 
     #[test]

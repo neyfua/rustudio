@@ -13,16 +13,17 @@ targets:
     sources:
       - path: Sources
       - path: Assets.xcassets
+      - path: LaunchScreen.storyboard
       - path: resources/api-dump.json
         buildPhase: resources
       - path: resources/plugins
         type: folder
         buildPhase: resources
         optional: true
-    info:
-      path: Info.plist
     settings:
       base:
+        INFOPLIST_FILE: Info.plist
+        GENERATE_INFOPLIST_FILE: NO
         PRODUCT_NAME: Rustudio
         PRODUCT_BUNDLE_IDENTIFIER: io.github.rippelz.rustudio
         SWIFT_VERSION: "5.0"
@@ -48,6 +49,7 @@ targets:
       - sdk: CoreFoundation.framework
       - sdk: CoreGraphics.framework
       - sdk: CoreHaptics.framework
+      - sdk: CoreText.framework
       - sdk: Foundation.framework
       - sdk: IOSurface.framework
       - sdk: Metal.framework

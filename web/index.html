@@ -32,6 +32,9 @@
       // detect when the user dismisses the OS keyboard (e.g. iOS Done ✓) so egui
       // surrenders focus and future scroll-releases don't re-open the keyboard.
       let inputBlurredFlag = false;
+      let textAgentEl = null;
+      window.__rswTextRects = [];
+      window.__rswDoubleTapTextRects = [];
       window.__rswTakeInputBlurred = () => {
         const v = inputBlurredFlag;
         inputBlurredFlag = false;
@@ -39,6 +42,9 @@
       };
       const patchTextAgent = (el) => {
         if (!el || el.tagName !== "INPUT") return;
+        if (el.parentNode === cv.parentNode || el.style.width === "1px") {
+          textAgentEl = el;
+        }
         el.setAttribute("autocorrect", "off");
         el.setAttribute("autocomplete", "off");
         el.setAttribute("autocapitalize", "off");
@@ -182,6 +188,79 @@
             }
           }
         }).observe(document.body, { childList: true, subtree: true });
+      }
+      // On touch browsers (especially iOS/iPadOS Safari), focusing eframe's hidden
+      // text_agent inside requestAnimationFrame does NOT open the virtual keyboard
+      // unless text_agent is focused synchronously during a `touchend` user gesture.
+      // Rust publishes canvas-relative CSS rects for unobscured Roblox TextBoxes
+      // (single-tap) and Edit-mode TextLabels/TextButtons (double-tap) so tapping
+      // them focuses text_agent synchronously before eframe's bubble `touchend` runs.
+      const isTouchBrowser = ("ontouchstart" in window) || (navigator.maxTouchPoints > 0);
+      if (isTouchBrowser) {
+        const touchStarts = new Map();
+        let lastTapAt = 0;
+        let lastTapX = 0;
+        let lastTapY = 0;
+        const hitsAnyRect = (arr, x, y) => {
+          if (!Array.isArray(arr) || arr.length < 4) return false;
+          for (let i = 0; i + 3 < arr.length; i += 4) {
+            if (x >= arr[i] && x <= arr[i + 2] && y >= arr[i + 1] && y <= arr[i + 3]) {
+              return true;
+            }
+          }
+          return false;
+        };
+        document.addEventListener("touchstart", (e) => {
+          if (!e.touches || e.touches.length <= 1) touchStarts.clear();
+          const changed = e.changedTouches;
+          if (!changed) return;
+          for (let i = 0; i < changed.length; i++) {
+            const t = changed[i];
+            touchStarts.set(t.identifier, [t.clientX, t.clientY]);
+          }
+        }, { capture: true, passive: true });
+        document.addEventListener("touchcancel", (e) => {
+          const changed = e.changedTouches;
+          if (!changed) return;
+          for (let i = 0; i < changed.length; i++) {
+            touchStarts.delete(changed[i].identifier);
+          }
+        }, { capture: true, passive: true });
+        document.addEventListener("touchend", (e) => {
+          const changed = e.changedTouches;
+          if (!changed || changed.length === 0) return;
+          const t = changed[0];
+          const start = touchStarts.get(t.identifier);
+          touchStarts.delete(t.identifier);
+          if (e.touches && e.touches.length > 0) return;
+          if (start && Math.hypot(t.clientX - start[0], t.clientY - start[1]) > 18) return;
+          if (!textAgentEl || !textAgentEl.isConnected) return;
+          const cr = cv.getBoundingClientRect();
+          if (cr.width <= 0 || cr.height <= 0) return;
+          const x = t.clientX - cr.left;
+          const y = t.clientY - cr.top;
+          if (x < 0 || y < 0 || x > cr.width || y > cr.height) return;
+          const now = performance.now();
+          const isDbl = (now - lastTapAt) < 450 && Math.hypot(x - lastTapX, y - lastTapY) < 36;
+          lastTapAt = now;
+          lastTapX = x;
+          lastTapY = y;
+          const hit = hitsAnyRect(window.__rswTextRects, x, y) || (isDbl && hitsAnyRect(window.__rswDoubleTapTextRects, x, y));
+          if (hit && document.activeElement !== textAgentEl) {
+            try {
+              const cx = Math.max(0, Math.min(cr.width, x));
+              const cy = Math.max(0, Math.min(cr.height, y));
+              textAgentEl.style.left = `${cv.offsetLeft + cx}px`;
+              textAgentEl.style.top = `${cv.offsetTop + cy}px`;
+            } catch {}
+            inputBlurredFlag = false;
+            try {
+              textAgentEl.focus({ preventScroll: true });
+            } catch {
+              try { textAgentEl.focus(); } catch {}
+            }
+          }
+        }, { capture: true, passive: true });
       }
       const sync = () => {
         const vv = window.visualViewport;
@@ -980,6 +1059,41 @@
       };
     }
 
+    // Cached WebGL2 renderer probe (shared by boot diagnostics, Xbox SraKmd
+    // detection, DPR capping, and Rust's backend selection without leaking
+    // multiple temporary WebGL2 contexts).
+    (() => {
+      let cached = null;
+      window.__rswWebGlRenderer = () => {
+        if (cached !== null) return cached;
+        cached = "none";
+        try {
+          const c = document.createElement("canvas");
+          const gl = c.getContext("webgl2");
+          if (gl) {
+            const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+            cached = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : "webgl2";
+            const lose = gl.getExtension("WEBGL_lose_context");
+            if (lose) lose.loseContext();
+          }
+        } catch {}
+        return cached;
+      };
+      window.__rswIsXbox = () =>
+        /SraKmd/i.test(window.__rswWebGlRenderer()) || /Xbox/i.test(navigator.userAgent || "");
+      // Mobile SoC GPUs (e.g. Android tablets sending a Desktop `X11; Linux` UA).
+      // Exclude Windows / D3D11/D3D12 so Snapdragon X Windows laptops stay desktop.
+      window.__rswIsMobileGpu = () => {
+        const r = window.__rswWebGlRenderer();
+        if (!r || r === "none" || r === "webgl2") return false;
+        if (/Mali|PowerVR|Immortalis|Xclipse|Maleoon/i.test(r)) return true;
+        if (/Adreno/i.test(r) && !/Direct3D|D3D11|D3D12/i.test(r) && !/Windows/i.test(navigator.userAgent || "")) {
+          return true;
+        }
+        return false;
+      };
+    })();
+
     // Opt-in remote debug logger (UI-activated & persisted in localStorage `rsw.debug`,
     // or immediately activated/overridden via `?debug=1` / `?debug=<tag>`):
     // Lightweight, zero-GPU-stall log relay to `POST ./__debug_log` plus a
@@ -1074,9 +1188,10 @@
       const sendBatch = (batch, useBeacon) => {
         if (!batch || !remoteOk) return false;
         try {
-          if (useBeacon && navigator.sendBeacon) {
-            return navigator.sendBeacon("./__debug_log", batch);
-          } else if (rawFetch) {
+          if (useBeacon && navigator.sendBeacon && navigator.sendBeacon("./__debug_log", batch)) {
+            return true;
+          }
+          if (rawFetch) {
             rawFetch("./__debug_log", { method: "POST", body: batch, keepalive: true })
               .then((r) => { if (r.status === 404 || r.status === 405) remoteOk = false; })
               .catch(() => {});
@@ -1105,7 +1220,7 @@
           totalSent++;
           pending.push(line);
           if (urgent || pending.length >= 12) {
-            flush(false);
+            flush(Boolean(urgent));
           } else if (!flushTimer) {
             flushTimer = setTimeout(() => flush(false), 1500);
           }
@@ -1118,18 +1233,12 @@
         bootedSid = sid;
         const wasmLink = document.querySelector('link[rel="preload"][as="fetch"]');
         const buildName = wasmLink ? (wasmLink.getAttribute("href") || "").split("/").pop() : "unknown";
-        let glInfo = "none";
-        try {
-          const c = document.createElement("canvas");
-          const gl = c.getContext("webgl2");
-          if (gl) {
-            const dbg = gl.getExtension("WEBGL_debug_renderer_info");
-            glInfo = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : "webgl2";
-          }
-        } catch {}
+        const glInfo = typeof window.__rswWebGlRenderer === "function" ? window.__rswWebGlRenderer() : "none";
+        const isXbox = typeof window.__rswIsXbox === "function" && window.__rswIsXbox();
+        const isMobGpu = typeof window.__rswIsMobileGpu === "function" && window.__rswIsMobileGpu();
         record(
           "boot",
-          `platform=web build=${buildName} gpu=${!!navigator.gpu} webgl2=${glInfo} sid=${sid} dpr=${window.devicePixelRatio} vp=${innerWidth}x${innerHeight} scr=${screen.width}x${screen.height} ua=${navigator.userAgent}`,
+          `platform=web build=${buildName} gpu=${!!navigator.gpu} webgl2=${glInfo} xbox=${isXbox} mobgpu=${isMobGpu} sid=${sid} dpr=${window.devicePixelRatio} vp=${innerWidth}x${innerHeight} scr=${screen.width}x${screen.height} ua=${navigator.userAgent}`,
           true
         );
       };
@@ -1146,6 +1255,7 @@
       let gpuBufBytes = 0, gpuBufCount = 0, gpuTexBytes = 0, gpuTexCount = 0;
       let lastMemSnap = { wasm: -1, buf: -1, tex: -1 };
       let memTimer = 0;
+      let fpsRafId = 0;
 
       const estimateTexBytes = (d) => {
         if (!d || !d.size) return 0;
@@ -1321,9 +1431,11 @@
                 if (!enabled) return orig.call(this, desc);
                 this.pushErrorScope("validation");
                 const res = orig.call(this, desc);
-                this.popErrorScope().then((err) => {
-                  if (err) logGpuErr(`${name}(${labelFn(desc)})`, err);
-                });
+                this.popErrorScope()
+                  .then((err) => {
+                    if (err) logGpuErr(`${name}(${labelFn(desc)})`, err);
+                  })
+                  .catch(() => {});
                 return res;
               };
             };
@@ -1404,7 +1516,9 @@
             if (enabled) {
               try {
                 const text = args.map(fmtArg).join(" ");
-                const urgent = lv === "error" || /panicked|BorrowMut|unreachable|Module terminated/i.test(text);
+                const urgent =
+                  lv === "error" ||
+                  /panicked|BorrowMut|unreachable|Module terminated|viewport_init|Opening place|New place from|Opened "|webglcontextlost/i.test(text);
                 record(lv, text, urgent);
               } catch {}
             }
@@ -1420,6 +1534,21 @@
         addListener(window, "unhandledrejection", (e) => {
           record("unhandledrejection", fmtArg(e.reason), true);
         });
+        const attachCanvasWebglListeners = () => {
+          const cv = document.getElementById("rustudio_canvas");
+          if (!cv || cv.__rswWebglLogged) return;
+          cv.__rswWebglLogged = true;
+          addListener(cv, "webglcontextlost", () => {
+            record("webgl", `webglcontextlost canvas=${cv.width}x${cv.height}`, true);
+          });
+          addListener(cv, "webglcontextrestored", () => {
+            record("webgl", `webglcontextrestored canvas=${cv.width}x${cv.height}`, true);
+          });
+        };
+        attachCanvasWebglListeners();
+        if (document.readyState === "loading") {
+          addListener(document, "DOMContentLoaded", attachCanvasWebglListeners);
+        }
 
         // Log non-move pointer/touch transitions and viewport resizes when debug
         // logging is active so iOS Safari tap/cancel/focus/hit-test issues show up clearly.
@@ -1466,6 +1595,72 @@
           memTimer = setInterval(() => logMem("tick", true), 10000);
         }
         logMem("on", true);
+
+        if (!fpsRafId && typeof requestAnimationFrame === "function") {
+          let prevTs = 0;
+          let winStart = 0;
+          let lastEmit = 0;
+          let emitCount = 0;
+          let frames = 0;
+          let sumMs = 0;
+          let maxMs = 0;
+          let jank = 0;
+          const resetFps = () => {
+            prevTs = 0;
+            winStart = 0;
+            frames = 0;
+            sumMs = 0;
+            maxMs = 0;
+            jank = 0;
+          };
+          addListener(document, "visibilitychange", () => {
+            if (document.visibilityState !== "visible") resetFps();
+          });
+          const tickFps = (ts) => {
+            if (!enabled) {
+              fpsRafId = 0;
+              return;
+            }
+            if (document.visibilityState === "visible") {
+              if (!winStart) {
+                winStart = ts;
+                prevTs = ts;
+              } else {
+                const dt = ts - prevTs;
+                prevTs = ts;
+                if (dt > 0 && dt < 5000) {
+                  frames += 1;
+                  sumMs += dt;
+                  if (dt > maxMs) maxMs = dt;
+                  if (dt > 50) jank += 1;
+                }
+                const elapsed = ts - winStart;
+                if (elapsed >= 5000 && frames > 0) {
+                  const shouldEmit =
+                    emitCount < 2 || maxMs >= 100 || !lastEmit || ts - lastEmit >= 10000;
+                  if (shouldEmit) {
+                    const fps = Math.round((frames * 1000) / elapsed);
+                    const avg = Math.round(sumMs / frames);
+                    const mx = Math.round(maxMs);
+                    const cv = document.getElementById("rustudio_canvas");
+                    const cvDim = cv ? `${cv.width}x${cv.height}` : "?";
+                    const dpr = Number(window.devicePixelRatio || 1).toFixed(2);
+                    record("perf", `fps=${fps} avg=${avg}ms max=${mx}ms jank=${jank} canvas=${cvDim} dpr=${dpr}`, false);
+                    lastEmit = ts;
+                    emitCount += 1;
+                  }
+                  winStart = ts;
+                  frames = 0;
+                  sumMs = 0;
+                  maxMs = 0;
+                  jank = 0;
+                }
+              }
+            }
+            fpsRafId = requestAnimationFrame(tickFps);
+          };
+          fpsRafId = requestAnimationFrame(tickFps);
+        }
 
         if (rawFetch) {
           prevFetchBeforeWrap = window.fetch;
@@ -1517,6 +1712,10 @@
         if (memTimer) {
           clearInterval(memTimer);
           memTimer = 0;
+        }
+        if (fpsRafId) {
+          cancelAnimationFrame(fpsRafId);
+          fpsRafId = 0;
         }
       };
 
@@ -1828,12 +2027,102 @@
         const headers = new Headers(resp.headers);
         headers.delete("content-encoding");
         headers.delete("content-length");
-        return new Response(stream, {
+        const wrapped = new Response(stream, {
           status: resp.status,
           statusText: resp.statusText,
           headers,
         });
+        try { wrapped.__rswUrl = url; } catch {}
+        return wrapped;
       };
+
+      const showBootLoadError = (err) => {
+        const overlay = document.getElementById("loading_overlay");
+        if (!overlay || overlay.querySelector(".error-box")) return;
+        const msg = err && (err.message || String(err)) || "Unknown error";
+        overlay.innerHTML =
+          '<div class="error-box">' +
+            '<h2>Failed to load Rustudio Web</h2>' +
+            '<p>The WebAssembly download was interrupted or failed. Check your connection and try again.</p>' +
+            '<pre></pre>' +
+            '<div class="error-actions">' +
+              '<a class="error-btn" href="#" id="rsw_reload_btn">Reload</a>' +
+            '</div>' +
+          '</div>';
+        const pre = overlay.querySelector("pre");
+        if (pre) pre.textContent = msg;
+        const btn = overlay.querySelector("#rsw_reload_btn");
+        if (btn) {
+          btn.addEventListener("click", (e) => {
+            e.preventDefault();
+            location.reload();
+          });
+        }
+      };
+
+      const resolveWasmUrl = (src) => {
+        if (src && typeof src === "object") {
+          if (typeof src.__rswUrl === "string" && src.__rswUrl) return src.__rswUrl;
+          if (typeof src.url === "string" && src.url) return src.url;
+        }
+        const link =
+          document.querySelector('link[rel="preload"][as="fetch"][type="application/wasm"]') ||
+          document.querySelector('link[rel="preload"][as="fetch"]');
+        return link ? link.getAttribute("href") : null;
+      };
+
+      if (typeof WebAssembly !== "undefined" && typeof WebAssembly.instantiateStreaming === "function") {
+        const prevInstStream = WebAssembly.instantiateStreaming;
+        WebAssembly.instantiateStreaming = async function (source, imports) {
+          try {
+            const res = await prevInstStream.call(this, source, imports);
+            window.__rswWasmReady = true;
+            return res;
+          } catch (err) {
+            let resolvedSource = null;
+            try { resolvedSource = await source; } catch {}
+            const wasmUrl = resolveWasmUrl(resolvedSource);
+            if (!wasmUrl) {
+              showBootLoadError(err);
+              throw err;
+            }
+            console.warn("WASM streaming failed; retrying direct fetch:", err);
+            const sub = document.querySelector("#loading_overlay .subtitle");
+            if (sub) sub.textContent = "Download interrupted — retrying WebAssembly…";
+            try {
+              const retryResp = await origFetch(wasmUrl, { cache: "no-cache" });
+              if (!retryResp.ok) {
+                throw new Error(`HTTP ${retryResp.status} fetching ${wasmUrl}`);
+              }
+              const res = await prevInstStream.call(this, retryResp, imports);
+              window.__rswWasmReady = true;
+              return res;
+            } catch (retryErr) {
+              console.error("WASM retry failed:", retryErr);
+              showBootLoadError(retryErr);
+              throw retryErr;
+            }
+          }
+        };
+      }
+
+      if (typeof WebAssembly !== "undefined" && typeof WebAssembly.instantiate === "function") {
+        const prevInst = WebAssembly.instantiate;
+        WebAssembly.instantiate = async function (...args) {
+          const res = await prevInst.apply(this, args);
+          window.__rswWasmReady = true;
+          return res;
+        };
+      }
+
+      window.addEventListener("unhandledrejection", (e) => {
+        if (!window.__rswWasmReady && document.getElementById("loading_overlay")) {
+          const msg = String((e && e.reason && (e.reason.message || e.reason)) || "");
+          if (/WebAssembly|ReadableStream|Failed to fetch|NetworkError|module/i.test(msg)) {
+            showBootLoadError(e.reason);
+          }
+        }
+      });
 
       // Re-render once #loading_overlay is removed so any background pill appears cleanly.
       const mo = new MutationObserver(() => {
@@ -1875,7 +2164,8 @@
     window.__rswBootPack = fetch("./studio-boot.pack.gz")
       .then((r) => (r.ok ? r.arrayBuffer() : null))
       .catch(() => null);
-    if ((!window.__rswIsMobile() || location.search.includes("core=1")) && !location.search.includes("nocore=1")) {
+    const isConstrainedBoot = window.__rswIsMobile() || window.__rswIsXbox() || window.__rswIsMobileGpu();
+    if ((!isConstrainedBoot || location.search.includes("core=1")) && !location.search.includes("nocore=1")) {
       window.__rswCorePatch = window.__rswBootPack.then((boot) =>
         boot
           ? fetch("./DataModelPatch.rbxm")
@@ -1956,8 +2246,10 @@
     }, { capture: true });
 
     // Cap backing surface dimensions so:
-    // 1. 3x mobile screens stay at <=1.5x / 1920px (preventing iOS Safari / Android Jetsam OOM), and
-    // 2. Any browser whose GPU limit is smaller than the physical viewport (e.g. Firefox / LibreWolf
+    // 1. 3x mobile screens stay at <=1.5x / 1920px (preventing iOS Safari / Android Jetsam OOM),
+    // 2. Xbox Edge (`SraKmd` SRA UWP sandbox) stays at <=1.0x / 1920px (2.25x less WebGL2 fill work),
+    // 3. `?dpr=<n>` overrides the backing DPR (0.5..4.0) for testing/low-end hardware, and
+    // 4. Any browser whose GPU limit is smaller than the physical viewport (e.g. Firefox / LibreWolf
     //    `privacy.resistFingerprinting` capping WebGL2 `MAX_TEXTURE_SIZE` to 2048px while spoofing
     //    `devicePixelRatio` to 2, or HiDPI desktop screens above 3840px) never exceeds wgpu's
     //    `Surface::configure` `max_texture_dimension_2d` limit.
@@ -1967,16 +2259,28 @@
         ? () => rawDprDesc.get.call(window) || 1
         : (() => { const v = window.devicePixelRatio || 1; return () => v; })();
       const isMob = window.__rswIsMobile();
-      let maxDim = isMob ? 1920 : 3840;
+      const isXbox = window.__rswIsXbox();
+      const isMobGpu = window.__rswIsMobileGpu();
+      const dprParam = new URLSearchParams(location.search).get("dpr");
+      const parsedDpr = dprParam !== null ? Number(dprParam) : NaN;
+      const dprOverride = Number.isFinite(parsedDpr) && parsedDpr > 0
+        ? Math.min(4.0, Math.max(0.5, parsedDpr))
+        : null;
+      let maxDim = (isMob || isXbox || isMobGpu) ? 1920 : 3840;
       window.__rswSetMaxSurfaceDim = (limit) => {
         const n = Number(limit);
         if (Number.isFinite(n) && n >= 256) {
           maxDim = Math.min(maxDim, Math.floor(n));
         }
       };
+      const calcBaseDpr = (raw) => {
+        if (dprOverride !== null) return dprOverride;
+        if (isXbox) return Math.min(raw, 1.0);
+        if (isMob || isMobGpu) return Math.min(raw, 1.5);
+        return raw;
+      };
       const calcDpr = () => {
-        const raw = getRawDpr();
-        const capped = isMob ? Math.min(raw, 1.5) : raw;
+        const capped = calcBaseDpr(getRawDpr());
         const css = window.__rswCanvasCss;
         const maxCss = Math.max(
           window.innerWidth || 0,
@@ -2005,13 +2309,12 @@
               const first = list[0];
               let w = first.inlineSize;
               let h = first.blockSize;
-              if (isMob) {
-                const raw = getRawDpr();
-                if (raw > 1.5) {
-                  const s = 1.5 / raw;
-                  w = Math.max(1, Math.floor(w * s));
-                  h = Math.max(1, Math.floor(h * s));
-                }
+              const raw = getRawDpr();
+              const targetDpr = calcBaseDpr(raw);
+              if (raw > 0 && Math.abs(targetDpr - raw) > 1e-4) {
+                const s = targetDpr / raw;
+                w = Math.max(1, Math.floor(w * s));
+                h = Math.max(1, Math.floor(h * s));
               }
               if (w > maxDim || h > maxDim) {
                 const s = maxDim / Math.max(w, h);
@@ -2499,6 +2802,32 @@
       word-break: break-word;
       font-size: 12px;
       margin: 8px 0 0;
+    }
+    .error-box .error-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 14px;
+    }
+    .error-box a.error-btn {
+      display: inline-block;
+      padding: 7px 14px;
+      border-radius: 6px;
+      background: #4e73ff;
+      color: #fff;
+      font-size: 13px;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .error-box a.error-btn:hover {
+      background: #6284ff;
+    }
+    .error-box a.error-btn.secondary {
+      background: rgba(255, 255, 255, 0.1);
+      color: #f6d4d6;
+    }
+    .error-box a.error-btn.secondary:hover {
+      background: rgba(255, 255, 255, 0.18);
     }
   </style>
 </head>

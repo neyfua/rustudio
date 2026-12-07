@@ -85,11 +85,27 @@ fn short_loc(loc: &str) -> String {
     }
 }
 
+/// Matches a multi-client tag prefix like `"[Player1] "` and returns the rest.
+fn strip_player_tag(t: &str) -> Option<&str> {
+    let after = t.strip_prefix("[Player")?;
+    let end = after.find("] ")?;
+    let digits = &after[..end];
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        Some(&after[end + 2..])
+    } else {
+        None
+    }
+}
+
 /// Extracts the full script DataModel path and optional 1-based line number
 /// from a stored Output log line (for clickable jump-to-script).
 pub fn parse_script_location(l: &LogLine) -> Option<(String, Option<u32>)> {
     let mut t = l.text.as_str();
-    if let Some(rest) = t.strip_prefix("[Server] ").or_else(|| t.strip_prefix("[Client] ")) {
+    if let Some(rest) = t
+        .strip_prefix("[Server] ")
+        .or_else(|| t.strip_prefix("[Client] "))
+        .or_else(|| strip_player_tag(t))
+    {
         t = rest;
     }
     if let Some(rest) = t.strip_prefix(STACK_MARK) {
@@ -133,6 +149,10 @@ pub fn parse(l: &LogLine) -> Shown<'_> {
         Context::Server
     } else if let Some(rest) = t.strip_prefix("[Client] ") {
         t = rest;
+        Context::Client
+    } else if strip_player_tag(t).is_some() {
+        // Keep "[Player1] " visible in multi-client Output while giving it the
+        // Client context bar and Client filter behavior.
         Context::Client
     } else {
         Context::None
@@ -2053,6 +2073,19 @@ mod tests {
         assert_eq!(
             v.copy(),
             "before - A:1\nDownloaded asset 10\nDownloaded asset 20\nafter",
+        );
+    }
+
+    #[test]
+    fn parses_multi_client_player_tags_as_client_context() {
+        let l = line(Level::Info, "[Player2] hi from p2  —  Players.Player2.PlayerScripts.Main:7");
+        let p = parse(&l);
+        assert!(p.context == Context::Client);
+        assert_eq!(p.message, "[Player2] hi from p2");
+        assert_eq!(p.source.as_deref(), Some("Main:7"));
+        assert_eq!(
+            parse_script_location(&l),
+            Some(("Players.Player2.PlayerScripts.Main".to_string(), Some(7)))
         );
     }
 }

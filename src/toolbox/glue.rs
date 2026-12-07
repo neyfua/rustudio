@@ -106,7 +106,7 @@ impl Editor {
         }
     }
 
-    fn world_boxes(&self) -> Vec<(Vec3, Vec3)> {
+    pub(crate) fn world_boxes(&self) -> Vec<(Vec3, Vec3)> {
         let Some(ws) = self.game.doc.workspace() else { return Vec::new() };
         insert_boxes(&self.game.doc, ws)
     }
@@ -236,6 +236,70 @@ impl Editor {
                 self.toolbox_insert_built(vec![(b, parent)], &label)
             }
             Prepared::Model { mut dom, .. } => {
+                // If a freshly uploaded model/texture previously failed while
+                // moderating, re-inserting it should retry those asset IDs
+                // immediately and keep retrying on a bounded backoff if Roblox
+                // hasn't finished moderating/propagating the texture yet.
+                let (retry_ids, retry_packs) = crate::asset_manager::api::extract_dom_asset_ids(&dom);
+                if !retry_ids.is_empty() || !retry_packs.is_empty() {
+                    let mut cleared = self.game.assets.retry_ids(&retry_ids);
+                    cleared |= self.game.textures.retry_ids(&retry_ids);
+                    for &pack in &retry_packs {
+                        cleared |= rustudio_render::matpack::retry_surface_appearance_pack(pack);
+                    }
+                    if cleared {
+                        self.game.asset_gen += 1;
+                    }
+                    self.schedule_inserted_asset_retries(retry_ids.clone(), retry_packs.clone());
+                }
+                // Best-effort: if an experience is open and this asset is one
+                // of the signed-in user's / group's or recently uploaded assets,
+                // grant the experience "Use" permission on the model and its
+                // child Mesh / Texture / TexturePack assets so textures load
+                // in live Roblox games too.
+                let open_universe = self
+                    .game
+                    .doc
+                    .cloud
+                    .as_ref()
+                    .map(|c| c.universe_id)
+                    .filter(|&u| u > 0)
+                    .or_else(|| self.live_team_create_ids().map(|(u, _)| u));
+                let likely_own = self.asset_manager.persist.recent_uploads.iter().any(|a| a.id == id)
+                    || (self.asset_manager.user_id != 0 && asset.creator.id == self.asset_manager.user_id)
+                    || asset.creator.kind == 2;
+                if let Some(uid) = open_universe.filter(|_| likely_own) {
+                    if let Some(sess) = self.asset_manager.session.as_ref().map(|s| s.downloader()) {
+                        let mut grant_ids = vec![id];
+                        for aid in &retry_ids {
+                            if !grant_ids.contains(aid) {
+                                grant_ids.push(*aid);
+                            }
+                        }
+                        let grant_packs = retry_packs.clone();
+                        #[cfg(not(target_arch = "wasm32"))]
+                        self.asset_manager.pool.spawn(move |_| {
+                            crate::asset_manager::api::grant_model_asset_permissions(
+                                &sess,
+                                uid,
+                                grant_ids,
+                                &grant_packs,
+                            );
+                            None
+                        });
+                        #[cfg(target_arch = "wasm32")]
+                        self.asset_manager.pool.spawn_web(move |_| async move {
+                            crate::asset_manager::api::grant_model_asset_permissions_async(
+                                &sess,
+                                uid,
+                                grant_ids,
+                                &grant_packs,
+                            )
+                            .await;
+                            None
+                        });
+                    }
+                }
                 let roots = dom.root().children().to_vec();
                 for r in &roots {
                     if let Some(i) = dom.get_by_ref_mut(*r) {
@@ -822,7 +886,7 @@ impl Editor {
             .is_none_or(|l| l == ui.layer_id() || l.order == egui::Order::Tooltip)
     }
 
-    fn toolbox_drop_target(&self, rect: egui::Rect, p: egui::Pos2) -> Target {
+    pub(crate) fn toolbox_drop_target(&self, rect: egui::Rect, p: egui::Pos2) -> Target {
         let ray = self.game.cam.ray(rect, p);
         let hit = self.ray_distance(&ray).filter(|t| *t <= 2048.0).map(|t| ray.origin + ray.dir * t);
         let part = self.pick(rect, p, true);
@@ -1007,7 +1071,12 @@ impl Editor {
                 .parts
                 .iter()
                 .filter(|sp| sp.draw.alpha > 0.02 && !made.contains(&sp.r))
-                .filter_map(|sp| ray.hit_obb(&sp.xf, sp.size).filter(|t| *t > 0.0).map(|t| (t, sp.r, sp.xf, sp.size)))
+                .filter_map(|sp| {
+                    self.ray_part(&ray, sp)
+                        .map(|(t, _)| t)
+                        .filter(|t| *t > 0.0)
+                        .map(|t| (t, sp.r, sp.xf, sp.size))
+                })
                 .min_by(|a, b| a.0.total_cmp(&b.0));
             if let Some((t, part, xf, size)) = hit {
                 if self.game.doc.exists(decal) {
@@ -1034,7 +1103,7 @@ impl Editor {
                 .parts
                 .iter()
                 .filter(|sp| sp.draw.alpha > 0.02 && !made.contains(&sp.r))
-                .filter_map(|sp| ray.hit_obb(&sp.xf, sp.size).filter(|t| *t > 0.0))
+                .filter_map(|sp| self.ray_part(&ray, sp).map(|(t, _)| t).filter(|t| *t > 0.0))
                 .min_by(f32::total_cmp)
                 .filter(|t| *t <= 2048.0);
             let to = match t {

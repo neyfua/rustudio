@@ -347,25 +347,26 @@ impl RunHarness {
         // Timed Luau (`--luau`), once Play runs.
         let t = self.now()?;
         if game.is_playing() {
-            let due: Vec<(bool, String)> = self.input
+            let due: Vec<(Option<usize>, String)> = self.input
                 .actions
                 .iter()
                 .filter_map(|(at, a)| match a {
-                    HarnessAction::Luau(server, code) if *at <= t => Some((*server, code.clone())),
+                    HarnessAction::Luau(true, code) if *at <= t => Some((None, code.clone())),
+                    HarnessAction::Luau(false, code) if *at <= t => Some((Some(1), code.clone())),
+                    HarnessAction::LuauClient(idx, code) if *at <= t => Some((Some(*idx), code.clone())),
                     _ => None,
                 })
                 .collect();
             if !due.is_empty() {
-                self.input
-                    .actions
-                    .retain(|(at, a)| !(matches!(a, HarnessAction::Luau(..)) && *at <= t));
-                for (server, code) in due {
-                    let side = if server {
-                        rustudio_engine::runtime::Side::Server
-                    } else {
-                        rustudio_engine::runtime::Side::Client
+                self.input.actions.retain(|(at, a)| {
+                    !(matches!(a, HarnessAction::Luau(..) | HarnessAction::LuauClient(..)) && *at <= t)
+                });
+                for (client_idx, code) in due {
+                    let res = match client_idx {
+                        None => game.run_luau(rustudio_engine::runtime::Side::Server, &code),
+                        Some(idx) => game.run_luau_client(idx.saturating_sub(1), &code),
                     };
-                    if let Some(e) = game.run_luau(side, &code) {
+                    if let Some(e) = res {
                         game.error(format!("--luau: {e}"));
                     }
                 }
@@ -547,6 +548,9 @@ impl RunHarness {
                     if let Some(profile) = game.worker_lua_profile(frames) {
                         report["gameplay_lua"] = profile;
                     }
+                    if let Some(api) = game.worker_api_profile(frames) {
+                        report["gameplay_api"] = api;
+                    }
                     if let Some(scripts) = rustudio_engine::script_profiler::bench_report() {
                         report["scripts"] = scripts;
                     }
@@ -629,6 +633,8 @@ pub enum HarnessAction {
     LeftButton(f32, f32, bool),
     /// `--luau server|client FILE@S`: run Luau on that side of Play.
     Luau(bool, String),
+    /// `--luau client:N FILE@S`: run Luau on a specific simulated client (1-based).
+    LuauClient(usize, String),
     /// `--action NAME@S`: a Studio menu action by id (`panel_output` closes
     /// or opens the Output panel, resizing the 3D view mid-run).
     UiAction(String),
@@ -686,6 +692,20 @@ pub fn parse_harness_key(spec: &str) -> Option<(egui::Key, egui::Modifiers)> {
 }
 
 impl HarnessAction {
+    /// Parses the target side of `--luau server|client[:N] FILE@S`.
+    pub fn parse_luau(side: &str, code: String) -> Result<HarnessAction, String> {
+        if let Some(rest) = side.strip_prefix("client:") {
+            match rest.parse::<usize>() {
+                Ok(n) if n >= 1 => Ok(HarnessAction::LuauClient(n, code)),
+                _ => Err(format!(
+                    "--luau: bad client index in {side:?} (expected client:N with N >= 1)"
+                )),
+            }
+        } else {
+            Ok(HarnessAction::Luau(side != "client", code))
+        }
+    }
+
     /// "X,Y@S" for clicks, "[MOD+]NAME@S" for a key tap, "[MOD+]NAME@S:HOLD" to hold
     /// it HOLD seconds.
     pub fn parse(s: &str, click: bool) -> Option<Vec<(f32, HarnessAction)>> {
@@ -870,13 +890,13 @@ impl HarnessInput {
                 i += 1;
                 continue;
             }
-            if matches!(self.actions[i].1, HarnessAction::Luau(..)) {
+            if matches!(self.actions[i].1, HarnessAction::Luau(..) | HarnessAction::LuauClient(..)) {
                 i += 1;
                 continue;
             }
             let (_, a) = self.actions.remove(i);
             match a {
-                HarnessAction::Luau(..) => {}
+                HarnessAction::Luau(..) | HarnessAction::LuauClient(..) => {}
                 HarnessAction::Click(x, y) => {
                     let p = if locked { held_at } else { vp.min + egui::vec2(x, y) * view_scale };
                     if !locked {

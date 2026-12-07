@@ -586,6 +586,11 @@ unsafe extern "C-unwind" fn namecall_fn(l: *mut ffi::lua_State) -> c_int {
                 return r;
             }
         }
+        if meta.name == "Vector3" && DT_FAST.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(r) = v3_method_fast(l, CStr::from_ptr(name).to_bytes(), n) {
+                return r;
+            }
+        }
         ffi::luaL_checkstack(l, 2, std::ptr::null());
         ffi::lua_pushstring(l, name);
         let found = upv_get(l, 1, n + 1) != ffi::LUA_TNIL;
@@ -837,6 +842,45 @@ unsafe fn cf_method_fast(l: *mut ffi::lua_State, name: &[u8], n: c_int) -> Optio
             _ => return None,
         };
         push_cframe(l, cf_out).then_some(1)
+    }
+}
+
+/// `v:Method(...)` for Vector3's methods (ltypes install_vector3), with the
+/// argument types and counts that implementation takes and its arithmetic;
+/// None for anything else (errors included).
+unsafe fn v3_method_fast(l: *mut ffi::lua_State, name: &[u8], n: c_int) -> Option<c_int> {
+    unsafe {
+        let a = vec_at(l, 1)?;
+        let vec_out = |v: glam::Vec3| {
+            ffi::lua_pushvector(l, v.x, v.y, v.z);
+            Some(1)
+        };
+        let num_out = |x: f32| {
+            ffi::lua_pushnumber(l, x as f64);
+            Some(1)
+        };
+        match (name, n) {
+            (b"Dot", 2) => num_out(a.dot(vec_at(l, 2)?)),
+            (b"Cross", 2) => vec_out(a.cross(vec_at(l, 2)?)),
+            (b"Lerp" | b"lerp", 3) => vec_out(a.lerp(vec_at(l, 2)?, num_at(l, 3)?)),
+            (b"Abs", 1) => vec_out(a.abs()),
+            (b"Floor", 1) => vec_out(a.floor()),
+            (b"Ceil", 1) => vec_out(a.ceil()),
+            (b"Sign", 1) => vec_out(a.map(|c| if c == 0.0 { 0.0 } else { c.signum() })),
+            (b"Min", 2) => vec_out(a.min(vec_at(l, 2)?)),
+            (b"Max", 2) => vec_out(a.max(vec_at(l, 2)?)),
+            (b"Angle", 2) => num_out(a.angle_between(vec_at(l, 2)?)),
+            (b"FuzzyEq", 2) => {
+                ffi::lua_pushboolean(l, ((a - vec_at(l, 2)?).abs().max_element() <= 1e-5) as c_int);
+                Some(1)
+            }
+            (b"FuzzyEq", 3) => {
+                let eps = num_at(l, 3)?;
+                ffi::lua_pushboolean(l, ((a - vec_at(l, 2)?).abs().max_element() <= eps) as c_int);
+                Some(1)
+            }
+            _ => None,
+        }
     }
 }
 

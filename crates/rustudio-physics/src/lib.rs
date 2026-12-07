@@ -11,6 +11,7 @@
 pub mod client_joints;
 pub mod collision;
 pub mod humanoid;
+pub mod ik;
 pub mod physics;
 pub mod physics_mesh;
 pub mod query_shapes;

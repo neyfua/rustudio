@@ -217,13 +217,25 @@ impl NarrowPhase {
                 // Any user modification can flip the contact-force-event config
                 // (`ActiveEvents`/threshold have no change flag), so flag its pairs for
                 // force-event membership reconciliation at the next graph maintenance.
-                if let Some(gid) = self.graph_indices.get(handle.0) {
-                    if InteractionGraph::<ColliderHandle, ContactPair>::is_graph_index_valid(
-                        gid.contact_graph_index,
-                    ) {
-                        for edge in self.contact_graph.graph.edges(gid.contact_graph_index) {
-                            self.force_event_flagged.push(edge.id().index() as u32);
+                // While the list is invalid the next maintenance rescans every edge, so
+                // nothing needs flagging.
+                if self.force_list_valid {
+                    if let Some(gid) = self.graph_indices.get(handle.0) {
+                        if InteractionGraph::<ColliderHandle, ContactPair>::is_graph_index_valid(
+                            gid.contact_graph_index,
+                        ) {
+                            for edge in self.contact_graph.graph.edges(gid.contact_graph_index) {
+                                self.force_event_flagged.push(edge.id().index() as u32);
+                            }
                         }
+                    }
+                    // More flags than two per edge: steps that only detect collisions
+                    // (`PhysicsWorld::detect_collisions`, an external solver) never run the
+                    // maintenance that consumes them, and the list grew by every moved
+                    // collider's pairs each step. Fall back to the full rescan instead.
+                    if self.force_event_flagged.len() > 2 * self.contact_graph.graph.edges.len() + 64 {
+                        self.force_event_flagged.clear();
+                        self.force_list_valid = false;
                     }
                 }
 

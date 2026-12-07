@@ -37,6 +37,7 @@ struct SurfaceState {
     resizing: bool,
     needs_reconfigure: bool,
     needs_recreate: bool,
+    painted_frames: u32,
 }
 
 /// Everything you need to paint egui with [`wgpu`] on [`winit`].
@@ -111,7 +112,7 @@ impl Painter {
     }
 
     fn configure_surface(
-        surface_state: &SurfaceState,
+        surface_state: &mut SurfaceState,
         render_state: &RenderState,
         config: &SurfaceConfig,
     ) {
@@ -134,7 +135,18 @@ impl Painter {
         let width = surface_state.width;
         let height = surface_state.height;
         // rustudio: Mailbox where the surface offers it, otherwise Fifo.
-        let present_mode = if present_mode == wgpu::PresentMode::Mailbox
+        // Secondary OS viewports (multi-window Server & Clients) prefer
+        // non-blocking Mailbox/Immediate so they never serialize VSync waits
+        // against the root window on the event-loop thread.
+        let present_mode = if !surface_state.is_root {
+            if surface_state.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+                wgpu::PresentMode::Mailbox
+            } else if surface_state.present_modes.contains(&wgpu::PresentMode::Immediate) {
+                wgpu::PresentMode::Immediate
+            } else {
+                present_mode
+            }
+        } else if present_mode == wgpu::PresentMode::Mailbox
             && !surface_state.present_modes.contains(&wgpu::PresentMode::Mailbox)
         {
             wgpu::PresentMode::Fifo
@@ -174,6 +186,7 @@ impl Painter {
         surface_state
             .surface
             .configure(&render_state.device, &surf_config);
+        surface_state.painted_frames = 0;
     }
 
     /// Drop the existing [`wgpu::Surface`] for `viewport_id` and create a fresh one for the
@@ -346,6 +359,7 @@ impl Painter {
                 resizing,
                 needs_reconfigure: false,
                 needs_recreate: false,
+                painted_frames: 0,
             },
         );
         let Some(width) = NonZeroU32::new(width) else {
@@ -532,6 +546,44 @@ impl Painter {
         window: &Arc<winit::window::Window>,
     ) -> f32 {
         profiling::function_scope!();
+        let skip_present = crate::prewarm::take_skip_viewport_present(viewport_id);
+        let capture = !capture_data.is_empty();
+        if skip_present
+            && !capture
+            && let Some(render_state) = self.render_state.as_mut()
+            && render_state.surface_config == self.config.surface
+            && self.surfaces.get(&viewport_id).is_some_and(|s| {
+                !s.is_root
+                    && !s.needs_recreate
+                    && !s.needs_reconfigure
+                    && s.painted_frames >= 2
+            })
+        {
+            let mut uploaded = false;
+            if !textures_delta.set.is_empty() || !textures_delta.free.is_empty() {
+                let mut renderer = render_state.renderer.write();
+                #[expect(clippy::iter_over_hash_type)]
+                for (id, image_deltas) in textures_delta.set.drain() {
+                    for image_delta in image_deltas {
+                        renderer.update_texture(
+                            &render_state.device,
+                            &render_state.queue,
+                            id,
+                            &image_delta,
+                        );
+                        uploaded = true;
+                    }
+                }
+                #[expect(clippy::iter_over_hash_type)]
+                for id in textures_delta.free.drain() {
+                    renderer.free_texture(&id);
+                }
+            }
+            if uploaded {
+                render_state.queue.submit([]);
+            }
+            return 0.0;
+        }
         crate::prewarm::before_paint();
 
         /// Guard to ensure that commands are always submitted to the renderer queue
@@ -556,7 +608,6 @@ impl Painter {
             }
         }
 
-        let capture = !capture_data.is_empty();
         let mut vsync_sec = 0.0;
 
         // If the previous frame produced `CurrentSurfaceTexture::Lost`, the action match
@@ -816,6 +867,7 @@ impl Painter {
             render_state.queue.present(output_frame);
             vsync_sec += start.elapsed().as_secs_f32();
         }
+        surface_state.painted_frames = surface_state.painted_frames.saturating_add(1);
 
         vsync_sec
     }

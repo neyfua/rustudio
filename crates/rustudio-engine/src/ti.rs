@@ -500,21 +500,26 @@ pub fn build_font_definitions(overrides: &FontPackOverrides) -> egui::FontDefini
         FontFamily::Name("addon-icon-filled".into()),
     );
 
-    // 3. Monospace bold falls back to monospace regular chain.
+    // 3. Symbols and scripts the faces lack (emoji, Arabic, CJK, Thai, ...):
+    //    the same shared fallback fonts as game fonts get. Monospace needs
+    //    them too — the Script Editor draws Thai (and every other script the
+    //    code font lacks) through this chain.
+    for (i, bytes) in crate::gui::fallback_fonts().iter().enumerate() {
+        let key = format!("rbx:fallback{i}");
+        defs.font_data
+            .insert(key.clone(), Arc::new(crate::gui::fallback_font_data(bytes)));
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            defs.families.entry(family).or_default().push(key.clone());
+        }
+    }
+
+    // 4. Monospace bold falls back to the full monospace regular chain
+    //    (including the script fallbacks above).
     let mono = defs.families[&FontFamily::Monospace].clone();
     defs.families
         .entry(FontFamily::Name("mono-bold".into()))
         .or_default()
         .extend(mono);
-
-    // 4. Symbols and scripts the faces lack (emoji, Arabic, CJK, ...):
-    //    the same shared fallback fonts as game fonts get.
-    for (i, bytes) in crate::gui::fallback_fonts().iter().enumerate() {
-        let key = format!("rbx:fallback{i}");
-        defs.font_data
-            .insert(key.clone(), Arc::new(crate::gui::fallback_font_data(bytes)));
-        defs.families.entry(FontFamily::Proportional).or_default().push(key);
-    }
 
     // 5. Bold and medium fall back to the full proportional chain (including fallbacks).
     let prop = defs.families[&FontFamily::Proportional].clone();
@@ -567,6 +572,34 @@ mod tests {
         let icon = &defs.families[&FontFamily::Name("addon-icon".into())];
         assert_eq!(icon[0], "addon-icon-ttf");
         assert_eq!(icon.last().map(String::as_str), Some("tabler"));
+    }
+
+    /// Thai in the Script Editor (Monospace) must reach Studio's Noto Sans Thai
+    /// fallback like every other UI family, instead of drawing the replacement
+    /// glyph for each character.
+    #[test]
+    fn monospace_falls_back_to_thai_script_font() {
+        if !rustudio_core::assets::content_dir()
+            .join("fonts/NotoSansThaiUI-Regular.ttf")
+            .is_file()
+        {
+            return; // no Studio content on this machine
+        }
+        let ctx = egui::Context::default();
+        ctx.set_fonts(build_font_definitions(&FontPackOverrides::default()));
+        // Bases, above/below vowels and tone marks, the way a Thai comment
+        // in a script arrives in one string.
+        let sample = "ภาษาไทย: น้ำฝนกำลังตกหนัก";
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            for family in [FontFamily::Monospace, FontFamily::Name("mono-bold".into())] {
+                let id = FontId::new(24.0, family.clone());
+                assert!(
+                    ui.ctx().fonts_mut(|f| f.has_glyphs(&id, sample)),
+                    "{family:?} cannot render {sample:?}"
+                );
+            }
+        });
+        output.textures_delta.clear();
     }
 
     #[test]

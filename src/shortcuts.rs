@@ -399,6 +399,7 @@ fn build_catalog() -> Vec<BuiltinAction> {
                     }
                     let (default_shortcut, alt_defaults, global, editor_action) = match *action {
                         "test" => ("F5", &[][..], true, false),
+                        "server_clients" => ("F7", &[][..], true, false),
                         "run" => ("F8", &[][..], true, false),
                         "stop" => ("Shift+F5", &[][..], true, false),
                         "command_palette" => ("F1", &["Ctrl+Shift+K"][..], true, false),

@@ -19,8 +19,13 @@ type Job = Box<dyn FnOnce() + Send>;
 static POOL: LazyLock<Mutex<mpsc::Sender<Job>>> = LazyLock::new(|| {
     let (tx, rx) = mpsc::channel::<Job>();
     let rx = Arc::new(Mutex::new(rx));
-    let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) / 2;
-    for i in 0..n.clamp(1, crate::mech::ASSET_WORK_THREADS) {
+    let n = if cfg!(any(target_os = "ios", target_os = "android")) {
+        1
+    } else {
+        (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) / 2)
+            .clamp(1, crate::mech::ASSET_WORK_THREADS)
+    };
+    for i in 0..n {
         let rx = rx.clone();
         let _ = std::thread::Builder::new().name(format!("asset-work-{i}")).spawn(move || loop {
             let job = rx.lock().ok().and_then(|r| r.recv().ok());
@@ -130,6 +135,11 @@ impl<T: Send + 'static> Jobs<T> {
 
     pub fn running(&self, key: &str) -> bool {
         self.running.contains_key(key)
+    }
+
+    /// A result is waiting to be taken.
+    pub fn finished(&self, key: &str) -> bool {
+        self.done.contains_key(key)
     }
 
     /// A finished result, taken.

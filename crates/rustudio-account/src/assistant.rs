@@ -631,7 +631,7 @@ impl RealtimeConnection {
                 "Realtime: SignalR handshake refused (HTTP {})",
                 r.status().as_u16()
             )),
-            _ => Error::new("Realtime: SignalR connection failed"),
+            other => Error::new(format!("Realtime: SignalR connection failed ({other})")),
         })?;
 
         let mut conn = Self {

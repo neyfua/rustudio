@@ -304,7 +304,9 @@ pub fn record_site(key: String) {
     SITES.with(|m| *m.borrow_mut().entry(key).or_insert(0) += 1);
 }
 
-fn write_sites(frames: usize) {
+/// Writes this thread's RUSTUDIO_API_SITES counts (the Play worker's at the
+/// bench's end, as the display thread's are).
+pub fn write_sites(frames: usize) {
     let Some(base) = std::env::var_os("RUSTUDIO_API_SITES") else { return };
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let mut v: Vec<(String, u64)> = SITES.with(|m| std::mem::take(&mut *m.borrow_mut())).into_iter().collect();
@@ -318,7 +320,8 @@ fn write_sites(frames: usize) {
     let _ = std::fs::write(format!("{}.{n}", base.to_string_lossy()), text);
 }
 
-fn take_api() -> Vec<(String, f64, u64)> {
+/// This thread's engine calls timed from Lua (slowest first), taken.
+pub fn take_api() -> Vec<(String, f64, u64)> {
     let mut v: Vec<(String, f64, u64)> = API.with(|m| std::mem::take(&mut *m.borrow_mut())).into_values().collect();
     v.sort_by(|a, b| b.1.total_cmp(&a.1));
     v
@@ -438,6 +441,19 @@ fn thread_cpu_ms() -> f64 {
     // (NaN: null in the report, "not supported on this platform")
     #[cfg(not(any(unix, windows)))]
     return f64::NAN;
+    0.0
+}
+
+/// CLOCK_MONOTONIC in seconds (perf's `-k CLOCK_MONOTONIC` timestamps).
+fn monotonic_s() -> f64 {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: a valid timespec out-pointer and a clock id the OS defines.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
+            return ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9;
+        }
+    }
     0.0
 }
 
@@ -590,8 +606,13 @@ impl Bench {
             let i = instructions();
             let mi = i.saturating_sub(self.instr_last) as f64 / 1e6;
             self.instr_last = i;
-            let mut keep: Vec<(&'static str, f64)> =
-                frame_sections.iter().filter(|e| e.1 > 0.0).map(|(n, t, _)| (*n, *t)).collect();
+            // (counts are not times: a frame's shadow ktris would outrank
+            // every section it spent time in)
+            let mut keep: Vec<(&'static str, f64)> = frame_sections
+                .iter()
+                .filter(|e| e.1 > 0.0 && !e.0.starts_with("count: "))
+                .map(|(n, t, _)| (*n, *t))
+                .collect();
             keep.sort_by(|a, b| b.1.total_cmp(&a.1));
             // (RUSTUDIO_BENCH_FRAME_SECTIONS=N keeps more per frame, to
             // take slow frames apart)
@@ -600,6 +621,14 @@ impl Bench {
                 std::env::var("RUSTUDIO_BENCH_FRAME_SECTIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
             }));
             self.per_frame.push((mi, ms, keep));
+            // (RUSTUDIO_BENCH_SLOW=MS prints each frame over MS with the
+            // CLOCK_MONOTONIC time it ended, to line `perf record -k
+            // CLOCK_MONOTONIC` samples up with the slow frames)
+            static SLOW: std::sync::LazyLock<Option<f32>> =
+                std::sync::LazyLock::new(|| std::env::var("RUSTUDIO_BENCH_SLOW").ok().and_then(|v| v.parse().ok()));
+            if SLOW.is_some_and(|slow| ms >= slow) {
+                eprintln!("BENCH_SLOW {:.6} {ms:.1} {work_ms:.1}", monotonic_s());
+            }
             for (n, t, c) in &frame_sections {
                 match self.totals.iter_mut().find(|e| e.0 == *n) {
                     Some(e) => {
@@ -722,9 +751,9 @@ impl Bench {
                 .worst
                 .iter()
                 .map(|(ms, secs)| {
-                    let mut secs = secs.clone();
+                    let mut secs: Vec<(&str, f64)> = secs.iter().filter(|e| !e.0.starts_with("count: ")).copied().collect();
                     secs.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    let parts: Vec<String> = secs.iter().take(6).map(|(n, t)| format!("{n} {t:.1}")).collect();
+                    let parts: Vec<String> = secs.iter().take(10).map(|(n, t)| format!("{n} {t:.1}")).collect();
                     format!("{ms:.1} ms: {}", parts.join(", "))
                 })
                 .collect::<Vec<_>>(),

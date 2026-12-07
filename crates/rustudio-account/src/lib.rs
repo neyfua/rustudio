@@ -28,6 +28,8 @@ pub mod collaborators;
 pub mod data;
 pub mod game_settings;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod http;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod mock;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plugins;
@@ -100,7 +102,7 @@ impl_from!(
 );
 #[cfg(not(target_arch = "wasm32"))]
 impl_from!(ureq::Error);
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl_from!(keyring::Error);
 
 pub type Result<T> = std::result::Result<T, Error>;

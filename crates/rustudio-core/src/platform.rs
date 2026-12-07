@@ -5,7 +5,7 @@ use std::path::Path;
 
 /// This process's resident memory in bytes, where the system tells it.
 pub fn resident_bytes() -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let pages: u64 = std::fs::read_to_string("/proc/self/statm").ok()?.split_whitespace().nth(1)?.parse().ok()?;
         // SAFETY: sysconf has no preconditions.
@@ -58,7 +58,7 @@ pub fn resident_bytes() -> Option<u64> {
                 .then_some(pmc.working_set_size as u64)
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", windows)))]
     {
         None
     }
@@ -103,15 +103,74 @@ pub fn low_memory() -> bool {
     {
         crate::ios_ffi::low_memory()
     }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "ios")))]
+    #[cfg(target_os = "android")]
+    {
+        if crate::android_ffi::low_memory() {
+            return true;
+        }
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|info| {
+                info.lines().find_map(|line| {
+                    line.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok()
+                })
+            })
+            .is_some_and(|available| available < 256 * 1024)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "ios", target_os = "android")))]
     {
         false
     }
 }
 
+/// Returns `(phys_footprint_mib, available_mib)` on iOS/Android for memory diagnostics.
+pub fn memory_stats_mb() -> Option<(u64, u64)> {
+    #[cfg(target_os = "ios")]
+    {
+        Some(crate::ios_ffi::memory_stats_mb())
+    }
+    #[cfg(target_os = "android")]
+    {
+        crate::android_ffi::memory_stats_mb()
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        None
+    }
+}
+
+/// Returns `(heap_used_mib, heap_allocated_mib, metal_allocated_mib)` on iOS.
+pub fn memory_breakdown_mb() -> Option<(u64, u64, u64)> {
+    #[cfg(target_os = "ios")]
+    {
+        Some(crate::ios_ffi::memory_breakdown_mb())
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        None
+    }
+}
+
+/// Logs current iOS Jetsam footprint + remaining headroom at `stage` (no-op on other OSes).
+pub fn log_memory(stage: &str) {
+    if let Some((used, avail)) = memory_stats_mb() {
+        if let Some((h_used, h_alloc, metal)) = memory_breakdown_mb() {
+            log::info!(
+                target: "rustudio::mem",
+                "[mem] {stage}: footprint={used} MiB, avail={avail} MiB, heap={h_used}/{h_alloc} MiB, metal={metal} MiB"
+            );
+        } else {
+            log::info!(
+                target: "rustudio::mem",
+                "[mem] {stage}: footprint={used} MiB, avail={avail} MiB"
+            );
+        }
+    }
+}
+
 /// The 1-minute load average as text, "?" where unknown.
 pub fn load_average() -> String {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     {
         let mut l = [0f64; 1];
         // SAFETY: getloadavg writes at most the one entry asked for.
@@ -120,6 +179,100 @@ pub fn load_average() -> String {
         }
     }
     "?".into()
+}
+
+/// Percent-encodes a filesystem path for `shareddocuments://` URLs on iOS.
+fn percent_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Formats a filesystem path as an iOS Files app (`shareddocuments://`) URL.
+pub fn ios_shared_documents_url(path: &Path) -> String {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    format!("shareddocuments://{}", percent_encode_path(&abs.to_string_lossy()))
+}
+
+/// Opens a file or folder with the system's default handler (the Files app via
+/// `shareddocuments://` on iOS).
+pub fn open_path(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "ios")]
+    {
+        let url = ios_shared_documents_url(path);
+        crate::ios_ffi::open_url(&url);
+        Ok(())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "opening local folders is not supported on web",
+        ))
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "opening local folders is not supported on Android",
+        ))
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_arch = "wasm32")))]
+    {
+        let opener = if cfg!(windows) {
+            "explorer"
+        } else if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        std::process::Command::new(opener).arg(path).spawn().map(|_| ())
+    }
+}
+
+/// Opens a web address in the default browser.
+pub fn open_url(url: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "ios")]
+    {
+        crate::ios_ffi::open_url(url);
+        Ok(())
+    }
+    #[cfg(target_os = "android")]
+    {
+        crate::android_ffi::open_url(url);
+        Ok(())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = url;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "use browser window.open on web",
+        ))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(url).spawn().map(|_| ())
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_arch = "wasm32", target_os = "windows", target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn().map(|_| ())
+    }
 }
 
 /// Whether `a` and `b` name the same file or folder: on a case-insensitive
@@ -210,11 +363,38 @@ fn trash_item(path: &Path) -> Result<Option<std::path::PathBuf>, String> {
 /// System fonts for the symbols and scripts rustudio's own fonts lack, in
 /// the order to try them.
 pub fn fallback_font_files() -> &'static [&'static str] {
-    if cfg!(target_os = "macos") {
+    #[cfg(target_os = "macos")]
+    {
         &["/System/Library/Fonts/Apple Symbols.ttf", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"]
-    } else if cfg!(target_os = "ios") {
-        &["/System/Library/Fonts/Core/AppleSymbols.ttf", "/System/Library/Fonts/Core/SFUI.ttf"]
-    } else {
+    }
+    #[cfg(target_os = "ios")]
+    {
+        static FILES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+        FILES
+            .get_or_init(|| {
+                let mut found: Vec<&'static str> = crate::ios_ffi::fallback_font_files()
+                    .into_iter()
+                    .map(|p| &*Box::leak(p.into_boxed_str()))
+                    .collect();
+                if found.is_empty() {
+                    found.push("/System/Library/Fonts/Core/AppleSymbols.ttf");
+                }
+                found
+            })
+            .as_slice()
+    }
+    #[cfg(target_os = "android")]
+    {
+        &[
+            "/system/fonts/NotoSansSymbols2-Regular.ttf",
+            "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf",
+            "/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf",
+            "/system/fonts/Roboto-Regular.ttf",
+            "/system/fonts/DroidSansFallback.ttf",
+        ]
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+    {
         &[
             "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
             "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
@@ -311,5 +491,14 @@ mod tests {
             Err(e) => eprintln!("trash unavailable here: {e}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // An iOS path: on a Windows host `std::path::absolute` puts a drive in
+    // front of it (`C:\var\mobile\...`), which no iOS build ever sees.
+    #[cfg(unix)]
+    #[test]
+    fn shared_documents_url_percent_encodes_spaces() {
+        let u = ios_shared_documents_url(Path::new("/var/mobile/Application Support/My Place"));
+        assert_eq!(u, "shareddocuments:///var/mobile/Application%20Support/My%20Place");
     }
 }

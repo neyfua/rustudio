@@ -441,7 +441,7 @@ impl ProjectState {
             let ok = if name.ends_with(".rbxmx") {
                 rbx_xml::to_writer_default(&mut out, &doc.dom, &[root]).is_ok()
             } else {
-                rbx_binary::to_writer(&mut out, &doc.dom, &[root]).is_ok()
+                rustudio_core::doc::binary_to_writer(&mut out, &doc.dom, &[root]).is_ok()
             };
             if !ok {
                 return;

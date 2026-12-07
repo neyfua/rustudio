@@ -29,6 +29,10 @@ use rustudio_core::doc::{self, Document};
 use rustudio_core::mech;
 use rustudio_render::scene::{enum_u32, f32_of};
 
+/// GUI image decodes running or waiting to upload at once; a further image
+/// waits for a slot (estimate).
+const GUI_DECODES_IN_FLIGHT: usize = 16;
+
 #[path = "gui_input.rs"]
 mod input;
 pub use input::InlineEditResult;
@@ -522,6 +526,8 @@ pub struct Gui {
     vram_frame: u64,
     /// Last `gpu_health::oom_epoch()` reacted to by reclaiming optional VRAM.
     last_oom_epoch: u64,
+    /// Last `AssetStore::retry_epoch()` observed; advancing clears stale `Img::Failed` / `FxImg::Failed`.
+    last_retry_epoch: u64,
     /// EditableImage textures (runtime/editable.rs) by id without the
     /// generation: the generation shown (updated in place when it moves on).
     editable_gens: HashMap<String, u64>,
@@ -578,6 +584,20 @@ pub struct Gui {
     tb_last_click: Option<(Ref, f64, Pos2)>,
     /// Caret blink anchor in `egui` input time (reset on every edit/navigation).
     tb_blink: f64,
+    /// Last focused `Ref` that published `PlatformOutput::ime` (detects focus
+    /// switches so `should_interrupt_composition` clears stale mobile/IME buffers).
+    tb_ime_last_focus: Option<Ref>,
+    /// `egui` input time (seconds) when the current `TextBox` or inline text edit
+    /// gained focus (guards against stale browser blur events on the opening frames).
+    tb_focus_at: f64,
+    /// True when the currently focused `TextBox` gained focus programmatically via
+    /// Lua `CaptureFocus()` rather than from a direct user tap/click.
+    tb_script_focus: bool,
+    /// When true (Edit mode / Plugin GUIs), programmatic `TextBox:CaptureFocus()`
+    /// never opens the OS virtual keyboard on touch devices — only direct user
+    /// taps on a visible `TextBox` do. Prevents plugins (e.g. Eclipse Animator)
+    /// from popping the Android/iOS keyboard on every limb/part click.
+    pub suppress_script_ime: bool,
     /// Internal clipboard mirror (synced alongside OS clipboard via `ctx.copy_text`,
     /// also enables headless Ctrl+C/X/V).
     tb_clipboard: String,
@@ -605,6 +625,10 @@ pub struct Gui {
     humanoid_roots_set: HashSet<Ref>,
     /// Handle adornments under Workspace (gui_adorn.rs).
     adorn_roots: HashSet<Ref>,
+    /// Overlay egui layers (such as the idle mobile Fly joystick zone) that
+    /// yield pointer/touch events to painted/interactive `CoreGui` controls
+    /// directly underneath them.
+    pub pass_through_layers: Vec<egui::LayerId>,
     /// Adornments under the LocalPlayer's PlayerGui (`adorn_pg_of`), kept
     /// from the journal; their tree order once asked for (None: stale).
     adorn_pg: HashSet<Ref>,
@@ -647,6 +671,12 @@ pub struct Gui {
     /// The current walk's reads (see `cache_owner`): (instance, reader).
     walk_reads: Vec<(Ref, Ref)>,
     walk_kids: Vec<Ref>,
+    /// Each root's last walk's item, hit and box counts: its next walk's
+    /// lists start that large (a lobby GUI walked every frame grew its
+    /// replayed items by doubling, copying them about twice more).
+    walk_sizes: rustc_hash::FxHashMap<Ref, [usize; 3]>,
+    /// The CoreGui roots as listed, kept from the journal (input::CorePlan).
+    core_plan: Option<input::CorePlan>,
     /// Each drawn GuiObject's output from its last walk (gui_walk.rs
     /// `Memo`), replayed while its inputs are the same and no mark touched
     /// it or anything under it: Studio's per-node LayoutDirty /
@@ -664,6 +694,16 @@ pub struct Gui {
     /// document (an image still loading, a caret, particles, the 3D view
     /// behind a UIBlur…): that GUI is walked again next frame.
     no_cache: Option<&'static str>,
+    /// Images the current walk drew without (still downloading, decoding,
+    /// or waiting for a decode slot), with the object that asked for each.
+    walk_waits: Vec<(String, Ref)>,
+    /// The object `Walk::object_memo` is walking, for `walk_waits`.
+    walk_cur: Option<Ref>,
+    /// Image id → the GUIs and objects drawn without it. They are kept as
+    /// drawn and walked again when it lands (`wake_image_waiters`): a GUI
+    /// was walked again every frame while any of its images loaded (a
+    /// leaderboard of thumbnails, 14-17 ms a frame until all were in).
+    image_waiters: HashMap<String, Vec<(Ref, Ref)>>,
     /// RUSTUDIO_GUI_CACHE_WHY: the mark that dropped a kept GUI.
     cache_why: HashMap<Ref, String>,
     /// ViewportFrames the current walk drew.
@@ -2183,7 +2223,29 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
                 files.push(cjk);
             }
         }
-        files.extend(rustudio_core::platform::fallback_font_files().iter().map(std::path::PathBuf::from));
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let mut sys_budget: u64 = 8 * 1024 * 1024;
+        for p in rustudio_core::platform::fallback_font_files().iter().map(std::path::PathBuf::from) {
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            {
+                let is_ttc = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ttc") || e.eq_ignore_ascii_case("otc"));
+                if is_ttc {
+                    continue;
+                }
+                let Ok(meta) = std::fs::metadata(&p) else {
+                    continue;
+                };
+                let len = meta.len();
+                if len == 0 || len > 6 * 1024 * 1024 || len > sys_budget {
+                    continue;
+                }
+                sys_budget -= len;
+            }
+            files.push(p);
+        }
         files
             .iter()
             .filter_map(|p| std::fs::read(p).ok())
@@ -2498,9 +2560,11 @@ impl Gui {
             budget.saturating_sub(needed_bytes)
         };
         let mut freed = 0usize;
+        let mut evicted_gui = false;
 
         // Pass 1: Drop optional GUI mipmap copies first (zero missing images).
         if !self.mips.is_empty() {
+            evicted_gui = true;
             self.mips.clear();
             for img in self.images.values_mut() {
                 if let Img::Ready { mip_bytes, .. } = img {
@@ -2549,6 +2613,7 @@ impl Gui {
                 if is_fx {
                     self.fx_images.remove(&key);
                 } else {
+                    evicted_gui = true;
                     self.images.remove(&key);
                     self.mips.remove(&key);
                 }
@@ -2586,12 +2651,22 @@ impl Gui {
                 if is_fx {
                     self.fx_images.remove(&key);
                 } else {
+                    evicted_gui = true;
                     self.images.remove(&key);
                     self.mips.remove(&key);
                 }
                 self.gui_vram_bytes = self.gui_vram_bytes.saturating_sub(bytes);
                 freed = freed.saturating_add(bytes);
             }
+        }
+
+        if evicted_gui {
+            // Cached ScreenGui/BillboardGui meshes retain TextureIds of evicted
+            // handles; clear caches so visible GUIs re-fetch fresh handles on
+            // the next frame instead of drawing missing textures every frame.
+            self.memo.clear();
+            self.cache.clear();
+            self.clear_billboard_canvases();
         }
 
         rustudio_render::gpu_health::note_vram_reclaimed("GUI/FX textures", freed);
@@ -2686,14 +2761,14 @@ impl Gui {
             };
         }
         if self.images_decoding.contains(id) {
-            self.no_cache = Some("image loading");
+            self.wait_image(id);
             return None;
         }
         let _load = rustudio_core::bench::scope("gui_image_load");
         let mut bytes = match store.content(id, doc_dir) {
             Fetch::Ready(b) => b,
             Fetch::Pending => {
-                self.no_cache = Some("image loading");
+                self.wait_image(id);
                 return None;
             }
             Fetch::Unavailable(_) => {
@@ -2712,10 +2787,10 @@ impl Gui {
                     }
                 })
             });
-            match inner.map(|i| store.content(&i, doc_dir)) {
-                Some(Fetch::Ready(b)) => bytes = b,
-                Some(Fetch::Pending) => {
-                    self.no_cache = Some("decal image loading");
+            match inner.as_deref().map(|i| (i, store.content(i, doc_dir))) {
+                Some((_, Fetch::Ready(b))) => bytes = b,
+                Some((inner, Fetch::Pending)) => {
+                    self.wait_image(inner);
                     return None;
                 }
                 _ => {
@@ -2734,8 +2809,8 @@ impl Gui {
             let decoded = decode_gui_image(&bytes, max_dim, max_mips);
             return self.finish_image(ctx, id, decoded);
         }
-        if self.images_decoding.len() + self.images_ready.len() >= 16 {
-            self.no_cache = Some("image decode queue full");
+        if self.images_decoding.len() + self.images_ready.len() >= GUI_DECODES_IN_FLIGHT {
+            self.wait_image(id);
             ctx.request_repaint();
             return None;
         }
@@ -2749,13 +2824,21 @@ impl Gui {
             repaint.request_repaint();
         }));
         self.images_decoding.insert(id.to_string());
-        self.no_cache = Some("image loading");
+        self.wait_image(id);
         None
+    }
+
+    /// The walk drew without image `id` (`image_waiters`).
+    fn wait_image(&mut self, id: &str) {
+        let at = (id.to_string(), self.walk_cur.unwrap_or_else(Ref::none));
+        if !self.walk_waits.contains(&at) {
+            self.walk_waits.push(at);
+        }
     }
 
     fn gui_image_limits(&self) -> (u32, usize) {
         let low = rustudio_render::gpu_caps::is_low_vram_global();
-        let mobile = cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) && rustudio_core::rustudio_settings::mobile_ui();
         let oom = rustudio_render::gpu_health::oom_seen();
         let budget = rustudio_render::gpu_caps::gui_vram_budget();
         let (mut max_dim, mut max_mips) = if mobile {
@@ -2787,7 +2870,7 @@ impl Gui {
 
     fn fx_image_max_dim(&self) -> u32 {
         let low = rustudio_render::gpu_caps::is_low_vram_global();
-        let mobile = cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) && rustudio_core::rustudio_settings::mobile_ui();
         let oom = rustudio_render::gpu_health::oom_seen();
         let budget = rustudio_render::gpu_caps::gui_vram_budget();
         let mut max_dim = if low || mobile { 256u32 } else { u32::MAX };
@@ -3067,8 +3150,8 @@ impl Gui {
     }
 
     /// What each ViewportFrame drawn this frame shows, read now: its size
-    /// from the last walk, its CurrentCamera, Ambient, LightColor and
-    /// LightDirection. Frames without a camera aren't drawn.
+    /// from the last walk, its camera (`vf_camera`), Ambient, LightColor and
+    /// LightDirection.
     pub fn vf_requests(&self, d: &Document) -> HashMap<Ref, rustudio_render::render::vf::Request> {
         let mut out = HashMap::new();
         for &r in &self.vf_live {
@@ -3095,18 +3178,13 @@ impl Gui {
 }
 
 /// Builds a `vf::Request` for a `ViewportFrame` at `size` (shared by live GUI
-/// draws and `ViewportFrame:CaptureSnapshotAsync`). Returns `None` if it has no
-/// valid `CurrentCamera`.
+/// draws and `ViewportFrame:CaptureSnapshotAsync`).
 pub fn vf_request_for(d: &Document, r: Ref, size: [u32; 2]) -> Option<rustudio_render::render::vf::Request> {
     if !d.exists(r) {
         return None;
     }
-    let cam = match d.prop(r, "CurrentCamera") {
-        Some(Variant::Ref(c)) if d.exists(c) => c,
-        _ => return None,
-    };
-    let xf = rustudio_render::scene::xform_of(d, cam)?;
-    let fov = f32_of(d.prop(cam, "FieldOfView")).unwrap_or(70.0).to_radians();
+    let (xf, fov) = vf_camera(d, r);
+    let fov = fov.to_radians();
     let ambient = color(d, r, "Ambient", [200.0 / 255.0; 3]);
     let light = color(d, r, "LightColor", [140.0 / 255.0; 3]);
     let mut ldir = rustudio_render::scene::vec3_of(d.prop(r, "LightDirection")).unwrap_or(Vec3::splat(-1.0));
@@ -3126,6 +3204,33 @@ pub fn vf_request_for(d: &Document, r: Ref, size: [u32; 2]) -> Option<rustudio_r
         light_dir: ldir.normalize_or_zero(),
         background: [bg[0], bg[1], bg[2], 1.0 - bt],
     })
+}
+
+/// The view a ViewportFrame renders from, (CFrame, vertical field of view
+/// in degrees). Roblox renders every ViewportFrame from its own
+/// `CameraCFrame` and `CameraFieldOfView` (radians), which mirror
+/// CurrentCamera's CFrame and vertical FieldOfView while one is set
+/// (updated as the camera changes) and are reset to the identity CFrame
+/// and 70° when it is set to nil. Those two replicate while CurrentCamera
+/// and Cameras never do, so a client's frame whose Camera stayed on the
+/// server, or a clone of one, renders from them [verified: matches Roblox;
+/// the default field of view is 1.2217 rad; the render camera comes from
+/// those fields alone, CurrentCamera only setting its near plane; the
+/// replication schema lists ViewportFrame CameraCFrame and
+/// CameraFieldOfView].
+pub fn vf_camera(d: &Document, r: Ref) -> (rustudio_core::math::Xform, f32) {
+    use rustudio_core::math::Xform;
+    if let Some(Variant::Ref(c)) = d.prop(r, "CurrentCamera") {
+        if let Some(xf) = d.exists(c).then(|| rustudio_render::scene::xform_of(d, c)).flatten() {
+            return (xf, f32_of(d.prop(c, "FieldOfView")).unwrap_or(70.0));
+        }
+    }
+    let xf = match d.prop(r, "CameraCFrame") {
+        Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf).orthonormalized(),
+        _ => Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY },
+    };
+    let fov = f32_of(d.prop(r, "CameraFieldOfView")).map_or(70.0, f32::to_degrees);
+    (xf, fov)
 }
 
 /// Picks a snapshot render size for a `ViewportFrame` (laid-out size if given,
@@ -3843,6 +3948,35 @@ mod tests {
             }
         }
     }
+
+    /// A ViewportFrame with no CurrentCamera (on a client its Camera never
+    /// replicates) renders from its CameraCFrame and CameraFieldOfView
+    /// (radians); a camera, when it has one, wins; neither: the identity
+    /// at 70°. Every frame renders.
+    #[test]
+    fn viewport_frame_without_a_camera_renders_from_its_own_cframe() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        use rbx_dom_weak::InstanceBuilder;
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let at = |x: f32| CFrame::new(Vector3::new(x, 2.0, 3.0), Matrix3::identity());
+        let bare = d.dom.insert(root, InstanceBuilder::new("ViewportFrame"));
+        let mirrored = d.dom.insert(
+            root,
+            InstanceBuilder::new("ViewportFrame")
+                .with_property("CameraCFrame", at(-80.0))
+                .with_property("CameraFieldOfView", 20f32.to_radians()),
+        );
+        let cam = d.dom.insert(mirrored, InstanceBuilder::new("Camera").with_property("CFrame", at(5.0)).with_property("FieldOfView", 40f32));
+        let req = |d: &Document, r| vf_request_for(d, r, [10, 10]).unwrap();
+        let r = req(&d, mirrored);
+        assert!((r.cam.pos - Vec3::new(-80.0, 2.0, 3.0)).length() < 1e-5 && (r.fov_y - 20f32.to_radians()).abs() < 1e-6, "{r:?}");
+        let r = req(&d, bare);
+        assert!(r.cam.pos == Vec3::ZERO && r.cam.rot == glam::Mat3::IDENTITY && (r.fov_y - 70f32.to_radians()).abs() < 1e-6, "{r:?}");
+        d.dom.get_by_ref_mut(mirrored).unwrap().properties.insert("CurrentCamera".into(), Variant::Ref(cam));
+        let r = req(&d, mirrored);
+        assert!((r.cam.pos - Vec3::new(5.0, 2.0, 3.0)).length() < 1e-5 && (r.fov_y - 40f32.to_radians()).abs() < 1e-6, "{r:?}");
+    }
 }
 
 #[cfg(test)]
@@ -4344,6 +4478,15 @@ fn measured_layout(ctx: &egui::Context, job: egui::text::LayoutJob) -> Arc<egui:
     }
     m.insert(key, (generation, galley.clone()));
     galley
+}
+
+/// Drops cached measured text galleys under mobile/iOS memory pressure or on Play stop.
+pub fn clear_measured_cache() {
+    if let Ok(mut m) = MEASURED.lock() {
+        if let Some(map) = m.as_mut() {
+            map.clear();
+        }
+    }
 }
 
 /// Fonts were added to the text context: what was measured before, and

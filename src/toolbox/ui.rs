@@ -118,12 +118,8 @@ pub fn open_url(url: &str) {
             let _ = w.open_with_url_and_target(url, "_blank");
         }
     }
-    #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = rustudio_core::platform::open_url(url);
 }
 
 /// Popups drawn in the panel's dark style (Areas take the context's
@@ -515,11 +511,17 @@ impl Editor {
     /// (across hiding and restarts) and reports when the end is near.
     fn scroll_view(&mut self, ui: &mut egui::Ui, add: impl FnOnce(&mut Self, &mut egui::Ui, Rect) -> ()) -> bool {
         let key = self.view_key();
+        let touch_scroll = cfg!(any(target_os = "android", target_os = "ios"))
+            || rustudio_core::rustudio_settings::mobile_ui();
         let mut sa = egui::ScrollArea::vertical()
             .id_salt(("tbscroll", key.clone()))
             .scroll_source(egui::scroll_area::ScrollSource {
                 scroll_bar: true,
-                drag: egui::scroll_area::DragScroll::Never,
+                drag: if touch_scroll {
+                    egui::scroll_area::DragScroll::Always
+                } else {
+                    egui::scroll_area::DragScroll::Never
+                },
                 mouse_wheel: true,
             })
             .auto_shrink([false, false]);

@@ -314,7 +314,7 @@ impl Drop for PostFxDofTargets {
     }
 }
 
-struct PostFxTargets {
+pub(crate) struct PostFxTargets {
     size: [u32; 2],
     samples: u32,
     hdr_view: wgpu::TextureView,
@@ -768,62 +768,72 @@ impl PostFx {
         self.targets = None;
     }
 
+    /// Swaps resolution-dependent post-FX targets with another viewport slot
+    /// so multi-window rendering keeps persistent per-window targets without
+    /// reallocating on every frame.
+    pub(crate) fn swap_targets(&mut self, other: &mut Option<PostFxTargets>) {
+        std::mem::swap(&mut self.targets, other);
+    }
+
     fn ensure_depth_pipes(&mut self, device: &wgpu::Device, samples: u32) {
         let slot = usize::from(samples > 1);
         if self.depth_pipes[slot].is_some() {
             return;
         }
-        let combined = format!("{}\n{}", include_str!("postfx.wgsl"), include_str!("postfx_depth.wgsl"));
-        let combined = if samples == 1 {
-            combined.replace("texture_depth_multisampled_2d", "texture_depth_2d")
-        } else {
-            combined
-        };
-        let src = crate::gpu_caps::shader_for(device, &combined);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(if samples > 1 { "postfx depth ms" } else { "postfx depth 1x" }),
-            source: wgpu::ShaderSource::Wgsl(src.into()),
-        });
         let pl = if samples > 1 {
             &self.pl_depth_ms
         } else {
             &self.pl_depth_1x
         };
-        let make = |label: &str, fs: &str, format: wgpu::TextureFormat| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(pl),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_post"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(fs),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: crate::pipeline_cache::current(),
-            })
-        };
-        self.depth_pipes[slot] = Some(DepthPipelines {
-            sunrays_depth: make("postfx sunrays depth", "fs_sunrays_depth", wgpu::TextureFormat::R16Float),
-            dof_cheap_prep: make("postfx dof cheap prep", "fs_dof_cheap_prep", self.hdr_format),
-            dof_far_down_h: make("postfx dof far down h", "fs_dof_far_down_h", self.hdr_format),
-            dof_near_down_h: make("postfx dof near down h", "fs_dof_near_down_h", self.hdr_format),
-            dof_resolve_far: make("postfx dof resolve far", "fs_dof_resolve_far", self.hdr_format),
-            dof_resolve_near: make("postfx dof resolve near", "fs_dof_resolve_near", self.hdr_format),
-        });
+        let hdr_format = self.hdr_format;
+        self.depth_pipes[slot] = Some(crate::with_shader_stack(|| {
+            let combined = format!("{}\n{}", include_str!("postfx.wgsl"), include_str!("postfx_depth.wgsl"));
+            let combined = if samples == 1 {
+                combined.replace("texture_depth_multisampled_2d", "texture_depth_2d")
+            } else {
+                combined
+            };
+            let src = crate::gpu_caps::shader_for(device, &combined);
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(if samples > 1 { "postfx depth ms" } else { "postfx depth 1x" }),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            });
+            let make = |label: &str, fs: &str, format: wgpu::TextureFormat| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(pl),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs_post"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some(fs),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: crate::pipeline_cache::current(),
+                })
+            };
+            DepthPipelines {
+                sunrays_depth: make("postfx sunrays depth", "fs_sunrays_depth", wgpu::TextureFormat::R16Float),
+                dof_cheap_prep: make("postfx dof cheap prep", "fs_dof_cheap_prep", hdr_format),
+                dof_far_down_h: make("postfx dof far down h", "fs_dof_far_down_h", hdr_format),
+                dof_near_down_h: make("postfx dof near down h", "fs_dof_near_down_h", hdr_format),
+                dof_resolve_far: make("postfx dof resolve far", "fs_dof_resolve_far", hdr_format),
+                dof_resolve_near: make("postfx dof resolve near", "fs_dof_resolve_near", hdr_format),
+            }
+        }));
     }
 
     /// Rebuilds resolution-dependent targets and bind groups whenever the viewport

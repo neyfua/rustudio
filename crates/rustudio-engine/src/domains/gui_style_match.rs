@@ -183,9 +183,13 @@ struct RootIndex<'a> {
 }
 
 impl<'a> RootIndex<'a> {
+    /// Indexes the styleable nodes of the subtrees at `tops` (the root's
+    /// whole tree when `tops` is `[root]`); selectors still see `root` and
+    /// every ancestor up to it through the document.
     fn build(
         d: &'a Document,
         root: Ref,
+        tops: &[Ref],
         hovered: FxHashSet<Ref>,
         pressed: Option<Ref>,
         focused: FxHashSet<Ref>,
@@ -201,7 +205,7 @@ impl<'a> RootIndex<'a> {
         let k_gui = ustr("GuiBase2d");
         let k_ui = ustr("UIBase");
 
-        let mut stack = vec![root];
+        let mut stack: Vec<Ref> = tops.iter().rev().copied().collect();
         while let Some(r) = stack.pop() {
             let Some(inst) = d.dom.get_by_ref(r) else { continue };
             let cls = inst.class;
@@ -461,26 +465,8 @@ struct RuleSpec {
     emit: bool,
 }
 
-/// Native StyleSheet matching for one StyleLink root.
 /// `rules_tbl`: 1-based sequence of `{ sel, parent, active, emit }`.
-/// `focused_list`: sequence of currently focused/selected Instances.
-/// Returns `(matched_by_rule, pseudo_by_rule, need_hover)`:
-/// - `matched_by_rule[rule_i]` = 1-based sequence of matched Instances (only for `emit == true`).
-/// - `pseudo_by_rule[rule_i]` = 1-based sequence of `{ host_inst, pseudo_class }`.
-/// - `need_hover`: true if any active rule uses a GuiState pseudo-class.
-pub(crate) fn match_root(
-    lua: &Lua,
-    root_val: Value,
-    rules_tbl: Table,
-    focused_list: Vec<Value>,
-) -> mlua::Result<(Table, Table, bool)> {
-    let matched_out = lua.create_table()?;
-    let pseudo_out = lua.create_table()?;
-    let Some(root_r) = opt_inst(&root_val) else {
-        return Ok((matched_out, pseudo_out, false));
-    };
-    let _scope = rustudio_core::bench::scope("input_style_match_native");
-    let focused: FxHashSet<Ref> = focused_list.iter().filter_map(opt_inst).collect();
+fn read_specs(rules_tbl: &Table) -> mlua::Result<Vec<RuleSpec>> {
     let rule_count = rules_tbl.raw_len();
     let mut specs = Vec::with_capacity(rule_count);
     for i in 1..=rule_count {
@@ -494,155 +480,325 @@ pub(crate) fn match_root(
             None => None,
         };
         let parent_1: Option<usize> = rt.raw_get("parent").ok();
-        let active: bool = rt.raw_get("active").unwrap_or(true);
-        let emit: bool = rt.raw_get("emit").unwrap_or(false);
         specs.push(RuleSpec {
             alts,
             parent_idx: parent_1.and_then(|p| p.checked_sub(1)),
-            active,
-            emit,
+            active: rt.raw_get("active").unwrap_or(true),
+            emit: rt.raw_get("emit").unwrap_or(false),
         });
     }
-    let (hovered, pressed) = {
-        let sh = crate::gui::share();
-        (sh.hovered.iter().copied().collect::<FxHashSet<_>>(), sh.pressed)
-    };
-    let (results, pseudos, need_hover) = {
-        let w = world(lua)?;
-        let d = w.d();
-        let mut idx = RootIndex::build(d, root_r, hovered, pressed, focused);
-        let k_gui_base = ustr("GuiBase2d");
-        let mut scopes_of: Vec<FxHashSet<Ref>> = vec![FxHashSet::default(); specs.len()];
-        let mut results: Vec<(usize, Vec<Ref>)> = Vec::new();
-        let mut pseudos: Vec<(usize, Vec<(Ref, Ustr)>)> = Vec::new();
-        let mut need_hover = false;
+    Ok(specs)
+}
 
-        for (ri, spec) in specs.iter().enumerate() {
-            if !spec.active {
-                continue;
-            }
-            let Some(alts) = &spec.alts else { continue };
-            if let Some(pi) = spec.parent_idx {
-                if scopes_of[pi].is_empty() {
-                    continue;
-                }
-            }
-            let mut matched_set: FxHashSet<Ref> = FxHashSet::default();
-            let mut matched_list: Vec<Ref> = Vec::new();
-            let mut pseudo_list: Vec<(Ref, Ustr)> = Vec::new();
-            let parent_scopes = spec.parent_idx.map(|pi| &scopes_of[pi]);
+/// Pseudo-element hosts: host → `(pseudo ClassName, rules, ascending)`.
+type Pseudos = FxHashMap<Ref, Vec<(Ustr, Vec<u32>)>>;
 
-            for alt in alts.iter() {
-                for st in alt {
-                    if !st.states.is_empty() {
-                        need_hover = true;
-                    }
-                }
-                let Some(last) = alt.last() else { continue };
-                if last.rel == Rel::Pseudo {
-                    let Some(pcls) = last.class else { continue };
-                    if alt.len() == 1 {
-                        if let Some(sc) = parent_scopes {
-                            for &r in sc {
-                                let cls = idx
-                                    .ref_to_idx
-                                    .get(&r)
-                                    .map(|&i| idx.nodes[i].class)
-                                    .or_else(|| idx.d.class_of(r));
-                                if cls.is_some_and(|c| idx.is_a(c, k_gui_base)) {
-                                    pseudo_list.push((r, pcls));
-                                }
-                            }
-                        }
-                    } else {
-                        let prefix = &alt[..alt.len() - 1];
-                        let Some(cands) = idx.candidates_for(prefix.last().unwrap()) else {
-                            continue;
-                        };
-                        match cands {
-                            Ok(list) => {
-                                for ni in list {
-                                    let r = idx.nodes[ni].r;
-                                    let cls = idx.nodes[ni].class;
-                                    if idx.is_a(cls, k_gui_base)
-                                        && idx.steps_match(prefix, r, parent_scopes)
-                                    {
-                                        pseudo_list.push((r, pcls));
-                                    }
-                                }
-                            }
-                            Err(()) => {
-                                for ni in 0..idx.nodes.len() {
-                                    let r = idx.nodes[ni].r;
-                                    let cls = idx.nodes[ni].class;
-                                    if idx.is_a(cls, k_gui_base)
-                                        && idx.steps_match(prefix, r, parent_scopes)
-                                    {
-                                        pseudo_list.push((r, pcls));
-                                    }
-                                }
+/// Matches every active rule against the nodes `idx` indexed, in rule order
+/// (a nested rule after its parent, whose matches are its scopes). `scopes`
+/// holds each rule's matches outside `idx` already (none in a full match);
+/// the matches found here are added to it, to `nodes` (node → rules) and to
+/// `pseudo`.
+fn match_into(
+    idx: &mut RootIndex<'_>,
+    specs: &[RuleSpec],
+    scopes: &mut [FxHashSet<Ref>],
+    nodes: &mut FxHashMap<Ref, Vec<u32>>,
+    pseudo: &mut Pseudos,
+) {
+    let k_gui_base = ustr("GuiBase2d");
+    let mut hits: Vec<Ref> = Vec::new();
+    let mut phits: Vec<(Ref, Ustr)> = Vec::new();
+    for (ri, spec) in specs.iter().enumerate() {
+        if !spec.active {
+            continue;
+        }
+        let Some(alts) = &spec.alts else { continue };
+        let (before, rest) = scopes.split_at_mut(ri);
+        let parent_scopes = match spec.parent_idx {
+            Some(pi) if before[pi].is_empty() => continue,
+            Some(pi) => Some(&before[pi]),
+            None => None,
+        };
+        let mine = &mut rest[0];
+        hits.clear();
+        phits.clear();
+        for alt in alts.iter() {
+            let Some(last) = alt.last() else { continue };
+            if last.rel == Rel::Pseudo {
+                let Some(pcls) = last.class else { continue };
+                if alt.len() == 1 {
+                    if let Some(sc) = parent_scopes {
+                        for ni in 0..idx.nodes.len() {
+                            let (r, cls) = (idx.nodes[ni].r, idx.nodes[ni].class);
+                            if sc.contains(&r) && idx.is_a(cls, k_gui_base) {
+                                phits.push((r, pcls));
                             }
                         }
                     }
                 } else {
-                    let Some(cands) = idx.candidates_for(last) else { continue };
-                    match cands {
-                        Ok(list) => {
-                            for ni in list {
-                                let r = idx.nodes[ni].r;
-                                if !matched_set.contains(&r)
-                                    && idx.steps_match(alt, r, parent_scopes)
-                                {
-                                    matched_set.insert(r);
-                                    matched_list.push(r);
-                                }
-                            }
-                        }
-                        Err(()) => {
-                            for ni in 0..idx.nodes.len() {
-                                let r = idx.nodes[ni].r;
-                                if !matched_set.contains(&r)
-                                    && idx.steps_match(alt, r, parent_scopes)
-                                {
-                                    matched_set.insert(r);
-                                    matched_list.push(r);
-                                }
-                            }
+                    let prefix = &alt[..alt.len() - 1];
+                    let list = match idx.candidates_for(prefix.last().unwrap()) {
+                        None => continue,
+                        Some(Ok(list)) => list,
+                        Some(Err(())) => (0..idx.nodes.len()).collect(),
+                    };
+                    for ni in list {
+                        let (r, cls) = (idx.nodes[ni].r, idx.nodes[ni].class);
+                        if idx.is_a(cls, k_gui_base) && idx.steps_match(prefix, r, parent_scopes) {
+                            phits.push((r, pcls));
                         }
                     }
                 }
-            }
-            if !matched_set.is_empty() {
-                if spec.emit {
-                    results.push((ri + 1, matched_list));
+            } else {
+                let list = match idx.candidates_for(last) {
+                    None => continue,
+                    Some(Ok(list)) => list,
+                    Some(Err(())) => (0..idx.nodes.len()).collect(),
+                };
+                for ni in list {
+                    let r = idx.nodes[ni].r;
+                    if !mine.contains(&r) && idx.steps_match(alt, r, parent_scopes) {
+                        mine.insert(r);
+                        hits.push(r);
+                    }
                 }
-                scopes_of[ri] = matched_set;
-            }
-            if !pseudo_list.is_empty() {
-                pseudos.push((ri + 1, pseudo_list));
             }
         }
-        (results, pseudos, need_hover)
-    };
+        let ri = ri as u32;
+        for &r in &hits {
+            nodes.entry(r).or_default().push(ri);
+        }
+        for &(host, cls) in &phits {
+            let list = pseudo.entry(host).or_default();
+            match list.iter_mut().find(|e| e.0 == cls) {
+                Some(e) if e.1.last() == Some(&ri) => {}
+                Some(e) => e.1.push(ri),
+                None => list.push((cls, vec![ri])),
+            }
+        }
+    }
+}
 
-    for (rule_i, refs) in results {
-        let t = lua.create_table_with_capacity(refs.len(), 0)?;
-        for (i, r) in refs.into_iter().enumerate() {
-            t.raw_set(i + 1, inst_value(lua, r)?)?;
+/// Whether `r` is `root` or under it, memoised along the way up.
+fn within_root(d: &Document, root: Ref, r: Ref, memo: &mut FxHashMap<Ref, bool>) -> bool {
+    let mut path = Vec::new();
+    let mut cur = r;
+    let found = loop {
+        if cur == root {
+            break true;
         }
-        matched_out.raw_set(rule_i, t)?;
-    }
-    for (rule_i, hosts) in pseudos {
-        let t = lua.create_table_with_capacity(hosts.len(), 0)?;
-        for (i, (r, pcls)) in hosts.into_iter().enumerate() {
-            let pair = lua.create_table_with_capacity(2, 0)?;
-            pair.raw_set(1, inst_value(lua, r)?)?;
-            pair.raw_set(2, pcls.as_str())?;
-            t.raw_set(i + 1, pair)?;
+        if let Some(&v) = memo.get(&cur) {
+            break v;
         }
-        pseudo_out.raw_set(rule_i, t)?;
+        let Some(inst) = d.dom.get_by_ref(cur) else { break false };
+        path.push(cur);
+        cur = inst.parent();
+        if cur.is_none() {
+            break false;
+        }
+    };
+    for p in path {
+        memo.insert(p, found);
     }
-    Ok((matched_out, pseudo_out, need_hover))
+    found
+}
+
+/// One StyleLink root's matches, kept across restyles: a restyle matches
+/// again only the subtrees whose matches may have changed (built, moved,
+/// renamed or retagged under the root, or whose GuiState changed) and
+/// reports only the nodes whose rules changed. A new state (or another
+/// root) matches the whole tree.
+#[derive(Default)]
+pub(crate) struct LinkMatch {
+    /// The root matched last (none before the first update).
+    root: Option<Ref>,
+    specs: Vec<RuleSpec>,
+    /// Whether an active rule reads GuiState (`:hover`, `:press`, …).
+    need_hover: bool,
+    /// Each rule's matches (the scopes of the rules nested in it).
+    scopes: Vec<FxHashSet<Ref>>,
+    /// Node → every rule it matches (0-based, ascending).
+    nodes: FxHashMap<Ref, Vec<u32>>,
+    pseudo: Pseudos,
+    hovered: FxHashSet<Ref>,
+    pressed: Option<Ref>,
+    focused: FxHashSet<Ref>,
+}
+
+impl mlua::UserData for LinkMatch {}
+
+pub(crate) fn new_link_match(lua: &Lua) -> mlua::Result<mlua::AnyUserData> {
+    lua.create_userdata(LinkMatch::default())
+}
+
+/// Brings one StyleLink's matches up to date (see `LinkMatch`).
+/// `rules_tbl`: the sheet's rule specs, read when the state is new (a state
+/// is made per sheet rules generation). `focused_list`: the focused /
+/// selected Instances. `tops`: Instances under the root whose subtrees may
+/// match differently since the last update (a sequence), or nil.
+/// Returns `(nodes, node_rules, hosts, host_classes, host_rules, need_hover)`:
+/// for each node whose property rules changed, its rules (1-based, rules
+/// with properties only) or false; for each pseudo-element (host, ClassName)
+/// that changed, every rule matching it, or false.
+pub(crate) fn match_update(
+    lua: &Lua,
+    state: mlua::AnyUserData,
+    root_val: Value,
+    rules_tbl: Table,
+    focused_list: Vec<Value>,
+    tops: Value,
+) -> mlua::Result<(Table, Table, Table, Table, Table, bool)> {
+    let out = || lua.create_table();
+    let (ch_inst, ch_rules, ph_host, ph_cls, ph_rules) = (out()?, out()?, out()?, out()?, out()?);
+    let Some(root) = opt_inst(&root_val) else {
+        return Ok((ch_inst, ch_rules, ph_host, ph_cls, ph_rules, false));
+    };
+    let mut st = state.borrow_mut::<LinkMatch>()?;
+    let st = &mut *st;
+    let full = st.root != Some(root);
+    let focused: FxHashSet<Ref> = focused_list.iter().filter_map(opt_inst).collect();
+    let (hovered, pressed) = {
+        let sh = crate::gui::share();
+        (sh.hovered.iter().copied().collect::<FxHashSet<_>>(), sh.pressed)
+    };
+    let mut tops: Vec<Ref> = match &tops {
+        Value::Table(t) => t.sequence_values::<Value>().filter_map(|v| v.ok().as_ref().and_then(opt_inst)).collect(),
+        _ => Vec::new(),
+    };
+    if !full && st.need_hover {
+        tops.extend(st.hovered.symmetric_difference(&hovered).copied());
+        tops.extend(st.focused.symmetric_difference(&focused).copied());
+        if st.pressed != pressed {
+            tops.extend(st.pressed.into_iter().chain(pressed));
+        }
+    }
+    if !full && tops.is_empty() {
+        st.hovered = hovered;
+        st.pressed = pressed;
+        st.focused = focused;
+        return Ok((ch_inst, ch_rules, ph_host, ph_cls, ph_rules, st.need_hover));
+    }
+    let _scope = rustudio_core::bench::scope("input_style_match_native");
+    if full {
+        st.specs = read_specs(&rules_tbl)?;
+        st.need_hover = st.specs.iter().any(|s| {
+            s.active && s.alts.as_ref().is_some_and(|a| a.iter().flatten().any(|step| !step.states.is_empty()))
+        });
+    }
+    // Each affected node's and host's rules before this update.
+    let mut old_nodes: FxHashMap<Ref, Vec<u32>> = FxHashMap::default();
+    let mut old_pseudo: Pseudos = FxHashMap::default();
+    {
+        let w = world(lua)?;
+        let d = w.d();
+        if full {
+            old_nodes = std::mem::take(&mut st.nodes);
+            old_pseudo = std::mem::take(&mut st.pseudo);
+            st.scopes = vec![FxHashSet::default(); st.specs.len()];
+            let mut idx = RootIndex::build(d, root, &[root], hovered.clone(), pressed, focused.clone());
+            match_into(&mut idx, &st.specs, &mut st.scopes, &mut st.nodes, &mut st.pseudo);
+        } else {
+            let LinkMatch { nodes, pseudo, scopes, specs, .. } = &mut *st;
+            let mut memo: FxHashMap<Ref, bool> = FxHashMap::default();
+            // Nodes no longer under the root (destroyed or moved out).
+            let gone: Vec<Ref> = nodes
+                .keys()
+                .chain(pseudo.keys())
+                .copied()
+                .filter(|&r| !within_root(d, root, r, &mut memo))
+                .collect();
+            let mut drop_node = |r: Ref, old_nodes: &mut FxHashMap<Ref, Vec<u32>>, old_pseudo: &mut Pseudos| {
+                let rules = nodes.remove(&r).unwrap_or_default();
+                for &ri in &rules {
+                    scopes[ri as usize].remove(&r);
+                }
+                old_nodes.entry(r).or_insert(rules);
+                let was = pseudo.remove(&r).unwrap_or_default();
+                old_pseudo.entry(r).or_insert(was);
+            };
+            for r in gone {
+                drop_node(r, &mut old_nodes, &mut old_pseudo);
+            }
+            // The outermost live tops under the root: their subtrees match again.
+            tops.retain(|&t| within_root(d, root, t, &mut memo));
+            let mut set: FxHashSet<Ref> = FxHashSet::default();
+            tops.retain(|&t| set.insert(t));
+            tops.retain(|&t| {
+                let mut p = t;
+                while p != root {
+                    p = d.dom.get_by_ref(p).map_or(Ref::none(), |i| i.parent());
+                    if p.is_none() {
+                        break;
+                    }
+                    if set.contains(&p) {
+                        return false;
+                    }
+                }
+                true
+            });
+            if !tops.is_empty() {
+                let mut idx = RootIndex::build(d, root, &tops, hovered.clone(), pressed, focused.clone());
+                for n in &idx.nodes {
+                    drop_node(n.r, &mut old_nodes, &mut old_pseudo);
+                }
+                drop(drop_node);
+                match_into(&mut idx, specs, scopes, nodes, pseudo);
+            }
+        }
+    }
+    st.root = Some(root);
+    st.hovered = hovered;
+    st.pressed = pressed;
+    st.focused = focused;
+    let specs = &st.specs;
+    let emitted = |rules: Option<&Vec<u32>>| -> Vec<u32> {
+        rules.map_or_else(Vec::new, |r| r.iter().filter(|&&ri| specs[ri as usize].emit).map(|ri| ri + 1).collect())
+    };
+    let mut node_keys: Vec<Ref> = old_nodes.keys().copied().collect();
+    if full {
+        node_keys.extend(st.nodes.keys().filter(|r| !old_nodes.contains_key(r)));
+    }
+    let mut n = 0;
+    for r in node_keys {
+        let (was, now) = (emitted(old_nodes.get(&r)), emitted(st.nodes.get(&r)));
+        if was == now {
+            continue;
+        }
+        n += 1;
+        ch_inst.raw_set(n, inst_value(lua, r)?)?;
+        if now.is_empty() {
+            ch_rules.raw_set(n, false)?;
+        } else {
+            ch_rules.raw_set(n, lua.create_sequence_from(now)?)?;
+        }
+    }
+    let mut host_keys: Vec<Ref> = old_pseudo.keys().copied().collect();
+    if full {
+        host_keys.extend(st.pseudo.keys().filter(|r| !old_pseudo.contains_key(r)));
+    }
+    let none: Vec<(Ustr, Vec<u32>)> = Vec::new();
+    let mut n = 0;
+    for host in host_keys {
+        let was = old_pseudo.get(&host).unwrap_or(&none);
+        let now = st.pseudo.get(&host).unwrap_or(&none);
+        let mut classes: Vec<Ustr> = was.iter().map(|e| e.0).collect();
+        classes.extend(now.iter().map(|e| e.0).filter(|c| !was.iter().any(|e| e.0 == *c)));
+        for cls in classes {
+            let a = was.iter().find(|e| e.0 == cls).map(|e| &e.1);
+            let b = now.iter().find(|e| e.0 == cls).map(|e| &e.1);
+            if a == b {
+                continue;
+            }
+            n += 1;
+            ph_host.raw_set(n, inst_value(lua, host)?)?;
+            ph_cls.raw_set(n, cls.as_str())?;
+            match b {
+                Some(list) => ph_rules.raw_set(n, lua.create_sequence_from(list.iter().map(|ri| ri + 1))?)?,
+                None => ph_rules.raw_set(n, false)?,
+            }
+        }
+    }
+    Ok((ch_inst, ch_rules, ph_host, ph_cls, ph_rules, st.need_hover))
 }
 
 #[cfg(test)]

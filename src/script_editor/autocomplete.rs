@@ -604,10 +604,10 @@ fn is_type_annotation_colon(src: &str, colon_pos: usize) -> bool {
     let Some(before_ident) = tokens.len().checked_sub(2).and_then(|i| tokens.get(i)) else {
         return false;
     };
-    if before_ident.tok == Tok::Keyword && before_ident.text == "local" {
+    if before_ident.tok == Tok::Keyword && matches!(before_ident.text, "local" | "const") {
         return true;
     }
-    // Check if inside `function ...(...)` parameter list or `local a, b:`.
+    // Check if inside `function ...(...)` parameter list or `local a, b:` / `const a, b:`.
     if before_ident.text == "(" || before_ident.text == "," {
         let mut depth = 0i32;
         for j in (0..tokens.len() - 1).rev() {
@@ -628,7 +628,7 @@ fn is_type_annotation_colon(src: &str, colon_pos: usize) -> bool {
                     }
                     depth -= 1;
                 }
-                "local" if depth == 0 => return true,
+                "local" | "const" if depth == 0 => return true,
                 "=" | ";" | "do" | "then" | "return" if depth == 0 => return false,
                 _ => {}
             }
@@ -1322,13 +1322,14 @@ fn build_script_index(
             }
         }
 
-        // `local function name(params...)`
+        // `local function name(params...)` / `const function name(params...)`
         if t.tok == Tok::Keyword
-            && t.text == "local"
+            && matches!(t.text, "local" | "const")
             && tokens
                 .get(i + 1)
                 .is_some_and(|n| n.tok == Tok::Keyword && n.text == "function")
         {
+            let decl_kw = t.text;
             if let Some(name_tok) = tokens.get(i + 2) {
                 if matches!(name_tok.tok, Tok::Plain | Tok::Global) {
                     let (params, next_i) = parse_param_list(&tokens, i + 3, api_db);
@@ -1339,7 +1340,7 @@ fn build_script_index(
                     idx.symbols.push(LocalSym {
                         name: name_tok.text.to_string(),
                         kind: ItemKind::Function,
-                        detail: format!("local function{sig}"),
+                        detail: format!("{decl_kw} function{sig}"),
                         pos: name_tok.range.start,
                     });
                     for (pname, pty) in params {
@@ -1473,8 +1474,9 @@ fn build_script_index(
             }
         }
 
-        // `local a[: Type], b[: Type] = rhs`
-        if t.tok == Tok::Keyword && t.text == "local" {
+        // `local a[: Type], b[: Type] = rhs` / `const a[: Type], b[: Type] = rhs`
+        if t.tok == Tok::Keyword && matches!(t.text, "local" | "const") {
+            let decl_kw = t.text;
             let mut j = i + 1;
             let mut bindings: Vec<(String, Option<InferredType>, usize)> = Vec::new();
             while j < tokens.len() {
@@ -1489,12 +1491,8 @@ fn build_script_index(
                     j += 1;
                     if let Some(type_tok) = tokens.get(j) {
                         ann = resolve_type_name(type_tok.text, api_db);
-                        j += 1;
-                        // Skip optional `?` (nullable type) or generic `<...>`.
-                        if tokens.get(j).is_some_and(|tk| tk.text == "?") {
-                            j += 1;
-                        }
                     }
+                    j = skip_scan_type(&tokens, src, j, &[",", "=", ";", "then", "do"]);
                 }
                 bindings.push((vname, ann, vpos));
                 if tokens.get(j).is_some_and(|tk| tk.text == ",") {
@@ -1533,9 +1531,9 @@ fn build_script_index(
                         ItemKind::Local
                     };
                     let detail = match (&inferred, kind) {
-                        (Some(ty), _) => format!("local : {}", ty.display_name()),
-                        (None, ItemKind::Function) => "local function".to_string(),
-                        (None, _) => "local".to_string(),
+                        (Some(ty), _) => format!("{decl_kw} : {}", ty.display_name()),
+                        (None, ItemKind::Function) => format!("{decl_kw} function"),
+                        (None, _) => decl_kw.to_string(),
                     };
                     if let Some(ty) = inferred {
                         if vpos <= cursor || !idx.var_types.contains_key(&vname) {
@@ -1568,7 +1566,7 @@ fn build_script_index(
                 });
                 j += 1;
                 if tokens.get(j).is_some_and(|tk| tk.text == ":") {
-                    j += 2; // skip `: Type`
+                    j = skip_scan_type(&tokens, src, j + 1, &[",", "=", "in", "do"]);
                 }
                 if tokens.get(j).is_some_and(|tk| tk.text == ",") {
                     j += 1;
@@ -1612,12 +1610,75 @@ fn build_script_index(
     idx
 }
 
+fn is_scan_arrow_gt(tokens: &[ScanTok<'_>], idx: usize) -> bool {
+    idx > 0
+        && tokens[idx].text == ">"
+        && tokens[idx - 1].text == "-"
+        && tokens[idx - 1].range.end == tokens[idx].range.start
+}
+
+fn skip_scan_type(tokens: &[ScanTok<'_>], src: &str, mut j: usize, stop_words: &[&str]) -> usize {
+    let mut depth = 0i32;
+    while j < tokens.len() {
+        let txt = tokens[j].text;
+        match txt {
+            "(" | "{" | "<" => depth += 1,
+            ")" | "}" => {
+                if depth > 0 {
+                    depth -= 1;
+                } else {
+                    break;
+                }
+            }
+            ">" if !is_scan_arrow_gt(tokens, j) => {
+                if depth > 0 {
+                    depth -= 1;
+                } else {
+                    break;
+                }
+            }
+            _ if depth == 0 && stop_words.contains(&txt) => break,
+            _ => {
+                if depth == 0
+                    && j > 0
+                    && src[tokens[j - 1].range.end..tokens[j].range.start].contains('\n')
+                    && !matches!(txt, "|" | "&" | "?" | ".")
+                    && !(txt == "-" && tokens.get(j + 1).is_some_and(|nt| nt.text == ">" && tokens[j].range.end == nt.range.start))
+                    && !matches!(tokens[j - 1].text, "|" | "&" | ":" | "::")
+                    && !is_scan_arrow_gt(tokens, j - 1)
+                {
+                    break;
+                }
+            }
+        }
+        j += 1;
+    }
+    j
+}
+
 fn parse_param_list(
     tokens: &[ScanTok<'_>],
-    start: usize,
+    mut start: usize,
     api_db: Option<&Api>,
 ) -> (Vec<(String, Option<InferredType>)>, usize) {
     let mut params = Vec::new();
+    // Skip optional generic type parameter list `<T, U...>`.
+    if tokens.get(start).is_some_and(|t| t.text == "<") {
+        let mut gd = 0i32;
+        while start < tokens.len() {
+            if tokens[start].text == "<" {
+                gd += 1;
+            } else if tokens[start].text == ">" && !is_scan_arrow_gt(tokens, start) {
+                gd -= 1;
+                start += 1;
+                if gd <= 0 {
+                    break;
+                }
+                continue;
+            }
+            start += 1;
+        }
+    }
     if tokens.get(start).is_none_or(|t| t.text != "(") {
         return (params, start);
     }
@@ -1625,13 +1686,16 @@ fn parse_param_list(
     let mut depth = 1usize;
     while j < tokens.len() && depth > 0 {
         match tokens[j].text {
-            "(" => depth += 1,
-            ")" => {
+            "(" | "{" | "<" => depth += 1,
+            ")" | "}" => {
                 depth -= 1;
                 if depth == 0 {
                     j += 1;
                     break;
                 }
+            }
+            ">" if !is_scan_arrow_gt(tokens, j) => {
+                depth = depth.saturating_sub(1);
             }
             "," => {}
             name if depth == 1 && matches!(tokens[j].tok, Tok::Plain | Tok::Global) => {
@@ -1642,9 +1706,19 @@ fn parse_param_list(
                     }
                     j += 2;
                     // Skip complex type annotations until `,` or `)` at depth 1.
-                    while j + 1 < tokens.len()
-                        && !matches!(tokens[j + 1].text, "," | ")")
-                    {
+                    let mut td = 0i32;
+                    while j + 1 < tokens.len() {
+                        let next = tokens[j + 1].text;
+                        if td == 0 && matches!(next, "," | ")") {
+                            break;
+                        }
+                        if matches!(next, "(" | "{" | "<") {
+                            td += 1;
+                        } else if matches!(next, ")" | "}")
+                            || (next == ">" && !is_scan_arrow_gt(tokens, j + 1))
+                        {
+                            td = (td - 1).max(0);
+                        }
                         j += 1;
                     }
                 }
@@ -1674,7 +1748,7 @@ fn find_expr_end(tokens: &[ScanTok<'_>], start: usize) -> usize {
             _ if depth == 0 && tk.tok == Tok::Keyword => {
                 if matches!(
                     tk.text,
-                    "local" | "function" | "if" | "for" | "while" | "repeat" | "return"
+                    "local" | "const" | "function" | "if" | "for" | "while" | "repeat" | "return"
                         | "end" | "else" | "elseif" | "until" | "do" | "then" | "type" | "export"
                 ) {
                     break;
@@ -2730,13 +2804,13 @@ pub fn show_popup(
 // ------------------------------------------------------------------ static catalogs
 
 const LUAU_KEYWORDS: &[&str] = &[
-    "and", "break", "continue", "do", "else", "elseif", "end", "export", "false", "for",
+    "and", "break", "const", "continue", "do", "else", "elseif", "end", "export", "false", "for",
     "function", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true",
     "type", "until", "while",
 ];
 
 const LUAU_PRIMITIVE_TYPES: &[&str] = &[
-    "number", "string", "boolean", "nil", "any", "unknown", "never", "thread", "buffer", "table",
+    "number", "string", "boolean", "nil", "any", "unknown", "never", "thread", "buffer", "vector", "table",
 ];
 
 const LUAU_GLOBALS: &[(&str, ItemKind, &str)] = &[
@@ -2752,6 +2826,7 @@ const LUAU_GLOBALS: &[(&str, ItemKind, &str)] = &[
     ("string", ItemKind::Global, "library"),
     ("table", ItemKind::Global, "library"),
     ("buffer", ItemKind::Global, "library"),
+    ("vector", ItemKind::Global, "library"),
     ("bit32", ItemKind::Global, "library"),
     ("utf8", ItemKind::Global, "library"),
     ("os", ItemKind::Global, "library"),
@@ -2862,6 +2937,7 @@ fn is_library_name(name: &str) -> bool {
             | "table"
             | "task"
             | "buffer"
+            | "vector"
             | "bit32"
             | "utf8"
             | "os"
@@ -2931,6 +3007,9 @@ fn library_members(lib: &str) -> &'static [(&'static str, ItemKind, &'static str
             ("fmod", ItemKind::Function, "math.fmod(x, y)"),
             ("frexp", ItemKind::Function, "math.frexp(x)"),
             ("huge", ItemKind::Field, "number"),
+            ("isfinite", ItemKind::Function, "math.isfinite(x)"),
+            ("isinf", ItemKind::Function, "math.isinf(x)"),
+            ("isnan", ItemKind::Function, "math.isnan(x)"),
             ("ldexp", ItemKind::Function, "math.ldexp(m, e)"),
             ("lerp", ItemKind::Function, "math.lerp(a, b, t)"),
             ("log", ItemKind::Function, "math.log(x, base?)"),
@@ -3003,25 +3082,47 @@ fn library_members(lib: &str) -> &'static [(&'static str, ItemKind, &'static str
             ("fill", ItemKind::Function, "buffer.fill(b, offset, value, count?)"),
             ("fromstring", ItemKind::Function, "buffer.fromstring(s)"),
             ("len", ItemKind::Function, "buffer.len(b)"),
+            ("readbits", ItemKind::Function, "buffer.readbits(b, bitOffset, bitCount)"),
             ("readf32", ItemKind::Function, "buffer.readf32(b, offset)"),
             ("readf64", ItemKind::Function, "buffer.readf64(b, offset)"),
             ("readi8", ItemKind::Function, "buffer.readi8(b, offset)"),
             ("readi16", ItemKind::Function, "buffer.readi16(b, offset)"),
             ("readi32", ItemKind::Function, "buffer.readi32(b, offset)"),
+            ("readinteger", ItemKind::Function, "buffer.readinteger(b, offset)"),
             ("readstring", ItemKind::Function, "buffer.readstring(b, offset, count)"),
             ("readu8", ItemKind::Function, "buffer.readu8(b, offset)"),
             ("readu16", ItemKind::Function, "buffer.readu16(b, offset)"),
             ("readu32", ItemKind::Function, "buffer.readu32(b, offset)"),
             ("tostring", ItemKind::Function, "buffer.tostring(b)"),
+            ("writebits", ItemKind::Function, "buffer.writebits(b, bitOffset, bitCount, v)"),
             ("writef32", ItemKind::Function, "buffer.writef32(b, offset, v)"),
             ("writef64", ItemKind::Function, "buffer.writef64(b, offset, v)"),
             ("writei8", ItemKind::Function, "buffer.writei8(b, offset, v)"),
             ("writei16", ItemKind::Function, "buffer.writei16(b, offset, v)"),
             ("writei32", ItemKind::Function, "buffer.writei32(b, offset, v)"),
+            ("writeinteger", ItemKind::Function, "buffer.writeinteger(b, offset, v)"),
             ("writestring", ItemKind::Function, "buffer.writestring(b, offset, s, count?)"),
             ("writeu8", ItemKind::Function, "buffer.writeu8(b, offset, v)"),
             ("writeu16", ItemKind::Function, "buffer.writeu16(b, offset, v)"),
             ("writeu32", ItemKind::Function, "buffer.writeu32(b, offset, v)"),
+        ],
+        "vector" => &[
+            ("abs", ItemKind::Function, "vector.abs(v)"),
+            ("angle", ItemKind::Function, "vector.angle(a, b, axis?)"),
+            ("ceil", ItemKind::Function, "vector.ceil(v)"),
+            ("clamp", ItemKind::Function, "vector.clamp(v, min, max)"),
+            ("create", ItemKind::Function, "vector.create(x, y, z?)"),
+            ("cross", ItemKind::Function, "vector.cross(a, b)"),
+            ("dot", ItemKind::Function, "vector.dot(a, b)"),
+            ("floor", ItemKind::Function, "vector.floor(v)"),
+            ("lerp", ItemKind::Function, "vector.lerp(a, b, t)"),
+            ("magnitude", ItemKind::Function, "vector.magnitude(v)"),
+            ("max", ItemKind::Function, "vector.max(...)"),
+            ("min", ItemKind::Function, "vector.min(...)"),
+            ("normalize", ItemKind::Function, "vector.normalize(v)"),
+            ("one", ItemKind::Field, "vector"),
+            ("sign", ItemKind::Function, "vector.sign(v)"),
+            ("zero", ItemKind::Field, "vector"),
         ],
         "bit32" => &[
             ("arshift", ItemKind::Function, "bit32.arshift(x, disp)"),
@@ -3070,6 +3171,7 @@ fn library_members(lib: &str) -> &'static [(&'static str, ItemKind, &'static str
         "coroutine" => &[
             ("close", ItemKind::Function, "coroutine.close(co)"),
             ("create", ItemKind::Function, "coroutine.create(f)"),
+            ("finally", ItemKind::Function, "coroutine.finally(f)"),
             ("isyieldable", ItemKind::Function, "coroutine.isyieldable()"),
             ("resume", ItemKind::Function, "coroutine.resume(co, ...)"),
             ("running", ItemKind::Function, "coroutine.running()"),
@@ -3107,6 +3209,7 @@ fn library_members(lib: &str) -> &'static [(&'static str, ItemKind, &'static str
             ("fromAxisAngle", ItemKind::Function, "CFrame.fromAxisAngle(v, r)"),
             ("fromMatrix", ItemKind::Function, "CFrame.fromMatrix(pos, vx, vy, vz?)"),
             ("fromOrientation", ItemKind::Function, "CFrame.fromOrientation(rx, ry, rz)"),
+            ("fromRotationBetweenVectors", ItemKind::Function, "CFrame.fromRotationBetweenVectors(from, to)"),
             ("lookAt", ItemKind::Function, "CFrame.lookAt(at, lookAt, up?)"),
             ("lookAlong", ItemKind::Function, "CFrame.lookAlong(at, direction, up?)"),
             ("identity", ItemKind::Property, "CFrame"),
@@ -4107,5 +4210,42 @@ mod tests {
         assert_eq!(&text[sel2.0..sel2.1], "args");
         let (_, finished2) = sess.advance().unwrap();
         assert!(finished2);
+    }
+
+    #[test]
+    fn completes_const_bindings_vector_library_and_interpolated_expressions() {
+        let src = concat!(
+            "const TAG_NAME = \"hi\"\n",
+            "const self2: (...any) -> ...any = debug.info\n",
+            "const function helper<T>(x: T)\n",
+            "    return x\n",
+            "end\n",
+            "local s = `prefix {TAG_|}`\n",
+        );
+        let items = complete_at(src, None, None, &CFG, true);
+        let names = labels(&items);
+        assert!(
+            names.contains(&"TAG_NAME"),
+            "expected const TAG_NAME inside backtick interpolation, got: {names:?}"
+        );
+
+        let src_self2 = concat!(
+            "const self2: (...any) -> ...any = debug.info\n",
+            "sel|",
+        );
+        let items2 = complete_at(src_self2, None, None, &CFG, true);
+        let names2 = labels(&items2);
+        assert!(
+            names2.contains(&"self2"),
+            "expected typed const self2 in completions, got: {names2:?}"
+        );
+
+        let src_vec = "local v = vector.|";
+        let items_vec = complete_at(src_vec, None, None, &CFG, false);
+        let names_vec = labels(&items_vec);
+        assert!(
+            names_vec.contains(&"create") && names_vec.contains(&"magnitude"),
+            "expected vector library members, got: {names_vec:?}"
+        );
     }
 }

@@ -149,7 +149,7 @@ pub fn install(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                std::thread::spawn(move || {
+                crate::runtime::domains::spawn_io(move || {
                     let response = (|| {
                         let s = session()?;
                         let r = request.execute(&s, context).map_err(|e| e.to_string())?;

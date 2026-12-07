@@ -17,6 +17,10 @@ struct Session {
 }
 
 fn dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    if let Some(ext) = crate::android_ffi::logs_dir() {
+        return ext;
+    }
     crate::paths::cache().join("rustudio").join("logs")
 }
 
@@ -27,15 +31,8 @@ pub fn path() -> Option<&'static Path> {
 pub fn open_folder() -> io::Result<()> {
     let dir = dir();
     fs::create_dir_all(&dir)?;
-    let opener = if cfg!(windows) {
-        "explorer"
-    } else if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
     if std::env::var_os("RUSTUDIO_NO_OPEN").is_none() {
-        std::process::Command::new(opener).arg(dir).spawn()?;
+        crate::platform::open_path(&dir)?;
     }
     Ok(())
 }
@@ -107,8 +104,13 @@ impl ::log::Log for DiagnosticLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
+        let text = record.args().to_string();
+        #[cfg(target_os = "android")]
+        {
+            write_android_logcat(record.level(), record.target(), &text);
+            crate::android_telemetry::record_log(record.level(), record.target(), &text);
+        }
         if let Some(session) = SESSION.get() {
-            let text = record.args().to_string();
             if let Ok(mut file) = session.file.lock() {
                 write_record(&mut file, record.level(), record.target(), &text);
             }
@@ -116,6 +118,26 @@ impl ::log::Log for DiagnosticLogger {
     }
 
     fn flush(&self) {}
+}
+
+#[cfg(target_os = "android")]
+fn write_android_logcat(level: ::log::Level, target: &str, text: &str) {
+    use android_log_sys::{__android_log_write, LogPriority};
+    let prio = match level {
+        ::log::Level::Error => LogPriority::ERROR,
+        ::log::Level::Warn => LogPriority::WARN,
+        ::log::Level::Info => LogPriority::INFO,
+        ::log::Level::Debug => LogPriority::DEBUG,
+        ::log::Level::Trace => LogPriority::VERBOSE,
+    } as std::os::raw::c_int;
+    let sanitized = sanitize_log_text(text);
+    let msg = format!("{target}: {sanitized}");
+    if let Ok(c_msg) = std::ffi::CString::new(msg.replace('\0', " ")) {
+        // SAFETY: both pointers are valid NUL-terminated C strings.
+        unsafe {
+            __android_log_write(prio, c"Rustudio".as_ptr(), c_msg.as_ptr());
+        }
+    }
 }
 
 fn sanitize_log_text(text: &str) -> std::borrow::Cow<'_, str> {

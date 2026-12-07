@@ -541,6 +541,28 @@ impl SleepStage {
                 }
             }
         }
+        // An assembly out of the kernel (state 5) never has an awake assembly on a
+        // constraint beside it: the neighbour test puts it no further than 4 while one
+        // is awake. When the awake side woke later (a car's chassis given a force while
+        // its wheels slept), the joint's rows held the chassis to the absent wheels as
+        // to the world and the car never moved; the partner comes back with it
+        // [inferred from the neighbour test's rule, as the contact case above;
+        // not read from Studio].
+        let sl = |h: Option<rapier3d::prelude::RigidBodyHandle>| h.map(|h| b.slot(h)).unwrap_or(NONE);
+        for inst in w.joints.insts.iter().flatten() {
+            if !inst.in_world {
+                continue;
+            }
+            let (x, y) = (sl(inst.a.body), sl(inst.b.body));
+            if x == NONE || y == NONE || x == y || !dynamic(b, x) || !dynamic(b, y) {
+                continue;
+            }
+            for (x, y) in [(x, y), (y, x)] {
+                if st(b, x as usize).state == AWAKE && st(b, y as usize).state == ASLEEP_OUT {
+                    self.wake.push(y);
+                }
+            }
+        }
         for i in 0..self.wake.len() {
             let s = self.wake[i] as usize;
             if st(b, s).state != AWAKE {

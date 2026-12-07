@@ -39,7 +39,7 @@ mod terrain;
 #[path = "world_misc.rs"]
 pub mod misc;
 #[path = "world_controls.rs"]
-mod controls;
+pub mod controls;
 #[path = "world_drag.rs"]
 pub mod drag;
 

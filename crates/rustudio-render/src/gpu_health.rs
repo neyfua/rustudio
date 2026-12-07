@@ -148,6 +148,9 @@ pub fn lost() -> Option<&'static str> {
 /// start) instead of a frozen window.
 pub fn check() {
     if let Some(why) = lost() {
+        #[cfg(target_arch = "wasm32")]
+        panic!("{why}. The browser lost the WebGPU device; reload with ?webgl=1 to use WebGL2.");
+        #[cfg(not(target_arch = "wasm32"))]
         panic!("{why}. Update the graphics driver; WGPU_BACKEND=dx12 or WGPU_BACKEND=vulkan picks the other graphics API.");
     }
 }

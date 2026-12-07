@@ -70,43 +70,90 @@ fn nearest(points: &[(Vec3, usize)], p: Vec3, k: usize, best: &mut Vec<(f32, usi
     }
 }
 
+/// Columns eliminated together in [`solve`]: the rows below take their
+/// updates from these pivot rows while each row is in cache, instead of the
+/// whole trailing matrix streaming through memory once per column (a cage
+/// of 2000 centres is a 32 MB matrix).
+const PANEL: usize = 32;
+
 /// Solves A x = b in place by LU with partial pivoting (f64, dense).
+///
+/// Blocked: a panel of columns is eliminated within itself first, keeping
+/// each row's multipliers; the columns right of it (and `rhs`) then take
+/// the panel's updates row by row. Every element gets the same updates,
+/// with the same multipliers and in the same order, as column-by-column
+/// elimination, so the answer is the same to the bit (test
+/// `solve_matches_the_plain_elimination_to_the_bit`); the rows are slices,
+/// so the updates compile to vector code without bound checks.
 fn solve(a: &mut [f64], n: usize, rhs: &mut [f64], m: usize) -> bool {
-    for c in 0..n {
-        let mut piv = c;
-        let mut best = a[c * n + c].abs();
-        for r in c + 1..n {
-            let v = a[r * n + c].abs();
-            if v > best {
-                best = v;
-                piv = r;
+    // f[r * PANEL + j]: row r's multiplier for the panel's column j (0: none).
+    let mut f = vec![0f64; n * PANEL];
+    let mut c0 = 0;
+    while c0 < n {
+        let c1 = (c0 + PANEL).min(n);
+        f.fill(0.0);
+        for c in c0..c1 {
+            let mut piv = c;
+            let mut best = a[c * n + c].abs();
+            for r in c + 1..n {
+                let v = a[r * n + c].abs();
+                if v > best {
+                    best = v;
+                    piv = r;
+                }
+            }
+            if best < 1e-12 {
+                return false;
+            }
+            if piv != c {
+                // (the rows' updates still owed to the right of the panel
+                // go with them: their multipliers)
+                for k in 0..n {
+                    a.swap(c * n + k, piv * n + k);
+                }
+                for k in 0..m {
+                    rhs.swap(c * m + k, piv * m + k);
+                }
+                for k in 0..PANEL {
+                    f.swap(c * PANEL + k, piv * PANEL + k);
+                }
+            }
+            let d = a[c * n + c];
+            let (top, below) = a.split_at_mut((c + 1) * n);
+            let pivot = &top[c * n + c + 1..c * n + c1];
+            for (i, row) in below.chunks_exact_mut(n).enumerate() {
+                let fr = row[c] / d;
+                if fr == 0.0 {
+                    continue;
+                }
+                row[c] = 0.0;
+                f[(c + 1 + i) * PANEL + c - c0] = fr;
+                for (x, y) in row[c + 1..c1].iter_mut().zip(pivot) {
+                    *x -= fr * *y;
+                }
             }
         }
-        if best < 1e-12 {
-            return false;
-        }
-        if piv != c {
-            for k in 0..n {
-                a.swap(c * n + k, piv * n + k);
-            }
-            for k in 0..m {
-                rhs.swap(c * m + k, piv * m + k);
-            }
-        }
-        let d = a[c * n + c];
-        for r in c + 1..n {
-            let f = a[r * n + c] / d;
-            if f == 0.0 {
-                continue;
-            }
-            a[r * n + c] = 0.0;
-            for k in c + 1..n {
-                a[r * n + k] -= f * a[c * n + k];
-            }
-            for k in 0..m {
-                rhs[r * m + k] -= f * rhs[c * m + k];
+        // The panel's updates right of it, rows in order (a pivot row is
+        // final before the rows below read it).
+        for r in c0 + 1..n {
+            let (top, rest) = a.split_at_mut(r * n);
+            let row = &mut rest[c1..n];
+            let (rtop, rrest) = rhs.split_at_mut(r * m);
+            let rrow = &mut rrest[..m];
+            for c in c0..c1.min(r) {
+                let fr = f[r * PANEL + c - c0];
+                if fr == 0.0 {
+                    continue;
+                }
+                for (x, y) in row.iter_mut().zip(&top[c * n + c1..(c + 1) * n]) {
+                    *x -= fr * *y;
+                }
+                for (x, y) in rrow.iter_mut().zip(&rtop[c * m..(c + 1) * m]) {
+                    *x -= fr * *y;
+                }
             }
         }
+        c0 = c1;
     }
     for c in (0..n).rev() {
         let d = a[c * n + c];
@@ -318,5 +365,90 @@ mod tests {
         let w = weld(&c);
         assert_eq!(w.len(), 26);
         assert_eq!(w[0].1, 26);
+    }
+
+    /// The elimination before it worked on row slices: index loops.
+    fn solve_plain(a: &mut [f64], n: usize, rhs: &mut [f64], m: usize) -> bool {
+        for c in 0..n {
+            let mut piv = c;
+            let mut best = a[c * n + c].abs();
+            for r in c + 1..n {
+                if a[r * n + c].abs() > best {
+                    best = a[r * n + c].abs();
+                    piv = r;
+                }
+            }
+            if best < 1e-12 {
+                return false;
+            }
+            if piv != c {
+                for k in 0..n {
+                    a.swap(c * n + k, piv * n + k);
+                }
+                for k in 0..m {
+                    rhs.swap(c * m + k, piv * m + k);
+                }
+            }
+            let d = a[c * n + c];
+            for r in c + 1..n {
+                let f = a[r * n + c] / d;
+                if f == 0.0 {
+                    continue;
+                }
+                a[r * n + c] = 0.0;
+                for k in c + 1..n {
+                    a[r * n + k] -= f * a[c * n + k];
+                }
+                for k in 0..m {
+                    rhs[r * m + k] -= f * rhs[c * m + k];
+                }
+            }
+        }
+        for c in (0..n).rev() {
+            let d = a[c * n + c];
+            for k in 0..m {
+                let mut s = rhs[c * m + k];
+                for j in c + 1..n {
+                    s -= a[c * n + j] * rhs[j * m + k];
+                }
+                rhs[c * m + k] = s / d;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn solve_matches_the_plain_elimination_to_the_bit() {
+        // An RBF system like fit_points_near's: distances between scattered
+        // centres, the affine block, three right-hand sides.
+        let n = 300;
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f32 / (1u64 << 53) as f32 * 4.0 - 2.0
+        };
+        let c: Vec<Vec3> = (0..n).map(|_| Vec3::new(next(), next(), next())).collect();
+        let dim = n + 4;
+        let mut a = vec![0f64; dim * dim];
+        let mut rhs = vec![0f64; dim * 3];
+        for i in 0..n {
+            for j in 0..n {
+                a[i * dim + j] = c[i].distance(c[j]) as f64;
+            }
+            for (k, v) in [1.0, c[i].x as f64, c[i].y as f64, c[i].z as f64].into_iter().enumerate() {
+                a[i * dim + n + k] = v;
+                a[(n + k) * dim + i] = v;
+            }
+            for k in 0..3 {
+                rhs[i * 3 + k] = next() as f64;
+            }
+        }
+        let (mut a2, mut rhs2) = (a.clone(), rhs.clone());
+        assert!(solve(&mut a, dim, &mut rhs, 3));
+        assert!(solve_plain(&mut a2, dim, &mut rhs2, 3));
+        assert!(rhs.iter().zip(&rhs2).all(|(x, y)| x.to_bits() == y.to_bits()));
+        assert!(a.iter().zip(&a2).all(|(x, y)| x.to_bits() == y.to_bits()));
     }
 }

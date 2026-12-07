@@ -369,10 +369,14 @@ impl<Tab> DockState<Tab> {
     #[inline]
     pub fn focused_leaf(&self) -> Option<NodePath> {
         let surface = self.focused_surface?;
-        self[surface].focused_leaf().map(|leaf| NodePath {
-            surface,
-            node: leaf,
-        })
+        self.surfaces
+            .get(surface.0)?
+            .node_tree()?
+            .focused_leaf()
+            .map(|leaf| NodePath {
+                surface,
+                node: leaf,
+            })
     }
 
     /// Removes a tab at the specified `path`.
@@ -466,7 +470,10 @@ impl<Tab> DockState<Tab> {
     ///
     /// If no leaf is available then a new leaf will be created.
     pub fn push_to_focused_leaf(&mut self, tab: Tab) {
-        let surface_index = self.focused_surface.unwrap_or(SurfaceIndex::main());
+        let surface_index = self
+            .focused_surface
+            .filter(|s| s.0 < self.surfaces.len())
+            .unwrap_or(SurfaceIndex::main());
         self.ensure_tree(surface_index);
         self[surface_index].push_to_focused_leaf(tab)
     }
@@ -625,16 +632,27 @@ impl<Tab> DockState<Tab> {
             focused_surface,
             translations,
         } = self;
-        let surfaces = surfaces
-            .iter()
-            .filter_map(|surface| {
-                let surface = surface.filter_map_tabs(&mut function);
-                (!surface.is_empty()).then_some(surface)
-            })
-            .collect();
+        let mut new_surfaces = Vec::with_capacity(surfaces.len());
+        let mut new_focused = None;
+        for (old_idx, surface) in surfaces.iter().enumerate() {
+            let mapped = surface.filter_map_tabs(&mut function);
+            if old_idx == 0 || !mapped.is_empty() {
+                let new_idx = SurfaceIndex(new_surfaces.len());
+                if *focused_surface == Some(SurfaceIndex(old_idx)) && !mapped.is_empty() {
+                    new_focused = Some(new_idx);
+                }
+                new_surfaces.push(mapped);
+            }
+        }
+        if new_focused.is_none()
+            && focused_surface.is_some()
+            && new_surfaces.first().is_some_and(|s| !s.is_empty())
+        {
+            new_focused = Some(SurfaceIndex::main());
+        }
         DockState {
-            surfaces,
-            focused_surface: *focused_surface,
+            surfaces: new_surfaces,
+            focused_surface: new_focused,
             translations: translations.clone(),
         }
     }

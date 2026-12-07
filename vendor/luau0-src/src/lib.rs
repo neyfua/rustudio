@@ -182,6 +182,23 @@ impl Build {
             }
         }
 
+        // rustudio: Luau raises its errors as C++ exceptions (no
+        // LUA_USE_LONGJMP) and frees temporaries in destructors as they
+        // unwind (lvmload.cpp TempBuffer). cc passes no /EH flag to an
+        // MSVC-style compiler, and cl.exe without one catches C++ exceptions
+        // but runs no destructors on the way out: a bytecode load failing
+        // while it held a buffer (a constant table keyed by a nil constant)
+        // leaked it, and lua_close then failed close_state's
+        // `g->freepages[i] == NULL` assert, a __debugbreak (the engine lib
+        // tests died on Windows CI with STATUS_BREAKPOINT in
+        // damaged_bytecode_fails_the_load; reproduced with cl.exe 19.52
+        // under wine, 2026-12-05). /EHs unwinds as GCC and Clang do
+        // elsewhere; without `c`, an extern "C" function (the lua_* API)
+        // may throw too, as it does.
+        if config.get_compiler().is_like_msvc() {
+            config.flag("/EHs");
+        }
+
         // Extra compiler flags and include directories for the vendored C++.
         //
         // `LUAU_CXXFLAGS` is split on whitespace and appended to the compiler

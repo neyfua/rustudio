@@ -16,6 +16,7 @@ import { createRbxWsRelay } from "./rbx-ws-relay.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DIST = path.resolve(process.env.DIST_DIR || path.join(ROOT, "dist"));
+const ANDROID_DIR = path.resolve(process.env.ANDROID_DIR || path.join(ROOT, "android"));
 const STUDIO_PACKS_DIRS = [
   process.env.STUDIO_PACKS_DIR ? path.resolve(process.env.STUDIO_PACKS_DIR) : null,
   path.join(ROOT, "studio-packs"),
@@ -83,6 +84,17 @@ function isStudioPackPath(rel) {
 }
 
 function resolveStaticFile(rel) {
+  if (rel.startsWith("android/")) {
+    const sub = rel.slice("android/".length);
+    const full = path.resolve(ANDROID_DIR, sub);
+    if (!isInsideDir(ANDROID_DIR, full)) return null;
+    try {
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+        return full;
+      }
+    } catch {}
+    return null;
+  }
   const dirs = isStudioPackPath(rel) ? STUDIO_PACKS_DIRS : [DIST];
   for (const baseDir of dirs) {
     const full = path.resolve(baseDir, rel);
@@ -109,11 +121,12 @@ const MIME = {
   ".webmanifest": "application/manifest+json; charset=utf-8",
   ".gz": "application/octet-stream",
   ".bin": "application/octet-stream",
+  ".apk": "application/vnd.android.package-archive",
 };
 
 function cacheHeader(urlPath) {
-  if (urlPath === "/" || urlPath === "/index.html") {
-    // Always fetch fresh index.html so mobile Safari / PWAs never reload a stale WASM hash.
+  if (urlPath === "/" || urlPath === "/index.html" || urlPath === "/android/latest.json") {
+    // Always fetch fresh index.html and Android update manifest.
     return "no-cache, no-store, must-revalidate";
   }
   if (urlPath.endsWith(".pack.gz") || urlPath === "/DataModelPatch.rbxm") {
@@ -363,6 +376,24 @@ function handle(req, res) {
     res.end();
     return;
   }
+  if (urlPath === "/android" || urlPath === "/android/" || urlPath === "/android/latest.apk") {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(path.join(ANDROID_DIR, "latest.json"), "utf8"));
+      const rawTarget = manifest?.apks?.["arm64-v8a"]?.url || manifest?.page || manifest?.url;
+      const target = typeof rawTarget === "string" && rawTarget.trim() ? rawTarget.trim() : null;
+      if (target) {
+        res.writeHead(302, {
+          Location: target,
+          "Cache-Control": "no-cache, no-store, must-revalidate",
+        });
+        res.end();
+        return;
+      }
+    } catch {}
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("No Android APK published yet");
+    return;
+  }
   const rel = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
   const full = resolveStaticFile(rel);
   if (!full) {
@@ -377,7 +408,7 @@ function handle(req, res) {
 
   let servePath = full;
   let encoding = null;
-  if (ext !== ".gz" && ext !== ".png" && ext !== ".jpg") {
+  if (ext !== ".gz" && ext !== ".png" && ext !== ".jpg" && ext !== ".apk") {
     if (ae.includes("br") && fs.existsSync(full + ".br")) {
       servePath = full + ".br";
       encoding = "br";
@@ -417,7 +448,13 @@ function handle(req, res) {
 
 for (const host of HOSTS) {
   const srv = http.createServer(handle);
-  attachUdpRelay(srv);
+  attachUdpRelay(srv, {
+    onLog: (msg) => {
+      const line = `[relay ${new Date().toISOString()}] ${msg}\n`;
+      process.stdout.write(line);
+      appendDiagLog(line);
+    },
+  });
   srv.on("upgrade", (req, socket, head) => {
     if (rbxWsRelay.handleUpgrade(req, socket, head)) return;
     mcpRelay.handleUpgrade(req, socket, head);

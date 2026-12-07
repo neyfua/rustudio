@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 use rustudio_core::ios_dialog as rfd;
 
 use rbx_dom_weak::types::Ref;
@@ -26,6 +26,8 @@ pub enum Purpose {
     SaveSelection { selection: Vec<Ref>, document: u64 },
     ExportObj { selection: Vec<Ref>, document: u64 },
     ExportGltf { selection: Vec<Ref>, document: u64 },
+    /// Explorer > Save / Export > Export Audio/Image/Mesh/Animation raw file.
+    ExportAssetFile { uri: String, unwrap_decal: bool },
     /// Plugins > Save as Local Plugin: the selection when the dialog opened.
     SaveLocalPlugin(Vec<Ref>),
     /// Plugins > Import Local Plugin(s) on Web: `.lua`/`.luau`/`.rbxm`/`.rbxmx`.
@@ -203,18 +205,35 @@ impl Dialogs {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn start_dropped(&mut self, file: std::sync::Arc<dyn egui::DroppedFile + Send + Sync>) {
+    pub fn start_dropped(
+        &mut self,
+        file: std::sync::Arc<dyn egui::DroppedFile + Send + Sync>,
+        start_visible: bool,
+    ) {
         if self.busy() {
             return;
         }
+        let name = file
+            .path()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "place.rbxl".to_string());
+        let ext = std::path::Path::new(&name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let purpose = if !start_visible
+            && !matches!(ext.as_str(), "rbxl" | "rbxlx")
+            && rustudio_core::asset_import::is_supported_import_ext(&ext)
+        {
+            Purpose::InsertModel
+        } else {
+            Purpose::OpenPlace
+        };
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            let name = file
-                .path()
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "place.rbxl".to_string());
             let picked = match file.bytes_async().await {
                 Ok(bytes) => Some((name, bytes)),
                 Err(_) => None,
@@ -224,7 +243,7 @@ impl Dialogs {
                 c.request_repaint();
             }
         });
-        self.pending_bytes = Some((Purpose::OpenPlace, rx));
+        self.pending_bytes = Some((purpose, rx));
     }
 
     #[cfg(target_arch = "wasm32")]

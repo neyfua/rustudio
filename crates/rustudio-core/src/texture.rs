@@ -1,5 +1,6 @@
-//! Texture decoding to RGBA8: PNG and JPEG through the `image` crate, DDS
-//! (BC1/BC2/BC3 and uncompressed RGB(A)) with a small built-in decoder.
+//! Texture decoding to RGBA8: PNG, JPEG, BMP and TGA through the `image`
+//! crate, DDS (BC1/BC2/BC3 and uncompressed RGB(A)) with a small built-in
+//! decoder.
 //!
 //! Only the top mip level / first array slice of a DDS is decoded. All reads
 //! are bounds-checked; malformed input yields `Err(String)`, never a panic.
@@ -13,9 +14,95 @@ pub struct Rgba {
     pub pixels: Vec<u8>,
 }
 
-/// Decodes PNG, JPEG or DDS bytes, detected by magic number, returning both the
-/// decoded RGBA pixels (possibly downsampled on mobile browsers to `mobile_max_dim`)
-/// and the original `[width, height]` of the source image before downsampling.
+/// True when `bytes` begins with a valid BMP header (`BM` + known DIB header size).
+pub fn is_bmp(bytes: &[u8]) -> bool {
+    if bytes.len() < 26 || !bytes.starts_with(b"BM") {
+        return false;
+    }
+    let dib = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+    matches!(dib, 12 | 40 | 52 | 56 | 64 | 108 | 124)
+}
+
+/// True when `bytes` looks like a valid TGA image (checked after fixed-magic
+/// formats and Roblox XML/binary headers).
+pub fn is_tga(bytes: &[u8]) -> bool {
+    if bytes.len() < 18 {
+        return false;
+    }
+    // Never mistake text/XML, binary .rbxm, or other container headers for TGA.
+    if bytes.starts_with(b"<roblox")
+        || bytes.starts_with(b"<?xml")
+        || bytes.starts_with(b"GIF8")
+        || bytes.starts_with(b"RIFF")
+        || bytes.starts_with(b"\xabKTX")
+    {
+        return false;
+    }
+    let id_len = bytes[0] as usize;
+    let color_map_type = bytes[1];
+    let image_type = bytes[2];
+    let cm_len = u16::from_le_bytes([bytes[5], bytes[6]]) as usize;
+    let cm_depth = bytes[7];
+    let width = u16::from_le_bytes([bytes[12], bytes[13]]) as usize;
+    let height = u16::from_le_bytes([bytes[14], bytes[15]]) as usize;
+    let bpp = bytes[16];
+    let desc = bytes[17];
+    if color_map_type > 1 || !matches!(image_type, 1 | 2 | 3 | 9 | 10 | 11) {
+        return false;
+    }
+    if width == 0 || height == 0 || !matches!(bpp, 8 | 15 | 16 | 24 | 32) {
+        return false;
+    }
+    if desc & 0xC0 != 0 {
+        return false;
+    }
+    if color_map_type == 0 {
+        if cm_len != 0 || cm_depth != 0 {
+            return false;
+        }
+    } else if cm_len == 0 || !matches!(cm_depth, 15 | 16 | 24 | 32) {
+        return false;
+    }
+    let palette_bytes = if color_map_type == 1 {
+        cm_len.saturating_mul((cm_depth as usize).div_ceil(8))
+    } else {
+        0
+    };
+    let header_end = 18usize.saturating_add(id_len).saturating_add(palette_bytes);
+    if bytes.len() <= header_end {
+        return false;
+    }
+    if bytes.ends_with(b"TRUEVISION-XFILE.\0") {
+        return true;
+    }
+    match image_type {
+        // Uncompressed: require full pixel payload to avoid matching arbitrary blobs.
+        1 | 2 | 3 => {
+            let need = width
+                .saturating_mul(height)
+                .saturating_mul((bpp as usize).div_ceil(8));
+            bytes.len() >= header_end.saturating_add(need)
+        }
+        // RLE: require valid origin/alpha bits and non-trivial payload.
+        9 | 10 | 11 => (desc & 0x0F) <= 8 && bytes.len() > header_end + 1,
+        _ => false,
+    }
+}
+
+/// True when `bytes` matches an image format [`decode_with_orig_size`] supports
+/// (PNG, JPEG, DDS, BMP or TGA).
+pub fn is_supported_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(b"DDS ")
+        || is_bmp(bytes)
+        || is_tga(bytes)
+}
+
+/// Decodes PNG, JPEG, DDS, BMP or TGA bytes, detected by header, returning both
+/// the decoded RGBA pixels (possibly downsampled on mobile browsers to
+/// `mobile_max_dim`) and the original `[width, height]` of the source image
+/// before downsampling.
 pub fn decode_with_orig_size(bytes: &[u8], mobile_max_dim: u32) -> Result<(Rgba, [u32; 2]), String> {
     let img = if bytes.starts_with(b"\x89PNG") {
         decode_with_image(bytes, image::ImageFormat::Png)?
@@ -23,6 +110,10 @@ pub fn decode_with_orig_size(bytes: &[u8], mobile_max_dim: u32) -> Result<(Rgba,
         decode_with_image(bytes, image::ImageFormat::Jpeg)?
     } else if bytes.starts_with(b"DDS ") {
         decode_dds(bytes)?
+    } else if is_bmp(bytes) {
+        decode_with_image(bytes, image::ImageFormat::Bmp)?
+    } else if is_tga(bytes) {
+        decode_with_image(bytes, image::ImageFormat::Tga)?
     } else {
         let head: Vec<String> = bytes.iter().take(4).map(|b| format!("{b:02x}")).collect();
         return Err(format!(
@@ -31,23 +122,24 @@ pub fn decode_with_orig_size(bytes: &[u8], mobile_max_dim: u32) -> Result<(Rgba,
         ));
     };
     let orig = [img.width, img.height];
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     let img = if crate::rustudio_settings::mobile_ui() && mobile_max_dim > 0 {
         downsample_max(img, mobile_max_dim)
     } else {
         img
     };
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     let _ = mobile_max_dim;
     Ok((img, orig))
 }
 
 /// Decodes PNG, JPEG or DDS bytes, detected by magic number.
 pub fn decode(bytes: &[u8]) -> Result<Rgba, String> {
-    decode_with_orig_size(bytes, 256).map(|(img, _)| img)
+    let max_dim = if cfg!(any(target_os = "ios", target_os = "android")) { 512 } else { 256 };
+    decode_with_orig_size(bytes, max_dim).map(|(img, _)| img)
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 fn downsample_max(mut img: Rgba, max_dim: u32) -> Rgba {
     while img.width > max_dim || img.height > max_dim {
         let nw = (img.width / 2).max(1);
@@ -711,6 +803,34 @@ mod tests {
         assert_eq!(&mips[2].pixels[..3], &[0, 0, 255]);
         assert!(mips[3].pixels[0] >= 120 && mips[3].pixels[0] <= 140);
     }
+
+    #[test]
+    fn decodes_bmp_and_tga() {
+        let src = image::RgbaImage::from_fn(2, 2, |x, y| {
+            image::Rgba([(x * 100 + 20) as u8, (y * 100 + 40) as u8, 200, 255])
+        });
+        let dyn_img = image::DynamicImage::ImageRgba8(src.clone());
+        let mut bmp = Vec::new();
+        dyn_img.write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp).unwrap();
+        assert!(is_bmp(&bmp));
+        assert!(is_supported_image(&bmp));
+        let dec_bmp = decode(&bmp).unwrap();
+        assert_eq!((dec_bmp.width, dec_bmp.height), (2, 2));
+        assert_eq!(&dec_bmp.pixels[..4], &[20, 40, 200, 255]);
+
+        let mut tga = Vec::new();
+        dyn_img.write_to(&mut std::io::Cursor::new(&mut tga), image::ImageFormat::Tga).unwrap();
+        assert!(is_tga(&tga));
+        assert!(is_supported_image(&tga));
+        let dec_tga = decode(&tga).unwrap();
+        assert_eq!((dec_tga.width, dec_tga.height), (2, 2));
+        assert_eq!(dec_tga.pixels, src.into_raw());
+
+        // Non-image headers must not be misidentified as BMP or TGA.
+        assert!(!is_supported_image(b"<roblox!binary>"));
+        assert!(!is_supported_image(b"<roblox version=\"4\"></roblox>"));
+        assert!(!is_supported_image(b"not an image"));
+    }
 }
 
 
@@ -725,7 +845,7 @@ pub type Decoded = Result<(Rgba, Option<Vec<u8>>, Option<Waiting>), String>;
 /// load's hundreds of images (each with its mip chain, ~10 MB at 1024²)
 /// otherwise all sat in memory at once.
 static WAITING_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const WAITING_LIMIT: usize = 192 << 20;
+const WAITING_LIMIT: usize = if cfg!(any(target_os = "ios", target_os = "android")) { 16 << 20 } else { 192 << 20 };
 
 /// A decoded image's share of WAITING_BYTES, given back when it is dropped
 /// (uploaded, or its cache gone).
@@ -813,8 +933,14 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
     let pool = POOL.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
         let rx = std::sync::Arc::new(Mutex::new(rx));
-        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8) / 2;
-        for i in 0..n.max(1) {
+        let n = if cfg!(any(target_os = "ios", target_os = "android")) {
+            // Single async decode worker on iOS avoids multi-thread 4K image
+            // spikes and extra libmalloc per-thread magazine arenas.
+            1
+        } else {
+            (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8) / 2).max(1)
+        };
+        for i in 0..n {
             let rx = rx.clone();
             let _ = std::thread::Builder::new().name(format!("tex-decode-{i}")).spawn(move || loop {
                 let job = rx.lock().ok().and_then(|r| r.recv().ok());

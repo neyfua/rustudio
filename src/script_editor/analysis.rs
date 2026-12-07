@@ -113,6 +113,7 @@ struct LocalBinding {
     ty: VarType,
     used: bool,
     is_param: bool,
+    is_const: bool,
     #[allow(dead_code)]
     scope_depth: usize,
 }
@@ -149,10 +150,10 @@ fn library_members(lib: &str) -> Option<&'static [&'static str]> {
     Some(match lib {
         "math" => &[
             "abs", "acos", "asin", "atan", "atan2", "ceil", "clamp", "cos",
-            "cosh", "deg", "exp", "floor", "fmod", "frexp", "huge", "ldexp",
-            "lerp", "log", "log10", "map", "max", "min", "modf", "noise",
-            "pi", "pow", "rad", "random", "randomseed", "round", "sign",
-            "sin", "sinh", "sqrt", "tan", "tanh",
+            "cosh", "deg", "exp", "floor", "fmod", "frexp", "huge", "isfinite",
+            "isinf", "isnan", "ldexp", "lerp", "log", "log10", "map", "max",
+            "min", "modf", "noise", "pi", "pow", "rad", "random", "randomseed",
+            "round", "sign", "sin", "sinh", "sqrt", "tan", "tanh",
         ],
         "string" => &[
             "byte", "char", "find", "format", "gmatch", "gsub", "len",
@@ -165,7 +166,7 @@ fn library_members(lib: &str) -> Option<&'static [&'static str]> {
             "move", "pack", "remove", "sort", "unpack",
         ],
         "task" => &["cancel", "defer", "delay", "desynchronize", "spawn", "synchronize", "wait"],
-        "coroutine" => &["close", "create", "isyieldable", "resume", "running", "status", "wrap", "yield"],
+        "coroutine" => &["close", "create", "finally", "isyieldable", "resume", "running", "status", "wrap", "yield"],
         "bit32" => &[
             "arshift", "band", "bnot", "bor", "btest", "byteswap", "bxor",
             "countlz", "countrz", "extract", "lrotate", "lshift", "replace",
@@ -174,13 +175,19 @@ fn library_members(lib: &str) -> Option<&'static [&'static str]> {
         "buffer" => &[
             "copy", "create", "fill", "fromstring", "len", "readbits",
             "readf32", "readf64", "readi8", "readi16", "readi32",
-            "readstring", "readu8", "readu16", "readu32", "tostring",
-            "writebits", "writef32", "writef64", "writei8", "writei16",
-            "writei32", "writestring", "writeu8", "writeu16", "writeu32",
+            "readinteger", "readstring", "readu8", "readu16", "readu32",
+            "tostring", "writebits", "writef32", "writef64", "writei8",
+            "writei16", "writei32", "writeinteger", "writestring", "writeu8",
+            "writeu16", "writeu32",
+        ],
+        "vector" => &[
+            "abs", "angle", "ceil", "clamp", "create", "cross", "dot", "floor",
+            "lerp", "magnitude", "max", "min", "normalize", "one", "sign",
+            "zero",
         ],
         "os" => &["clock", "date", "difftime", "time"],
         "utf8" => &["char", "charpattern", "codepoint", "codes", "graphemes", "len", "nfcnormalize", "nfdnormalize", "offset"],
-        "debug" => &["dumpheap", "info", "loadmodule", "profilebegin", "profileend", "resetmemorycategory", "setmemorycategory", "traceback"],
+        "debug" => &["dumpheap", "getmemorycategory", "info", "loadmodule", "profilebegin", "profileend", "resetmemorycategory", "setmemorycategory", "traceback"],
         _ => return None,
     })
 }
@@ -193,7 +200,9 @@ fn datatype_members(dt: &str) -> Option<&'static [&'static str]> {
         "CFrame" => &[
             "new", "identity", "Angles", "fromEulerAngles", "fromEulerAnglesXYZ",
             "fromEulerAnglesYXZ", "fromOrientation", "fromAxisAngle", "fromMatrix",
-            "lookAt", "lookAlong",
+            "fromRotationBetweenVectors", "FromAxisAngle", "FromEulerAngles",
+            "FromEulerAnglesXYZ", "FromEulerAnglesYXZ", "FromMatrix",
+            "FromOrientation", "lookAt", "lookAlong",
         ],
         "UDim2" => &["new", "fromScale", "fromOffset"],
         "UDim" => &["new"],
@@ -214,6 +223,8 @@ fn datatype_members(dt: &str) -> Option<&'static [&'static str]> {
         "OverlapParams" => &["new"],
         "Region3" => &["new"],
         "Region3int16" => &["new"],
+        "Vector2int16" => &["new"],
+        "Vector3int16" => &["new"],
         "PhysicalProperties" => &["new"],
         "DateTime" => &["now", "fromUnixTimestamp", "fromUnixTimestampMillis", "fromIsoDate", "fromUniversalTime", "fromLocalTime"],
         "Font" => &["new", "fromEnum", "fromId", "fromName"],
@@ -221,6 +232,7 @@ fn datatype_members(dt: &str) -> Option<&'static [&'static str]> {
         "Axes" => &["new"],
         "Faces" => &["new"],
         "PathWaypoint" => &["new"],
+        "Path2DControlPoint" => &["new"],
         "CatalogSearchParams" => &["new"],
         "DockWidgetPluginGuiInfo" => &["new"],
         "FloatCurveKey" => &["new"],
@@ -270,16 +282,30 @@ fn builtin_signature(name: &str) -> Option<(&'static [&'static str], &'static st
         "string.sub" => (&["s: string", "i: number", "j: number?"], "string"),
         "string.find" => (&["s: string", "pattern: string", "init: number?", "plain: boolean?"], "(number?, number?)"),
         "string.gsub" => (&["s: string", "pattern: string", "repl: string | table | function", "n: number?"], "(string, number)"),
+        "string.rep" => (&["s: string", "n: number"], "string"),
         "string.split" => (&["s: string", "separator: string?"], "{string}"),
         "table.insert" => (&["t: {T}", "pos_or_value: number | T", "value: T?"], "()"),
         "table.remove" => (&["t: {T}", "pos: number?"], "T?"),
         "table.find" => (&["t: {T}", "value: T", "init: number?"], "number?"),
         "table.clone" => (&["t: T"], "T"),
         "table.concat" => (&["t: {string}", "sep: string?", "i: number?", "j: number?"], "string"),
+        "table.pack" => (&["...: any"], "{ [number]: any, n: number }"),
+        "table.unpack" => (&["t: {T}", "i: number?", "j: number?"], "...T"),
         "table.sort" => (&["t: {T}", "comp: ((T, T) -> boolean)?"], "()"),
         "math.clamp" => (&["x: number", "min: number", "max: number"], "number"),
         "math.lerp" => (&["a: number", "b: number", "t: number"], "number"),
         "math.random" => (&["m: number?", "n: number?"], "number"),
+        "math.isnan" => (&["x: number"], "boolean"),
+        "math.isinf" => (&["x: number"], "boolean"),
+        "math.isfinite" => (&["x: number"], "boolean"),
+        "vector.create" => (&["x: number", "y: number", "z: number?"], "vector"),
+        "vector.magnitude" => (&["v: vector"], "number"),
+        "vector.normalize" => (&["v: vector"], "vector"),
+        "vector.dot" => (&["a: vector", "b: vector"], "number"),
+        "vector.cross" => (&["a: vector", "b: vector"], "vector"),
+        "vector.lerp" => (&["a: vector", "b: vector", "t: number"], "vector"),
+        "debug.info" => (&["levelOrFn: number | function", "options: string"], "...any"),
+        "debug.traceback" => (&["message: string?", "level: number?"], "string"),
         "pcall" => (&["f: (...any) -> ...any", "...: any"], "(boolean, ...any)"),
         "xpcall" => (&["f: (...any) -> ...any", "err: (any) -> any", "...: any"], "(boolean, ...any)"),
         "require" => (&["module: ModuleScript | number"], "any"),
@@ -289,6 +315,7 @@ fn builtin_signature(name: &str) -> Option<(&'static [&'static str], &'static st
         "assert" => (&["value: T", "message: string?"], "T"),
         "pairs" => (&["t: {[K]: V}"], "iterator"),
         "ipairs" => (&["t: {V}"], "iterator"),
+        "type" => (&["value: any"], "string"),
         "typeof" => (&["value: any"], "string"),
         "tonumber" => (&["value: any", "base: number?"], "number?"),
         "tostring" => (&["value: any"], "string"),
@@ -416,6 +443,132 @@ fn is_type_keyword(word: &str) -> bool {
     )
 }
 
+fn is_arrow_gt(toks: &[STok], src: &str, idx: usize) -> bool {
+    idx > 0
+        && &src[toks[idx].range.clone()] == ">"
+        && &src[toks[idx - 1].range.clone()] == "-"
+        && toks[idx - 1].range.end == toks[idx].range.start
+}
+
+fn is_arrow_dash(toks: &[STok], src: &str, idx: usize) -> bool {
+    &src[toks[idx].range.clone()] == "-"
+        && toks.get(idx + 1).is_some_and(|nt| {
+            &src[nt.range.clone()] == ">" && toks[idx].range.end == nt.range.start
+        })
+}
+
+/// True when `toks[idx]` is a standalone `=` (not part of `==`, `~=`, `<=`, `>=`).
+fn is_single_eq(toks: &[STok], src: &str, idx: usize) -> bool {
+    let Some(t) = toks.get(idx) else { return false };
+    if &src[t.range.clone()] != "=" {
+        return false;
+    }
+    let prev_adj = idx > 0
+        && toks[idx - 1].range.end == t.range.start
+        && matches!(&src[toks[idx - 1].range.clone()], "=" | "~" | "<" | ">" | "+" | "-" | "*" | "/" | "%" | "^" | ".");
+    let next_adj = toks
+        .get(idx + 1)
+        .is_some_and(|nt| nt.range.start == t.range.end && &src[nt.range.clone()] == "=");
+    !prev_adj && !next_adj
+}
+
+/// Skips an optional Luau generic parameter list `<T, U...>` starting at `k`.
+fn skip_generic_params(toks: &[STok], src: &str, mut k: usize) -> usize {
+    if !toks.get(k).is_some_and(|t| &src[t.range.clone()] == "<") {
+        return k;
+    }
+    let mut depth = 0i32;
+    while let Some(t) = toks.get(k) {
+        let s = &src[t.range.clone()];
+        if s == "<" {
+            depth += 1;
+        } else if s == ">" && !is_arrow_gt(toks, src, k) {
+            depth -= 1;
+            k += 1;
+            if depth <= 0 {
+                break;
+            }
+            continue;
+        }
+        k += 1;
+    }
+    k
+}
+
+/// Skips a Luau type annotation starting right after `:` until one of `stop_words`
+/// at bracket depth 0 (or a non-continuing newline).
+fn skip_type_annotation_until(toks: &[STok], src: &str, mut k: usize, stop_words: &[&str]) -> usize {
+    let mut td = 0i32;
+    while let Some(tt) = toks.get(k) {
+        let ts = &src[tt.range.clone()];
+        match ts {
+            "(" | "{" | "<" => td += 1,
+            ")" | "}" => {
+                if td > 0 {
+                    td -= 1;
+                } else {
+                    break;
+                }
+            }
+            ">" if !is_arrow_gt(toks, src, k) => {
+                if td > 0 {
+                    td -= 1;
+                } else {
+                    break;
+                }
+            }
+            _ if td == 0 && stop_words.contains(&ts) => break,
+            _ => {
+                if td == 0
+                    && k > 0
+                    && toks[k].line > toks[k - 1].line
+                    && !matches!(ts, "|" | "&" | "?" | ".")
+                    && !is_arrow_dash(toks, src, k)
+                    && !matches!(&src[toks[k - 1].range.clone()], "|" | "&" | ":" | "::")
+                    && !is_arrow_gt(toks, src, k - 1)
+                {
+                    break;
+                }
+            }
+        }
+        k += 1;
+    }
+    k
+}
+
+/// Parses a function parameter list `(a: T, b: U)` starting at `k` (after optional `<T>`).
+fn parse_fn_params(toks: &[STok], src: &str, mut k: usize) -> (Vec<String>, Vec<STok>, usize) {
+    let mut params = Vec::new();
+    let mut param_toks = Vec::new();
+    k = skip_generic_params(toks, src, k);
+    if toks.get(k).is_some_and(|t| &src[t.range.clone()] == "(") {
+        k += 1;
+        let mut colon_skip = false;
+        let mut pd = 0i32;
+        while let Some(pt) = toks.get(k) {
+            let ps = &src[pt.range.clone()];
+            if ps == ")" && pd == 0 {
+                k += 1;
+                break;
+            }
+            if ps == "(" || ps == "{" || ps == "<" {
+                pd += 1;
+            } else if ps == ")" || ps == "}" || (ps == ">" && !is_arrow_gt(toks, src, k)) {
+                pd = (pd - 1).max(0);
+            } else if ps == "," && pd == 0 {
+                colon_skip = false;
+            } else if ps == ":" && pd == 0 {
+                colon_skip = true;
+            } else if !colon_skip && pd == 0 && is_ident(pt, src) {
+                params.push(ps.to_string());
+                param_toks.push(pt.clone());
+            }
+            k += 1;
+        }
+    }
+    (params, param_toks, k)
+}
+
 // ------------------------------------------------------------------ main analyzer
 
 pub fn analyze_script(
@@ -430,6 +583,7 @@ pub fn analyze_script(
     let globals_set: HashSet<&str> = LUAU_ROBLOX_GLOBALS.iter().copied().collect();
 
     let mut scopes: Vec<Vec<LocalBinding>> = vec![Vec::new()];
+    let mut defined_globals: HashSet<String> = HashSet::new();
     let mut all_symbols: Vec<DeclSymbol> = Vec::new();
     let mut hovers: Vec<(Range<usize>, HoverInfo)> = Vec::new();
     let mut type_names: HashSet<String> = HashSet::new();
@@ -439,10 +593,16 @@ pub fn analyze_script(
     enum BlockKind {
         Chunk,
         Block,
+        If,
         Table,
         Paren,
     }
     let mut block_stack: Vec<(BlockKind, bool)> = vec![(BlockKind::Chunk, false)];
+    // Tracks active `if` constructs: `true` = expression-if (`if a then b else c`),
+    // `false` = statement-if (`if a then ... end`).
+    let mut if_stack: Vec<bool> = Vec::new();
+    let mut prev_was_expr_else = false;
+    let mut pending_block_vars: Vec<LocalBinding> = Vec::new();
 
     let pop_scope = |scopes: &mut Vec<Vec<LocalBinding>>,
                          all_symbols: &mut Vec<DeclSymbol>,
@@ -532,6 +692,7 @@ pub fn analyze_script(
                     "coroutine" => "coroutine",
                     "bit32" => "bit32",
                     "buffer" => "buffer",
+                    "vector" => "vector",
                     "os" => "os",
                     "utf8" => "utf8",
                     "debug" => "debug",
@@ -719,12 +880,20 @@ pub fn analyze_script(
         let tok = &toks[i];
         let w = &src[tok.range.clone()];
 
-        // Skip Luau type annotations (`:: T`, `: T` after parameter/local, `type Foo = ...`).
+        // Skip Luau type annotations (`:: T`, `: T` after parameter/local/return).
         if in_type_annotation {
-            let is_arrow_gt = w == ">"
-                && i > 0
-                && &src[toks[i - 1].range.clone()] == "-"
-                && toks[i - 1].range.end == tok.range.start;
+            let arrow_gt = is_arrow_gt(&toks, src, i);
+            let arrow_dash = is_arrow_dash(&toks, src, i);
+            let is_concat_dots = w == "."
+                && toks.get(i + 1).is_some_and(|nt| {
+                    &src[nt.range.clone()] == "." && tok.range.end == nt.range.start
+                })
+                && !toks.get(i + 2).is_some_and(|nt| {
+                    &src[nt.range.clone()] == "." && toks[i + 1].range.end == nt.range.start
+                })
+                && !(i > 0
+                    && &src[toks[i - 1].range.clone()] == "."
+                    && toks[i - 1].range.end == tok.range.start);
             match w {
                 "{" | "(" | "<" => type_brace_depth += 1,
                 "}" | ")" => {
@@ -736,7 +905,12 @@ pub fn analyze_script(
                         in_type_annotation = false;
                     }
                 }
-                ">" if !is_arrow_gt => {
+                "]" => {
+                    if type_brace_depth == 0 {
+                        in_type_annotation = false;
+                    }
+                }
+                ">" if !arrow_gt => {
                     if type_brace_depth > 0 {
                         type_brace_depth -= 1;
                         i += 1;
@@ -745,7 +919,20 @@ pub fn analyze_script(
                         in_type_annotation = false;
                     }
                 }
-                "=" | "," | ";" | "do" | "then" | "in" | "end" => {
+                "=" | "," | ";" | "do" | "then" | "in" | "end" | "else" | "elseif" | "until"
+                | "local" | "const" | "return" | "if" | "for" | "while" | "repeat" | "function"
+                | "break" | "continue" | "export" | "and" | "or" | "not"
+                | "+" | "*" | "/" | "%" | "^" | "~" => {
+                    if type_brace_depth == 0 {
+                        in_type_annotation = false;
+                    }
+                }
+                "-" if !arrow_dash => {
+                    if type_brace_depth == 0 {
+                        in_type_annotation = false;
+                    }
+                }
+                "." if is_concat_dots => {
                     if type_brace_depth == 0 {
                         in_type_annotation = false;
                     }
@@ -756,8 +943,10 @@ pub fn analyze_script(
                     if type_brace_depth == 0
                         && i > 0
                         && tok.line > toks[i - 1].line
-                        && !matches!(w, "|" | "&" | "->" | "?" | ".")
-                        && !matches!(&src[toks[i - 1].range.clone()], "|" | "&" | "->" | ">" | ":" | "::")
+                        && !matches!(w, "|" | "&" | "?" | ".")
+                        && !arrow_dash
+                        && !matches!(&src[toks[i - 1].range.clone()], "|" | "&" | ":" | "::")
+                        && !is_arrow_gt(&toks, src, i - 1)
                     {
                         in_type_annotation = false;
                     } else {
@@ -772,8 +961,10 @@ pub fn analyze_script(
             }
         }
 
-        // Check unreachable code after `return`/`break`/`continue` in the same block.
-        if let Some((BlockKind::Block | BlockKind::Chunk, true)) = block_stack.last() {
+        let was_expr_else = std::mem::take(&mut prev_was_expr_else);
+
+        // Check unreachable code after `break`/`continue` in the same block.
+        if let Some((BlockKind::Block | BlockKind::If | BlockKind::Chunk, true)) = block_stack.last() {
             if !matches!(w, "end" | "else" | "elseif" | "until" | ";" | ")" | "}" | "]") {
                 // Report once per unreachable block.
                 if let Some(top) = block_stack.last_mut() {
@@ -790,6 +981,34 @@ pub fn analyze_script(
             }
         }
 
+        // Luau attributes: `@native`, `@checked`, `@deprecated`, `@[native, ...]`
+        if w == "@" {
+            if toks.get(i + 1).is_some_and(|t| &src[t.range.clone()] == "[") {
+                let mut k = i + 2;
+                let mut bd = 1i32;
+                while let Some(at) = toks.get(k) {
+                    match &src[at.range.clone()] {
+                        "[" => bd += 1,
+                        "]" => {
+                            bd -= 1;
+                            k += 1;
+                            if bd <= 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                i = k;
+                continue;
+            } else if toks.get(i + 1).is_some_and(|t| is_ident(t, src)) {
+                i += 2;
+                continue;
+            }
+        }
+
         // Type cast `:: ...` (note: tokenizer emits adjacent `:` `:` tokens)
         let is_double_colon = w == "::"
             || (w == ":"
@@ -803,38 +1022,75 @@ pub fn analyze_script(
             continue;
         }
 
-        // `type Foo = ...` / `export type Foo = ...`
-        if (w == "type" || (w == "export" && toks.get(i + 1).is_some_and(|t| &src[t.range.clone()] == "type")))
-            && toks.get(i + if w == "export" { 2 } else { 1 }).is_some_and(|t| is_ident(t, src))
-            && toks.get(i + if w == "export" { 3 } else { 2 }).is_some_and(|t| matches!(&src[t.range.clone()], "=" | "<"))
-        {
-            let name_idx = i + if w == "export" { 2 } else { 1 };
-            type_names.insert(src[toks[name_idx].range.clone()].to_string());
-            let mut k = name_idx + 1;
-            let mut bd = 0i32;
-            while k < n {
-                let kw = &src[toks[k].range.clone()];
-                let is_arrow_gt = kw == ">"
-                    && k > 0
-                    && &src[toks[k - 1].range.clone()] == "-"
-                    && toks[k - 1].range.end == toks[k].range.start;
-                match kw {
-                    "{" | "(" | "<" => bd += 1,
-                    "}" | ")" => bd = (bd - 1).max(0),
-                    ">" if !is_arrow_gt => bd = (bd - 1).max(0),
-                    _ => {}
+        // Skip member names after `.` or `:` even if they happen to be contextual
+        // keywords (`t.continue`, `t.type`, `t.const`, `t.export`).
+        let after_member = i > 0
+            && matches!(&src[toks[i - 1].range.clone()], "." | ":");
+        if after_member {
+            i += 1;
+            continue;
+        }
+
+        // `type Foo = ...` / `export type Foo = ...` / `[export] type function Foo(...)`
+        let is_export_type = w == "export"
+            && toks.get(i + 1).is_some_and(|t| &src[t.range.clone()] == "type");
+        if w == "type" || is_export_type {
+            let type_idx = if is_export_type { i + 1 } else { i };
+            if toks.get(type_idx + 1).is_some_and(|t| &src[t.range.clone()] == "function") {
+                // `type function Name(a, b) ... end` — advance to `function` so the
+                // function handler opens its block/scope cleanly.
+                if let Some(fn_tok) = toks.get(type_idx + 2).filter(|t| is_ident(t, src)) {
+                    type_names.insert(src[fn_tok.range.clone()].to_string());
                 }
-                if bd == 0
-                    && k > name_idx + 1
-                    && toks[k].line > toks[k - 1].line
-                    && !matches!(kw, "|" | "&" | "->")
-                    && !matches!(&src[toks[k - 1].range.clone()], "|" | "&" | "=" | ">")
-                {
-                    break;
-                }
-                k += 1;
+                i = type_idx + 1;
+                continue;
             }
-            i = k;
+            if toks.get(type_idx + 1).is_some_and(|t| is_ident(t, src))
+                && toks
+                    .get(type_idx + 2)
+                    .is_some_and(|t| matches!(&src[t.range.clone()], "=" | "<"))
+            {
+                let name_idx = type_idx + 1;
+                type_names.insert(src[toks[name_idx].range.clone()].to_string());
+                let mut k = name_idx + 1;
+                let mut bd = 0i32;
+                while k < n {
+                    let kw = &src[toks[k].range.clone()];
+                    let arrow_gt = is_arrow_gt(&toks, src, k);
+                    if bd == 0 && kw == ";" {
+                        k += 1;
+                        break;
+                    }
+                    match kw {
+                        "{" | "(" | "<" => bd += 1,
+                        "}" | ")" => bd = (bd - 1).max(0),
+                        ">" if !arrow_gt => bd = (bd - 1).max(0),
+                        _ => {}
+                    }
+                    if bd == 0
+                        && k > name_idx + 1
+                        && toks[k].line > toks[k - 1].line
+                        && !matches!(kw, "|" | "&")
+                        && !is_arrow_dash(&toks, src, k)
+                        && !matches!(&src[toks[k - 1].range.clone()], "|" | "&" | "=")
+                        && !is_arrow_gt(&toks, src, k - 1)
+                    {
+                        break;
+                    }
+                    k += 1;
+                }
+                i = k;
+                continue;
+            }
+        }
+
+        // `export local ...` / `export const ...` / `export function ...`
+        if w == "export"
+            && toks.get(i + 1).is_some_and(|t| {
+                matches!(&src[t.range.clone()], "local" | "const" | "function" | "@")
+            })
+        {
+            i += 1;
             continue;
         }
 
@@ -864,14 +1120,65 @@ pub fn analyze_script(
                 i += 1;
                 continue;
             }
-            (Tok::Keyword, "then" | "do" | "repeat") => {
+            (Tok::Keyword, "if") => {
+                let prev_w = i.checked_sub(1).map(|p| &src[toks[p].range.clone()]);
+                let is_expr_if = was_expr_else
+                    || matches!(
+                        prev_w,
+                        Some(
+                            "=" | "return" | "and" | "or" | "not" | "(" | "[" | "," | "{"
+                                | "+" | "-" | "*" | "/" | "%" | "^" | "#" | "<" | ">" | "~"
+                                | "." | ".."
+                        )
+                    )
+                    || (prev_w == Some("then") && if_stack.last() == Some(&true));
+                if_stack.push(is_expr_if);
+                i += 1;
+                continue;
+            }
+            (Tok::Keyword, "then") => {
+                if if_stack.last() == Some(&true) {
+                    // Luau `if cond then a else b` expression — does not open a block/scope.
+                    i += 1;
+                    continue;
+                }
+                block_stack.push((BlockKind::If, false));
+                let mut new_scope = Vec::new();
+                if !pending_block_vars.is_empty() {
+                    let depth = scopes.len() + 1;
+                    for mut b in pending_block_vars.drain(..) {
+                        b.scope_depth = depth;
+                        new_scope.push(b);
+                    }
+                }
+                scopes.push(new_scope);
+                i += 1;
+                continue;
+            }
+            (Tok::Keyword, "do" | "repeat") => {
                 block_stack.push((BlockKind::Block, false));
-                scopes.push(Vec::new());
+                let mut new_scope = Vec::new();
+                if w == "do" && !pending_block_vars.is_empty() {
+                    let depth = scopes.len() + 1;
+                    for mut b in pending_block_vars.drain(..) {
+                        b.scope_depth = depth;
+                        new_scope.push(b);
+                    }
+                }
+                scopes.push(new_scope);
                 i += 1;
                 continue;
             }
             (Tok::Keyword, "else") => {
-                pop_scope(&mut scopes, &mut all_symbols, &mut diags, tok.range.start);
+                if if_stack.last() == Some(&true) {
+                    if_stack.pop();
+                    prev_was_expr_else = true;
+                    i += 1;
+                    continue;
+                }
+                if scopes.len() > 1 {
+                    pop_scope(&mut scopes, &mut all_symbols, &mut diags, tok.range.start);
+                }
                 if let Some(top) = block_stack.last_mut() {
                     top.1 = false;
                 }
@@ -880,8 +1187,15 @@ pub fn analyze_script(
                 continue;
             }
             (Tok::Keyword, "elseif") => {
-                pop_scope(&mut scopes, &mut all_symbols, &mut diags, tok.range.start);
-                if matches!(block_stack.last(), Some((BlockKind::Block, _))) {
+                if if_stack.last() == Some(&true) {
+                    // Expression `elseif` stays inside the same expression-if.
+                    i += 1;
+                    continue;
+                }
+                if scopes.len() > 1 {
+                    pop_scope(&mut scopes, &mut all_symbols, &mut diags, tok.range.start);
+                }
+                if matches!(block_stack.last(), Some((BlockKind::If | BlockKind::Block, _))) {
                     block_stack.pop();
                 }
                 i += 1;
@@ -891,8 +1205,13 @@ pub fn analyze_script(
                 if scopes.len() > 1 {
                     pop_scope(&mut scopes, &mut all_symbols, &mut diags, tok.range.end);
                 }
-                if matches!(block_stack.last(), Some((BlockKind::Block, _))) {
-                    block_stack.pop();
+                if let Some((kind, _)) = block_stack.last().copied() {
+                    if matches!(kind, BlockKind::Block | BlockKind::If) {
+                        block_stack.pop();
+                        if kind == BlockKind::If && if_stack.last() == Some(&false) {
+                            if_stack.pop();
+                        }
+                    }
                 }
                 i += 1;
                 continue;
@@ -901,7 +1220,7 @@ pub fn analyze_script(
                 // Mark unreachable only once the statement's expression ends (skip return expr).
                 if w != "return" {
                     if let Some(top) = block_stack.last_mut() {
-                        if matches!(top.0, BlockKind::Block | BlockKind::Chunk) {
+                        if matches!(top.0, BlockKind::Block | BlockKind::If | BlockKind::Chunk) {
                             top.1 = true;
                         }
                     }
@@ -909,45 +1228,20 @@ pub fn analyze_script(
                 i += 1;
                 continue;
             }
-            (Tok::Keyword, "local") => {
-                // `local function foo(a, b)`
+            (Tok::Keyword, "local" | "const") => {
+                let is_const = w == "const";
+                let decl_kw = if is_const { "const" } else { "local" };
+                // `local function foo(a, b)` / `const function foo<T>(a: T, b)`
                 if toks.get(i + 1).is_some_and(|t| &src[t.range.clone()] == "function") {
                     if let Some(fn_tok) = toks.get(i + 2).filter(|t| is_ident(t, src)) {
                         let fn_name = src[fn_tok.range.clone()].to_string();
-                        let mut params = Vec::new();
-                        let mut param_toks = Vec::new();
-                        let mut k = i + 3;
-                        if toks.get(k).is_some_and(|t| &src[t.range.clone()] == "(") {
-                            k += 1;
-                            let mut colon_skip = false;
-                            let mut pd = 0i32;
-                            while let Some(pt) = toks.get(k) {
-                                let ps = &src[pt.range.clone()];
-                                if ps == ")" && pd == 0 {
-                                    k += 1;
-                                    break;
-                                }
-                                if ps == "(" || ps == "{" || ps == "<" {
-                                    pd += 1;
-                                } else if ps == ")" || ps == "}" || ps == ">" {
-                                    pd = (pd - 1).max(0);
-                                } else if ps == "," && pd == 0 {
-                                    colon_skip = false;
-                                } else if ps == ":" && pd == 0 {
-                                    colon_skip = true;
-                                } else if !colon_skip && pd == 0 && is_ident(pt, src) {
-                                    params.push(ps.to_string());
-                                    param_toks.push(pt.clone());
-                                }
-                                k += 1;
-                            }
-                        }
+                        let (params, param_toks, k) = parse_fn_params(&toks, src, i + 3);
                         let ty = VarType::Function { params: params.clone() };
                         let depth = scopes.len();
                         hovers.push((
                             fn_tok.range.clone(),
                             HoverInfo {
-                                title: format!("local function {fn_name}({})", params.join(", ")),
+                                title: format!("{decl_kw} function {fn_name}({})", params.join(", ")),
                                 detail: None,
                                 goto: Some(GotoTarget::Local { line: fn_tok.line, col: fn_tok.col }),
                             },
@@ -961,6 +1255,7 @@ pub fn analyze_script(
                                 ty,
                                 used: false,
                                 is_param: false,
+                                is_const,
                                 scope_depth: depth,
                             });
                         }
@@ -984,6 +1279,7 @@ pub fn analyze_script(
                                 ty: VarType::Unknown,
                                 used: false,
                                 is_param: true,
+                                is_const: false,
                                 scope_depth: depth + 1,
                             });
                         }
@@ -999,7 +1295,9 @@ pub fn analyze_script(
                     }
                 }
 
-                // `local a, b = expr`
+                // `local a, b = expr` / `const a, b = expr` / `if const x = expr then`
+                let is_cond_binding = i > 0
+                    && matches!(&src[toks[i - 1].range.clone()], "if" | "elseif" | "while");
                 let mut decls: Vec<STok> = Vec::new();
                 let mut k = i + 1;
                 while let Some(dt) = toks.get(k) {
@@ -1010,27 +1308,7 @@ pub fn analyze_script(
                     k += 1;
                     // Optional `: Type`
                     if toks.get(k).is_some_and(|t| &src[t.range.clone()] == ":") {
-                        k += 1;
-                        let mut td = 0i32;
-                        while let Some(tt) = toks.get(k) {
-                            let ts = &src[tt.range.clone()];
-                            let is_arrow_gt = ts == ">"
-                                && k > 0
-                                && &src[toks[k - 1].range.clone()] == "-"
-                                && toks[k - 1].range.end == tt.range.start;
-                            match ts {
-                                "(" | "{" | "<" => td += 1,
-                                ")" | "}" => td = (td - 1).max(0),
-                                ">" if !is_arrow_gt => td = (td - 1).max(0),
-                                "," | "=" if td == 0 => break,
-                                _ => {
-                                    if td == 0 && toks[k].line > toks[k - 1].line {
-                                        break;
-                                    }
-                                }
-                            }
-                            k += 1;
-                        }
+                        k = skip_type_annotation_until(&toks, src, k + 1, &[",", "=", ";", "then", "do"]);
                     }
                     if toks.get(k).is_some_and(|t| &src[t.range.clone()] == ",") {
                         k += 1;
@@ -1038,7 +1316,7 @@ pub fn analyze_script(
                         break;
                     }
                 }
-                let has_eq = toks.get(k).is_some_and(|t| &src[t.range.clone()] == "=");
+                let has_eq = is_single_eq(&toks, src, k);
                 let first_ty = if has_eq && decls.len() == 1 {
                     infer_expr(k + 1, &scopes)
                 } else {
@@ -1051,29 +1329,33 @@ pub fn analyze_script(
                     hovers.push((
                         dt.range.clone(),
                         HoverInfo {
-                            title: format!("local {dname}: {}", ty.label()),
+                            title: format!("{decl_kw} {dname}: {}", ty.label()),
                             detail: None,
                             goto: Some(GotoTarget::Local { line: dt.line, col: dt.col }),
                         },
                     ));
-                    if let Some(frame) = scopes.last_mut() {
-                        frame.push(LocalBinding {
-                            name: dname,
-                            line: dt.line,
-                            col: dt.col,
-                            span: dt.range,
-                            ty,
-                            used: false,
-                            is_param: false,
-                            scope_depth: depth,
-                        });
+                    let binding = LocalBinding {
+                        name: dname,
+                        line: dt.line,
+                        col: dt.col,
+                        span: dt.range,
+                        ty,
+                        used: false,
+                        is_param: false,
+                        is_const,
+                        scope_depth: depth,
+                    };
+                    if is_cond_binding {
+                        pending_block_vars.push(binding);
+                    } else if let Some(frame) = scopes.last_mut() {
+                        frame.push(binding);
                     }
                 }
                 i = if has_eq { k + 1 } else { k };
                 continue;
             }
             (Tok::Keyword, "function") => {
-                // Non-local `function foo(a, b)` or anonymous `function(a, b)`
+                // Non-local `function foo(a, b)`, `function T:m(a)`, or anonymous `function(a, b)`
                 let mut k = i + 1;
                 while let Some(t) = toks.get(k) {
                     let s = &src[t.range.clone()];
@@ -1083,36 +1365,38 @@ pub fn analyze_script(
                         break;
                     }
                 }
-                let mut param_toks = Vec::new();
-                if toks.get(k).is_some_and(|t| &src[t.range.clone()] == "(") {
-                    k += 1;
-                    let mut colon_skip = false;
-                    let mut pd = 0i32;
-                    while let Some(pt) = toks.get(k) {
-                        let ps = &src[pt.range.clone()];
-                        if ps == ")" && pd == 0 {
-                            k += 1;
-                            break;
-                        }
-                        if ps == "(" || ps == "{" || ps == "<" {
-                            pd += 1;
-                        } else if ps == ")" || ps == "}" || ps == ">" {
-                            pd = (pd - 1).max(0);
-                        } else if ps == "," && pd == 0 {
-                            colon_skip = false;
-                        } else if ps == ":" && pd == 0 {
-                            colon_skip = true;
-                        } else if !colon_skip && pd == 0 && is_ident(pt, src) {
-                            param_toks.push(pt.clone());
-                        }
-                        k += 1;
+                let name_end = k;
+                let (params, param_toks, k) = parse_fn_params(&toks, src, name_end);
+                // Plain global `function foo(...)` — register `foo` so calls don't warn.
+                if name_end == i + 2 {
+                    if let Some(fn_tok) = toks.get(i + 1).filter(|t| is_ident(t, src)) {
+                        let fn_name = src[fn_tok.range.clone()].to_string();
+                        defined_globals.insert(fn_name.clone());
+                        hovers.push((
+                            fn_tok.range.clone(),
+                            HoverInfo {
+                                title: format!("function {fn_name}({})", params.join(", ")),
+                                detail: None,
+                                goto: Some(GotoTarget::Local { line: fn_tok.line, col: fn_tok.col }),
+                            },
+                        ));
+                        all_symbols.push(DeclSymbol {
+                            name: fn_name,
+                            line: fn_tok.line,
+                            col: fn_tok.col,
+                            span: fn_tok.range.clone(),
+                            type_label: format!("({}) -> ()", params.join(", ")),
+                            params: Some(params),
+                            scope_start: 0,
+                            scope_end: src.len(),
+                        });
                     }
                 }
                 block_stack.push((BlockKind::Block, false));
                 let depth = scopes.len() + 1;
                 let mut fn_scope = Vec::new();
                 // Method syntax `function T:m(...)` implicitly binds `self`.
-                if toks.get(i + 1..k).is_some_and(|sl| sl.iter().any(|t| &src[t.range.clone()] == ":")) {
+                if toks.get(i + 1..name_end).is_some_and(|sl| sl.iter().any(|t| &src[t.range.clone()] == ":")) {
                     fn_scope.push(LocalBinding {
                         name: "self".into(),
                         line: tok.line,
@@ -1121,6 +1405,7 @@ pub fn analyze_script(
                         ty: VarType::Unknown,
                         used: true,
                         is_param: true,
+                        is_const: false,
                         scope_depth: depth,
                     });
                 }
@@ -1134,6 +1419,7 @@ pub fn analyze_script(
                         ty: VarType::Unknown,
                         used: false,
                         is_param: true,
+                        is_const: false,
                         scope_depth: depth,
                     });
                 }
@@ -1147,7 +1433,7 @@ pub fn analyze_script(
                 continue;
             }
             (Tok::Keyword, "for") => {
-                // `for i = 1, 10 do` or `for k, v in pairs(t) do`
+                // `for i = 1, 10 do` or `for k: K, v: V in pairs(t) do`
                 let mut vars = Vec::new();
                 let mut k = i + 1;
                 while let Some(vt) = toks.get(k) {
@@ -1157,7 +1443,7 @@ pub fn analyze_script(
                     vars.push(vt.clone());
                     k += 1;
                     if toks.get(k).is_some_and(|t| &src[t.range.clone()] == ":") {
-                        k += 2;
+                        k = skip_type_annotation_until(&toks, src, k + 1, &[",", "=", "in", "do"]);
                     }
                     if toks.get(k).is_some_and(|t| &src[t.range.clone()] == ",") {
                         k += 1;
@@ -1165,23 +1451,21 @@ pub fn analyze_script(
                         break;
                     }
                 }
-                // Pre-register loop variables in the current scope until `do`
-                // opens the loop block (simplest clean lexical match).
-                let depth = scopes.len();
-                if let Some(frame) = scopes.last_mut() {
-                    for vt in vars {
-                        let vn = src[vt.range.clone()].to_string();
-                        frame.push(LocalBinding {
-                            name: vn,
-                            line: vt.line,
-                            col: vt.col,
-                            span: vt.range,
-                            ty: VarType::Unknown,
-                            used: false,
-                            is_param: true,
-                            scope_depth: depth,
-                        });
-                    }
+                // Queue loop variables so `do` opens their loop-scoped frame.
+                let depth = scopes.len() + 1;
+                for vt in vars {
+                    let vn = src[vt.range.clone()].to_string();
+                    pending_block_vars.push(LocalBinding {
+                        name: vn,
+                        line: vt.line,
+                        col: vt.col,
+                        span: vt.range,
+                        ty: VarType::Unknown,
+                        used: false,
+                        is_param: true,
+                        is_const: false,
+                        scope_depth: depth,
+                    });
                 }
                 i = k;
                 continue;
@@ -1193,12 +1477,8 @@ pub fn analyze_script(
         if is_ident(tok, src) {
             // Skip table constructor keys (`{ Cover = 0.85 }`)
             let in_table = matches!(block_stack.last(), Some((BlockKind::Table, _)));
-            let is_table_key = in_table
-                && toks.get(i + 1).is_some_and(|t| &src[t.range.clone()] == "=");
-            // Skip if preceded by `.` or `:` (handled by chain below)
-            let after_member = i > 0
-                && matches!(&src[toks[i - 1].range.clone()], "." | ":");
-            if is_table_key || after_member {
+            let is_table_key = in_table && is_single_eq(&toks, src, i + 1);
+            if is_table_key {
                 i += 1;
                 continue;
             }
@@ -1207,18 +1487,48 @@ pub fn analyze_script(
             if let Some((si, bi)) = lookup_local(&scopes, w) {
                 scopes[si][bi].used = true;
                 let b = &scopes[si][bi];
+                let kw = if b.is_const { "const" } else { "local" };
                 hovers.push((
                     tok.range.clone(),
                     HoverInfo {
-                        title: format!("local {}: {}", b.name, b.ty.label()),
+                        title: format!("{kw} {}: {}", b.name, b.ty.label()),
                         detail: Some(format!("Defined at line {}", b.line)),
                         goto: Some(GotoTarget::Local { line: b.line, col: b.col }),
                     },
                 ));
-            } else if !globals_set.contains(w) && !type_names.contains(w) && !is_type_keyword(w) {
-                // Only flag as undefined global if it isn't being assigned as a new global (`foo = 1`).
-                let is_assign = toks.get(i + 1).is_some_and(|t| &src[t.range.clone()] == "=");
-                if !is_assign {
+            } else if !globals_set.contains(w)
+                && !defined_globals.contains(w)
+                && !type_names.contains(w)
+                && !is_type_keyword(w)
+            {
+                // Only flag as undefined global if it isn't being assigned as a new global (`foo = 1` or `a, b = 1, 2`).
+                let is_assign = if is_single_eq(&toks, src, i + 1) {
+                    true
+                } else if toks.get(i + 1).is_some_and(|t| &src[t.range.clone()] == ",") {
+                    let mut m = i + 2;
+                    let mut found_eq = false;
+                    while let Some(mt) = toks.get(m) {
+                        if mt.line != tok.line || !is_ident(mt, src) {
+                            break;
+                        }
+                        m += 1;
+                        if is_single_eq(&toks, src, m) {
+                            found_eq = true;
+                            break;
+                        }
+                        if toks.get(m).is_some_and(|t| &src[t.range.clone()] == ",") {
+                            m += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    found_eq
+                } else {
+                    false
+                };
+                if is_assign {
+                    defined_globals.insert(w.to_string());
+                } else {
                     diags.push(ScriptDiag {
                         severity: DiagSeverity::Warning,
                         line: tok.line,
@@ -1689,5 +1999,78 @@ script.Main:Destroy()
         assert_eq!(sig.callee, "UDim2.new");
         assert_eq!(sig.active_param, 2);
         assert_eq!(sig.params.len(), 4);
+    }
+
+    #[test]
+    fn supports_modern_luau_const_interpolated_strings_if_exprs_and_attributes() {
+        let src = r#"
+const DEBUG = false
+const TAG = ("TagPrefix"):rep(4e3)
+const sthread, _source, _line, _name, _paramcount, _variadic, _self = ...
+
+if not sthread then
+    const self2: (...any) -> ...any = debug.info(1, `f\0{TAG}`)
+    task.spawn(self2, coroutine.running(), table.pack(debug.info(self2, `slna\0{TAG}`)), debug.info(1, `slna\0{TAG}`))
+    return
+end
+
+if DEBUG and not game:GetService("RunService"):IsStudio() then
+    game:GetService("LogService").MessageOut:Once(function(msg)
+        game:GetService("ReplicatedStorage")["Server Output"].Value = msg
+    end)
+end
+
+const LUAI_MAXCCALLS = 200
+const LUAI_FMAXCCALLS = LUAI_MAXCCALLS + 0.999999999999997
+print(LUAI_FMAXCCALLS)
+
+@native
+const function id<T>(x: T): T
+    return x
+end
+
+local function wrap(fn: ((number) -> number), x: number): number
+    const picked = if x > 0 then fn(x) elseif x == 0 then 0 else -fn(x)
+    const offset = picked :: number + x
+    return id(offset)
+end
+
+local v = vector.create(1, 2, 3)
+print(wrap(function(n) return n end, vector.magnitude(v)), math.isnan(0), debug.getmemorycategory())
+
+local t = { continue = true, const = 42, type = "ok" }
+if t.continue then
+    print(t.const, t.type)
+end
+
+function globalHelper(a: number)
+    return a + 1
+end
+print(globalHelper(1))
+"#;
+        let res = analyze_script(src, "ModernLuau", None, None);
+        assert!(
+            res.diags.is_empty(),
+            "expected zero diagnostics on valid modern Luau, got: {:?}",
+            res.diags
+        );
+
+        // Hover on `TAG` inside backtick interpolation should resolve to the `const TAG` decl.
+        let tag_use = src.find("{TAG}").unwrap() + 1;
+        let hover = res.hover_at(tag_use).expect("hover on TAG inside interpolation");
+        assert!(hover.title.starts_with("const TAG:"), "got {:?}", hover.title);
+    }
+
+    #[test]
+    fn const_as_variable_name_still_works() {
+        let src = r#"
+local const = 10
+if const > 5 then
+    local y = const + 1
+    print(y)
+end
+"#;
+        let res = analyze_script(src, "ConstIdent", None, None);
+        assert!(res.diags.is_empty(), "got: {:?}", res.diags);
     }
 }

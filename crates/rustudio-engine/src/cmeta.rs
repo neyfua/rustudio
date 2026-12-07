@@ -416,6 +416,22 @@ pub fn namecall(lua: &Lua, dispatch: Function) -> mlua::Result<Function> {
     }
 }
 
+/// Puts `v` in upvalue `idx` of the C closure `f` and returns what was
+/// there (a fast path turned off and back on: runtime_routes.rs
+/// `FastPaths`).
+pub fn swap_upvalue(lua: &Lua, f: &Function, idx: c_int, v: Value) -> mlua::Result<Value> {
+    unsafe {
+        lua.exec_raw::<Value>((f, v), |l| {
+            // [f, v] -> [f, v, old] -> [old]
+            ffi::lua_getupvalue(l, 1, idx);
+            ffi::lua_pushvalue(l, 2);
+            ffi::lua_setupvalue(l, 1, idx);
+            ffi::lua_replace(l, 1);
+            ffi::lua_settop(l, 1);
+        })
+    }
+}
+
 /// Gives the `namecall` function `f` its `FastCall` afterwards, with its
 /// data in upvalues 4 to 7 (as a `Fast`'s in 7 to 10).
 pub fn set_fast_call(lua: &Lua, f: &Function, fast: FastCall, data: [Value; 4]) -> mlua::Result<()> {

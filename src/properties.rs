@@ -314,15 +314,33 @@ pub const PROPS_FILTER_ID: &str = "properties_filter";
 
 /// The Properties panel's title: Studio's "Properties - Class "Name"".
 pub fn panel_title(ed: &Editor) -> String {
+    let inspected_idx = ed
+        .game
+        .play
+        .as_ref()
+        .filter(|p| p.mode == rustudio_engine::runtime::RunMode::Play && p.multi_window)
+        .and_then(|p| p.inspected_client)
+        .filter(|&i| ed.game.play.as_ref().is_some_and(|p| i < p.client_windows.len()));
     let side = ed
         .game
         .play
         .as_ref()
         .filter(|p| p.mode == rustudio_engine::runtime::RunMode::Play)
-        .map(|p| if p.showing == rustudio_engine::runtime::Side::Server { " [Server]" } else { " [Client]" })
-        .unwrap_or("");
-    let sel = &ed.game.doc.selection;
-    match sel.first().and_then(|r| ed.game.doc.dom.get_by_ref(*r)) {
+        .map(|p| {
+            if let Some(idx) = inspected_idx {
+                format!(" [{}]", p.client_label(idx))
+            } else if p.showing == rustudio_engine::runtime::Side::Server {
+                " [Server]".to_string()
+            } else {
+                format!(" [{}]", p.client_label(p.viewed_client))
+            }
+        })
+        .unwrap_or_default();
+    let doc = inspected_idx
+        .and_then(|idx| ed.game.play.as_ref().and_then(|p| p.client_windows.get(idx)).map(|w| &w.doc))
+        .unwrap_or(&ed.game.doc);
+    let sel = &doc.selection;
+    match sel.first().and_then(|r| doc.dom.get_by_ref(*r)) {
         Some(i) if sel.len() > 1 => format!("Properties - {} \"{}\" (+{} more){side}", i.class, i.name, sel.len() - 1),
         Some(i) => format!("Properties - {} \"{}\"{side}", i.class, i.name),
         None => format!("Properties{side}"),
@@ -899,6 +917,34 @@ impl Editor {
     }
 
     pub fn properties_ui(&mut self, ui: &mut egui::Ui) {
+        let inspected = self
+            .game
+            .play
+            .as_ref()
+            .filter(|p| p.multi_window)
+            .and_then(|p| p.inspected_client)
+            .filter(|&idx| {
+                self.game
+                    .play
+                    .as_ref()
+                    .is_some_and(|p| idx < p.client_windows.len())
+            });
+        if let Some(idx) = inspected {
+            if let Some(p) = self.game.play.as_mut() {
+                std::mem::swap(&mut self.game.doc, &mut p.client_windows[idx].doc);
+            }
+        }
+        self.properties_ui_inner(ui);
+        if let Some(idx) = inspected {
+            if let Some(p) = self.game.play.as_mut() {
+                if idx < p.client_windows.len() {
+                    std::mem::swap(&mut self.game.doc, &mut p.client_windows[idx].doc);
+                }
+            }
+        }
+    }
+
+    fn properties_ui_inner(&mut self, ui: &mut egui::Ui) {
         let _p = rustudio_core::bench::scope("properties_build");
         self.props.enum_popup_open = false;
         let ime_h = crate::android_bridge::ime_height_dp(ui.ctx().pixels_per_point());
@@ -2514,7 +2560,13 @@ impl Editor {
                 .doc
                 .selection
                 .iter()
-                .filter_map(|r| self.game.doc.prop(*r, name).map(|v| (*r, v)))
+                .filter_map(|&r| {
+                    let c = self.game.doc.class_of(r)?;
+                    if !has_prop(&c, name) {
+                        return None;
+                    }
+                    self.prop_value(r, &c, name).map(|v| (r, v))
+                })
                 .collect();
             self.props.slider_drag = Some(SliderDrag { prop: name.to_string(), originals });
             self.props.active_row = Some(name.to_string());
@@ -2534,7 +2586,7 @@ impl Editor {
                     .originals
                     .into_iter()
                     .filter_map(|(r, old)| {
-                        let new = self.game.doc.dom.get_by_ref(r)?.properties.get(&ustr(name)).cloned()?;
+                        let new = self.game.doc.prop(r, name)?;
                         (new != old).then(|| (r, ustr(name), Some(old), new))
                     })
                     .collect();
@@ -2551,7 +2603,19 @@ impl Editor {
 
     /// Opens Studio's Select Color dialog for `prop` on the selection.
     pub fn open_color_dialog(&mut self, prop: &str, rgb: [u8; 3]) {
-        let originals = self.game.doc.selection.iter().filter_map(|r| self.game.doc.prop(*r, prop).map(|v| (*r, v))).collect();
+        let originals = self
+            .game
+            .doc
+            .selection
+            .iter()
+            .filter_map(|&r| {
+                let c = self.game.doc.class_of(r)?;
+                if !has_prop(&c, prop) {
+                    return None;
+                }
+                self.prop_value(r, &c, prop).map(|v| (r, v))
+            })
+            .collect();
         self.props.color_dialog = Some(crate::color_editors::ColorDialog::new(prop, originals, rgb, self.game.frame_no));
     }
 
@@ -3212,7 +3276,18 @@ impl Editor {
                         .copied()
                         .filter(|r| self.game.doc.class_of(*r).is_some_and(|c| has_prop(&c, &name)))
                         .collect();
-                    let changes = targets.iter().map(|r| (*r, ustr(&name), v.clone())).collect();
+                    let changes = targets
+                        .iter()
+                        .map(|r| {
+                            let val = match (&v, self.game.doc.class_of(*r)) {
+                                (Variant::Float32(f), Some(c)) => rustudio_core::mech::setter_clamp(&c, &name, *f)
+                                    .map(Variant::Float32)
+                                    .unwrap_or_else(|| v.clone()),
+                                _ => v.clone(),
+                            };
+                            (*r, ustr(&name), val)
+                        })
+                        .collect();
                     self.game.doc.set_props(&format!("Set {name}"), changes, Some(format!("prop:{name}:{targets:?}")));
                 }
                 Edit::SubProp(name, sub) => {
@@ -3477,12 +3552,19 @@ fn text_cell_on(
         st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
         st.store(&ctx, eid);
     }
-    let out = p
-        .ui
-        .scope_builder(egui::UiBuilder::new().max_rect(v).layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)), |ui| {
-            egui::TextEdit::singleline(&mut text).id(eid).frame(egui::Frame::NONE).font(FontId::proportional(FONT)).show(ui)
-        })
-        .inner;
+    // Place the TextEdit in a child Ui over the already-allocated value cell `v`
+    // (`new_child`, NOT `scope_builder`, which would advance `p.ui`'s vertical cursor
+    // by an extra row height and shift every row below down while editing!).
+    let mut edit_ui = p.ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(v)
+            .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)),
+    );
+    let out = egui::TextEdit::singleline(&mut text)
+        .id(eid)
+        .frame(egui::Frame::NONE)
+        .font(FontId::proportional(FONT))
+        .show(&mut edit_ui);
     let resp = out.response.response.clone();
     if !mobile && sel.is_none() && pressed && frame_no > props.edit_open_frame {
         if let Some(q) = pos.filter(|q| v.contains(*q) || resp.rect.contains(*q)) {
@@ -4095,6 +4177,8 @@ mod tests {
         assert!(!super::is_non_default("Frame", "BackgroundTransparency", &Variant::Float32(0.0), false));
         assert!(super::is_non_default("Frame", "BackgroundTransparency", &Variant::Float32(0.5), false));
         assert!(!super::is_non_default("Frame", "AbsoluteSize", &Variant::Vector2(Vector2::new(100.0, 100.0)), true));
+        assert!(!super::is_non_default("Lighting", "ClockTime", &Variant::Float32(14.0), false));
+        assert!(super::is_non_default("Lighting", "ClockTime", &Variant::Float32(9.0), false));
     }
 
     /// Regression test: clicking a value cell (e.g. Position) must focus the
@@ -4519,5 +4603,40 @@ mod tests {
             out2.platform_output.ime.is_some(),
             "IME must stay populated even when the edited row is momentarily clipped below the shrunk drawer"
         );
+    }
+
+    /// Regression test: editing a text cell (e.g. `Color`) must NOT advance the
+    /// Properties layout cursor by an extra row height; otherwise the row below
+    /// (`Material`) shifts down while editing and clicking it lands on `MaterialVariant`.
+    #[test]
+    fn editing_text_cell_does_not_shift_rows_below() {
+        let mut props = super::PropertiesState::default();
+        let ctx = egui::Context::default();
+
+        let mut run_frame = |frame: u64, click_color: bool| -> (egui::Rect, egui::Rect, egui::Rect) {
+            let mut rects = (egui::Rect::NOTHING, egui::Rect::NOTHING, egui::Rect::NOTHING);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                let mut p = super::Painter { ui, width: 300.0, x0: 0.0 };
+                let (r_color, v_color, _) = crate::app::Editor::cells(&mut p, "Color");
+                let _ = super::text_cell_on(&mut props, frame, &mut p, "Color", v_color, "163, 162, 165", false, click_color);
+                let (r_mat, _, _) = crate::app::Editor::cells(&mut p, "Material");
+                let (r_var, _, _) = crate::app::Editor::cells(&mut p, "MaterialVariant");
+                rects = (r_color, r_mat, r_var);
+            });
+            out.textures_delta.clear();
+            rects
+        };
+
+        let (c0, m0, v0) = run_frame(1, false);
+        let (c1, m1, v1) = run_frame(2, true); // click opens Color edit
+        let (c2, m2, v2) = run_frame(3, false); // active TextEdit rendered in Color row
+        assert!(props.editing_active());
+        assert_eq!(c0, c1);
+        assert_eq!(m0, m1);
+        assert_eq!(v0, v1);
+        assert_eq!(c0, c2, "Color row shifted while editing");
+        assert_eq!(m0, m2, "Material row shifted down while Color was being edited");
+        assert_eq!(v0, v2, "MaterialVariant row shifted down while Color was being edited");
     }
 }

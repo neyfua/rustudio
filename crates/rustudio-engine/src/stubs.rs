@@ -15,7 +15,6 @@
 //! real behaviour" and how docs/ENGINE-GAPS.md ranks what to implement next.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
 use super::*;
 use rustudio_core::api::Kind;
@@ -33,26 +32,28 @@ pub const REAL_CALLBACKS: &[&str] = &[
     "OnChatWindowAdded",
 ];
 
-fn table() -> &'static HashMap<String, &'static Stub> {
-    static T: OnceLock<HashMap<String, &'static Stub>> = OnceLock::new();
-    T.get_or_init(|| {
-        STUBS
-            .iter()
-            .map(|s| (format!("{}.{}", s.class, s.member), s))
-            .collect()
-    })
-}
+/// The stubs by member name, in table order.
+static BY_MEMBER: std::sync::LazyLock<HashMap<&'static str, Vec<&'static Stub>>> = std::sync::LazyLock::new(|| {
+    let mut t: HashMap<&'static str, Vec<&'static Stub>> = HashMap::new();
+    for s in STUBS.iter() {
+        t.entry(s.member).or_default().push(s);
+    }
+    t
+});
 
 /// The stub for `member` on an instance of `class` (declared there or on a
-/// superclass).
+/// superclass; of two for one class, the later). A member no stub has (a
+/// child's name: most of the keys a client's first frames ask about) is
+/// answered by one lookup.
 pub fn lookup(class: &str, member: &str) -> Option<&'static Stub> {
+    let stubs = BY_MEMBER.get(member)?;
     let api = rustudio_core::api::get();
-    let mut cur = Some(class.to_string());
+    let mut cur = Some(class);
     while let Some(c) = cur {
-        if let Some(s) = table().get(&format!("{c}.{member}")) {
+        if let Some(s) = stubs.iter().rev().find(|s| s.class == c) {
             return Some(s);
         }
-        cur = api.and_then(|a| a.classes.get(&c)).and_then(|i| i.superclass.clone());
+        cur = api.and_then(|a| a.classes.get(c)).and_then(|i| i.superclass.as_deref());
     }
     None
 }

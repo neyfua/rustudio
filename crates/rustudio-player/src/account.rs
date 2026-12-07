@@ -264,6 +264,11 @@ impl Account {
         matches!(self.state, SessionState::SignedIn(_))
     }
 
+    /// True while a background session check is still running.
+    pub fn checking(&self) -> bool {
+        matches!(self.state, SessionState::Checking(_))
+    }
+
     pub fn status_short(&self) -> String {
         match &self.state {
             SessionState::SignedIn(w) => format!("Roblox: {w}"),

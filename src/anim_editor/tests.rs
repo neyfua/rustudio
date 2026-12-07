@@ -2191,6 +2191,26 @@ fn rbxm_bytes_roundtrip_for_web_import_and_export() {
         .get_track("Root", &["Head".into()])
         .expect("Head track");
     assert!(head.data.contains_key(&2400));
+
+    // UTF-8 BOM XML .rbxmx animation clip should also decode cleanly.
+    let mut xml_bytes = vec![0xEF, 0xBB, 0xBF];
+    xml_bytes.extend_from_slice(
+        br#"<roblox version="4">
+  <Item class="KeyframeSequence">
+    <Properties><string name="Name">BomClip</string></Properties>
+    <Item class="Keyframe">
+      <Properties><float name="Time">0.5</float></Properties>
+      <Item class="Pose">
+        <Properties><string name="Name">Head</string><float name="Weight">1</float></Properties>
+      </Item>
+    </Item>
+  </Item>
+</roblox>"#,
+    );
+    let xml_clip = serialization::import_clip_from_rbxm_bytes(&xml_bytes, "BomClip.rbxmx", 30)
+        .expect("import BOM .rbxmx");
+    assert_eq!(xml_clip.metadata.name, "BomClip");
+    assert!(xml_clip.get_track("Root", &["Head".into()]).is_some());
 }
 
 #[test]

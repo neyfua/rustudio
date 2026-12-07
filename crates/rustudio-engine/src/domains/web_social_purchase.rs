@@ -152,6 +152,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let inst = world(lua)?.d().dom.root_ref();
             world(lua)?.outbox.push(RemoteMsg {
                 inst,
+                target: None,
                 kind: RemoteKind::Event,
                 args: xs,
             });

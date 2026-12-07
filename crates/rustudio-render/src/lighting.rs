@@ -765,6 +765,10 @@ pub struct LightCache {
     records: rustc_hash::FxHashMap<Ref, Option<CachedLight>>,
     dependents: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
     soft: Option<bool>,
+    /// The shadow atlas slot each shadowed light had last frame: a light
+    /// keeps its slot while it stays shadowed, so its cached faces
+    /// (lshadow.rs) stay its own.
+    shadow_slots: rustc_hash::FxHashMap<Ref, usize>,
 }
 
 struct CachedLight {
@@ -898,7 +902,7 @@ impl LightCache {
         if self.soft.replace(soft) != Some(soft) {
             self.records.clear();
         }
-        let mut out: Vec<(f32, LightRaw)> = Vec::with_capacity(self.lights.len());
+        let mut out: Vec<(f32, LightRaw, Ref)> = Vec::with_capacity(self.lights.len());
         let mut rebuilt = 0;
         for &l in &self.lights {
             let record = self.records.entry(l).or_insert_with(|| {
@@ -929,7 +933,7 @@ impl LightCache {
                 continue;
             }
             let dist = if soft { 0.0 } else { (centre - cam.pos).length() };
-            out.push((dist, raw));
+            out.push((dist, raw, l));
         }
         rustudio_core::bench::add("lt_records_rebuilt", 0.0, rebuilt);
         if !soft {
@@ -945,7 +949,7 @@ impl LightCache {
             let mut order: Vec<(f32, f32, usize)> = out
                 .iter()
                 .enumerate()
-                .filter_map(|(i, (dist, l))| {
+                .filter_map(|(i, (dist, l, _))| {
                     if l.extra[2] <= 0.5 {
                         return None;
                     }
@@ -960,17 +964,37 @@ impl LightCache {
                 })
                 .collect();
             order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-            for (slot, (_, _, idx)) in order.into_iter().take(mech::LSHADOW_MAX_LIGHTS).enumerate() {
-                out[idx].1.extra[3] = slot as f32;
+            order.truncate(mech::LSHADOW_MAX_LIGHTS);
+            let chosen: Vec<Ref> = order.iter().map(|o| out[o.2].2).collect();
+            self.shadow_slots = sticky_slots(&self.shadow_slots, &chosen);
+            for (_, _, idx) in order {
+                out[idx].1.extra[3] = self.shadow_slots[&out[idx].2] as f32;
             }
         }
         if std::env::var_os("RUSTUDIO_LIGHT_DEBUG").is_some() {
-            for (dist, l) in out.iter().take(8) {
+            for (dist, l, _) in out.iter().take(8) {
                 eprintln!("light d={dist:.1} {:?}", l);
             }
         }
-        out.into_iter().map(|(_, l)| l).collect()
+        out.into_iter().map(|(_, l, _)| l).collect()
     }
+}
+
+/// Shadow atlas slots for `chosen` (nearest first): a light that had a slot
+/// keeps it, the others take the lowest free ones.
+fn sticky_slots(prev: &rustc_hash::FxHashMap<Ref, usize>, chosen: &[Ref]) -> rustc_hash::FxHashMap<Ref, usize> {
+    let mut out: rustc_hash::FxHashMap<Ref, usize> = chosen.iter().filter_map(|r| prev.get(r).map(|&s| (*r, s))).collect();
+    let mut taken = vec![false; chosen.len().max(out.values().map(|s| s + 1).max().unwrap_or(0))];
+    for &s in out.values() {
+        taken[s] = true;
+    }
+    let mut free = (0..).filter(|s| !taken.get(*s).copied().unwrap_or(false));
+    for r in chosen {
+        if !out.contains_key(r) {
+            out.insert(*r, free.next().expect("a free slot"));
+        }
+    }
+    out
 }
 
 /// Properties that can't move a light's host (a part or attachment above
@@ -1272,6 +1296,17 @@ pub fn sky_irradiance(faces: &[Vec<u8>; 6], size: u32) -> [Vec3; 6] {
 mod tests {
     use super::*;
     use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+    #[test]
+    fn shadowed_lights_keep_their_atlas_slots() {
+        let [a, b, c, d] = [Ref::new(), Ref::new(), Ref::new(), Ref::new()];
+        let first = sticky_slots(&Default::default(), &[a, b, c]);
+        assert_eq!((first[&a], first[&b], first[&c]), (0, 1, 2));
+        // a leaves, d arrives, the order changes: b and c stay put, d takes a's slot.
+        let next = sticky_slots(&first, &[c, d, b]);
+        assert_eq!((next[&b], next[&c], next[&d]), (1, 2, 0));
+        assert_eq!(next.len(), 3);
+    }
 
     /// The kept light records give what a fresh gather gives after
     /// brightness, light, host and appearance writes and a reparent.

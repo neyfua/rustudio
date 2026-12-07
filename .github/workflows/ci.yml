@@ -100,8 +100,8 @@ jobs:
           name: rustudio-macos-universal
           path: target/macos/*.zip
 
-  # Linux x86_64 (built on 22.04 so it runs on older glibc) and Windows x64:
-  # the binary, api-dump.json beside it, and the licences.
+  # Linux x86_64 and ARM64 (built on 22.04 so they run on older glibc) and
+  # Windows x64: the binary, api-dump.json beside it, and the licences.
   # Built on main pushes and v* tags (not every PR commit).
   linux-release:
     if: github.event_name == 'push'
@@ -122,6 +122,59 @@ jobs:
         with:
           name: rustudio-linux-x86_64
           path: dist/*.tar.gz
+
+  linux-arm64-release:
+    if: github.event_name == 'push'
+    timeout-minutes: 35
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev
+      - run: cargo build --workspace --release --locked
+      - name: Package
+        run: |
+          tools/linux/package.sh target/release/rustudio dist/rustudio-linux-aarch64.tar.gz
+      - name: Verify Linux ARM64 installation
+        run: python3 tools/linux/test-package.py dist/rustudio-linux-aarch64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-linux-aarch64
+          path: dist/*.tar.gz
+
+  # Unsigned sideloadable iOS .ipa (aarch64-apple-ios); built on main pushes
+  # so iOS regressions are caught before tagging, and attached to v* releases.
+  ios-release:
+    if: github.event_name == 'push'
+    timeout-minutes: 45
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build iOS .ipa
+        env:
+          IOS_BUILD_NUMBER: ${{ github.run_number }}
+        run: tools/ios/bundle.sh
+      - name: Verify iOS bundle
+        run: |
+          IPA=$(ls target/ios/rustudio-*-ios.ipa | head -n 1)
+          test -f "$IPA"
+          unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/Rustudio'
+          unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/api-dump.json'
+          unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/Info.plist'
+          PLIST=$(unzip -p "$IPA" Payload/Rustudio.app/Info.plist | plutil -p -)
+          echo "$PLIST" | grep -q 'UILaunchStoryboardName'
+          echo "$PLIST" | grep -q 'UIFileSharingEnabled'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-ios-ipa
+          path: target/ios/rustudio-*-ios.ipa
 
   windows-release:
     if: github.event_name == 'push'
@@ -186,13 +239,13 @@ jobs:
           name: rustudio-web
           path: dist/rustudio-web.tar.gz
 
-  # A v* tag: attaches the four downloads and their SHA-256 sums to the
+  # A v* tag: attaches the downloads and their SHA-256 sums to the
   # release the maintainer drafted for this tag, then publishes it. This job
   # never creates a release: one made here would be credited to
   # github-actions instead of its author.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [macos-app, linux-release, windows-release, web-release]
+    needs: [macos-app, linux-release, linux-arm64-release, windows-release, web-release, ios-release]
     runs-on: ubuntu-latest
     permissions:
       contents: write

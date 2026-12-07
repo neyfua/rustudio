@@ -123,8 +123,13 @@ pub fn rows(class: &str, can_collide: bool) -> Vec<Category> {
             }
             let material_service_ui =
                 c == "MaterialService" && (name == "Use2022Materials" || m.category == "Material Overrides");
-            let shown_security =
-                matches!(m.security.as_str(), "None" | "PluginSecurity") || name == "UniqueId" || material_service_ui;
+            // Workspace.AuthorityMode: Studio 0.749 lists it under Server
+            // Authority (measured in Studio 0.749) though the dump tags it RobloxScriptSecurity.
+            let authority = c == "Workspace" && name == "AuthorityMode";
+            let shown_security = matches!(m.security.as_str(), "None" | "PluginSecurity")
+                || name == "UniqueId"
+                || material_service_ui
+                || authority;
             if m.hidden
                 || m.deprecated
                 || !shown_security
@@ -324,6 +329,16 @@ mod tests {
         assert!(
             overrides.is_some_and(|c| c.rows.iter().any(|r| matches!(r, Row::Prop(n, false) if n == "GrassName"))),
             "MaterialService must expose Material Overrides (e.g. GrassName); got {cats:?}"
+        );
+    }
+
+    #[test]
+    fn workspace_shows_authority_mode() {
+        let cats = rows("Workspace", true);
+        let sa = cats.iter().find(|c| c.name == "Server Authority");
+        assert!(
+            sa.is_some_and(|c| c.rows.contains(&Row::Prop("AuthorityMode".into(), false))),
+            "Workspace must list AuthorityMode under Server Authority; got {cats:?}"
         );
     }
 }

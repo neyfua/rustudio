@@ -73,6 +73,7 @@ pub mod update {
         pub fn start() -> Self {
             Self
         }
+        pub fn check_now(&mut self) {}
         pub fn show(&mut self, _ctx: &egui::Context) -> Action {
             Action::None
         }
@@ -478,7 +479,7 @@ pub mod cloud_ui {
                     let api = factory()
                         .ok_or_else(|| "Sign in to save or publish places to Roblox".to_owned())?;
                     let mut bytes = Vec::new();
-                    rbx_binary::Serializer::new()
+                    rustudio_core::doc::binary_serializer()
                         .compression_type(rbx_binary::CompressionType::Zstd)
                         .serialize(&mut bytes, &dom, &roots)
                         .map_err(|err| format!("Could not encode the place: {err}"))?;
@@ -1060,6 +1061,7 @@ impl Editor {
             self.cloud.upload_result = None;
         }
         self.system("Saving to Roblox...");
+        self.game.sync_camera_to_doc();
         self.cloud
             .start_save(self.game.account.shared_client(), &self.game.doc, job, overwrite);
     }
@@ -1112,6 +1114,7 @@ impl Editor {
                             self.game.doc.cloud = Some(origin);
                             self.cloud.status = None;
                             self.game.doc.mark_saved_at(job.revision);
+                            self.save_camera_state_now();
                         }
                     } else if let Some(origin) = self.game.doc.cloud.as_mut().filter(|origin| {
                         (origin.universe_id, origin.place_id) == (job.universe, job.place)
@@ -4440,9 +4443,69 @@ impl Editor {
             self.game.assets.trim_memory();
             rustudio_core::studio_vfs::trim_rbx_assets(8 * 1024 * 1024);
         }
+        self.flush_pending_asset_retries_for_play();
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.with_web_game_host(|game, host| game.start_play(mode, host, clear_output, live_ids));
+    }
+
+    pub fn start_play_multi(&mut self, client_count: usize) {
+        if self.game.is_playing() {
+            return;
+        }
+        let clear_output = rustudio_core::rustudio_settings::studio_flag(
+            "Studio",
+            "Clear Output On Start",
+            true,
+        );
+        let live_ids = self.live_team_create_ids();
+        self.flush_pending_asset_retries_for_play();
+        self.release_anim_editor_for_play();
+        self.plugins.stop_edit_audio_vm_state();
+        let count = client_count.min(8);
+        let default_hq = self.ui.play_clients_default_hq;
+        self.with_web_game_host(|game, host| {
+            game.start_play_multi(count, host, clear_output, live_ids);
+            if game.render_state.is_some() {
+                if let Some(s) = game.play.as_mut() {
+                    s.multi_window = true;
+                    s.showing = rustudio_engine::runtime::Side::Server;
+                    s.focused_client = (count > 0).then_some(0);
+                    s.default_full_quality = default_hq;
+                    if default_hq {
+                        s.server_full_quality = true;
+                        for w in &mut s.client_windows {
+                            w.full_quality = true;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn add_play_client(&mut self) -> Option<usize> {
+        let mut added = None;
+        let default_hq = self.ui.play_clients_default_hq;
+        self.with_web_game_host(|game, host| {
+            if let Some(s) = game.play.as_mut() {
+                s.default_full_quality = default_hq;
+            }
+            added = game.add_play_client(host);
+            if let (Some(idx), Some(s)) = (added, game.play.as_mut()) {
+                if let Some(w) = s.client_windows.get_mut(idx) {
+                    w.full_quality = default_hq;
+                }
+            }
+        });
+        added
+    }
+
+    pub fn remove_play_client(&mut self, idx: usize) -> bool {
+        let mut removed = false;
+        self.with_web_game_host(|game, host| {
+            removed = game.remove_play_client(idx, host);
+        });
+        removed
     }
 
     pub(crate) fn start_plugin_playtest(
@@ -4478,6 +4541,7 @@ impl Editor {
 
     pub fn stop_play(&mut self) {
         self.with_web_game_host(|game, host| game.stop_play(host));
+        self.flush_pending_asset_retries_for_play();
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.finish_stopped_plugin_playtest();
@@ -4502,5 +4566,9 @@ impl Editor {
 
     pub fn show_play_side(&mut self, side: rustudio_engine::runtime::Side) {
         self.with_web_game_host(|game, host| game.show_play_side(side, host));
+    }
+
+    pub fn show_play_client(&mut self, client_idx: usize) {
+        self.with_web_game_host(|game, host| game.show_play_client(client_idx, host));
     }
 }

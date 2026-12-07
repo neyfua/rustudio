@@ -1042,6 +1042,106 @@ impl CloudApi {
         }
         None
     }
+
+    /// Grants an experience (`universe_id`) `"Use"` permission on one or more
+    /// assets (e.g. a newly uploaded mesh model and its child Mesh / Image /
+    /// TexturePack assets) via Roblox's `asset-permissions-api`.
+    ///
+    /// Uses the batched `PATCH /asset-permissions-api/v1/assets/permissions`
+    /// endpoint first and falls back to Studio's per-asset
+    /// `PATCH /asset-permissions-api/v1/assets/{id}/permissions` route if the
+    /// batch endpoint rejects the request shape.
+    pub fn grant_universe_asset_permissions(
+        &self,
+        universe_id: u64,
+        asset_ids: &[u64],
+    ) -> Result<()> {
+        if universe_id == 0 {
+            return Ok(());
+        }
+        let mut unique = Vec::new();
+        for &id in asset_ids {
+            if id != 0 && !unique.contains(&id) {
+                unique.push(id);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(());
+        }
+        let subject_id = universe_id.to_string();
+        let batch_url = format!("{}/asset-permissions-api/v1/assets/permissions", self.ep.apis);
+        let mut first_err: Option<Error> = None;
+        for chunk in unique.chunks(50) {
+            let requests: Vec<Value> = chunk
+                .iter()
+                .map(|&id| json!({ "assetId": id }))
+                .collect();
+            let payload = json!({
+                "subjectType": "Universe",
+                "subjectId": subject_id,
+                "action": "Use",
+                "requests": requests,
+            });
+            let (status, text) = self.session.send_csrf(
+                "PATCH",
+                &batch_url,
+                "application/json",
+                payload.to_string().as_bytes(),
+            )?;
+            if (200..300).contains(&status) {
+                continue;
+            }
+            if matches!(status, 400 | 404 | 405) {
+                for &id in chunk {
+                    let per_url = format!(
+                        "{}/asset-permissions-api/v1/assets/{id}/permissions",
+                        self.ep.apis
+                    );
+                    let per_payload = json!({
+                        "requests": [{
+                            "subjectType": "Universe",
+                            "subjectId": subject_id,
+                            "action": "Use",
+                        }]
+                    });
+                    match self.session.send_csrf(
+                        "PATCH",
+                        &per_url,
+                        "application/json",
+                        per_payload.to_string().as_bytes(),
+                    ) {
+                        Ok((s, _)) if (200..300).contains(&s) => {}
+                        Ok((s, body)) => {
+                            if first_err.is_none() {
+                                let why = error_message(&body)
+                                    .map(|m| format!(": {m}"))
+                                    .unwrap_or_default();
+                                first_err = Some(Error::new(format!(
+                                    "Grant asset {id} permission returned HTTP {s}{why}"
+                                )));
+                            }
+                        }
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+            } else if first_err.is_none() {
+                let why = error_message(&text)
+                    .map(|m| format!(": {m}"))
+                    .unwrap_or_default();
+                first_err = Some(Error::new(format!(
+                    "Grant asset permissions returned HTTP {status}{why}"
+                )));
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Parameters for [`CloudApi::upload_asset_ex`].
@@ -2458,6 +2558,65 @@ mod tests {
             .unwrap();
         assert_eq!(out.asset_id, 777123);
         assert_eq!(server.requests().len(), 5);
+    }
+
+    #[test]
+    fn grant_universe_asset_permissions_batches_and_falls_back_per_asset() {
+        // 1. Batch route succeeds.
+        let server = MockServer::start(Arc::new(|req| {
+            let path = req.path.split('?').next().unwrap_or(&req.path);
+            match (req.method.as_str(), path) {
+                ("PATCH", "/apis/asset-permissions-api/v1/assets/permissions") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    assert_eq!(body["subjectType"], "Universe");
+                    assert_eq!(body["subjectId"], "4242");
+                    assert_eq!(body["action"], "Use");
+                    assert_eq!(
+                        body["requests"],
+                        json!([{ "assetId": 101 }, { "assetId": 202 }])
+                    );
+                    MockReply::json(200, "{}")
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a = api(&server, None);
+        a.grant_universe_asset_permissions(4242, &[101, 0, 202, 101])
+            .unwrap();
+        assert_eq!(server.requests().len(), 1);
+
+        // 2. Batch route returns 404 -> falls back to per-asset PATCH.
+        let server2 = MockServer::start(Arc::new(|req| {
+            let path = req.path.split('?').next().unwrap_or(&req.path);
+            match (req.method.as_str(), path) {
+                ("PATCH", "/apis/asset-permissions-api/v1/assets/permissions") => {
+                    MockReply::json(404, "{}")
+                }
+                (
+                    "PATCH",
+                    "/apis/asset-permissions-api/v1/assets/101/permissions"
+                    | "/apis/asset-permissions-api/v1/assets/202/permissions",
+                ) => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    assert_eq!(
+                        body["requests"],
+                        json!([{
+                            "subjectType": "Universe",
+                            "subjectId": "4242",
+                            "action": "Use",
+                        }])
+                    );
+                    MockReply::json(200, "{}")
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a2 = api(&server2, None);
+        a2.grant_universe_asset_permissions(4242, &[101, 202])
+            .unwrap();
+        assert_eq!(server2.requests().len(), 3);
     }
 }
 

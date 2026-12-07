@@ -172,26 +172,41 @@ pub fn install_cached(doc: &mut Document, path: &Path) -> Result<(Installed, boo
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mtime = meta.modified().ok();
-        let len = meta.len();
         let mut guard = PATCH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        let hit = guard
-            .as_ref()
-            .is_some_and(|c| c.path == path && c.mtime == mtime && c.len == len);
-        if !hit {
-            let patch = read(path)?;
-            *guard = Some(CachedPatch {
-                path: path.to_path_buf(),
-                mtime,
-                len,
-                patch,
-            });
-        }
+        let hit = fill_cache(&mut guard, path)?;
         let cached = guard.as_ref().expect("just populated");
         let installed = install_cloned(doc, &cached.patch)?;
         Ok((installed, hit))
     }
+}
+
+/// Puts `path` decoded in the cache unless it is there already. Returns
+/// whether it was.
+#[cfg(not(target_arch = "wasm32"))]
+fn fill_cache(cache: &mut Option<CachedPatch>, path: &Path) -> Result<bool, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+    let hit = cache.as_ref().is_some_and(|c| c.path == path && c.mtime == mtime && c.len == len);
+    if !hit {
+        let patch = read(path)?;
+        *cache = Some(CachedPatch { path: path.to_path_buf(), mtime, len, patch });
+    }
+    Ok(hit)
+}
+
+/// Decodes `path` into the process-wide cache on a thread of its own, so
+/// the first Play's [`install_cached`] finds it decoded instead of spending
+/// ~0.4 s on it (measured) while a frame waits: started while a player
+/// window makes its GPU device, or an editor draws its first frames. The
+/// install waits for a decode under way (the cache's lock is held through
+/// it).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn prefetch(path: PathBuf) {
+    let _ = std::thread::Builder::new().name("corescripts-decode".into()).spawn(move || {
+        let mut guard = PATCH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = fill_cache(&mut guard, &path);
+    });
 }
 
 pub fn read(path: &Path) -> Result<Patch, String> {

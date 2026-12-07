@@ -5,9 +5,21 @@
 //! a `.ROBLOSECURITY` session of rustudio's own. The browser's own cookie is
 //! never read.
 
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::{session::session_agent, Result};
+
+static APP_SUSPENDED: AtomicBool = AtomicBool::new(false);
+
+/// Informs the Quick Sign-in poller whether the mobile host activity is
+/// currently backgrounded (`suspended()` / `resumed()`). On Android, OEMs
+/// restrict background DNS/network access as soon as the user switches to
+/// Chrome to enter the code; pausing polling until resume avoids burning
+/// through retries with `No address associated with hostname`.
+pub fn set_app_suspended(suspended: bool) {
+    APP_SUSPENDED.store(suspended, Ordering::Relaxed);
+}
 
 /// Where the person types the code (roblox.com asks them to log in first if
 /// that browser isn't signed in).
@@ -169,11 +181,46 @@ impl QuickLogin {
     /// (the reason went to `on_status`).
     pub fn wait(&self, stop: &dyn Fn() -> bool, on_status: &mut dyn FnMut(&QuickStatus)) -> Result<Option<String>> {
         let mut last = QuickStatus::Created;
+        let mut consecutive_errs = 0u32;
+        let started = Instant::now();
+        // Roblox quick-login codes live ~5 minutes; on mobile, transient DNS /
+        // socket errors while switching to/from the browser should not abort
+        // the login flow after 10 seconds.
+        let max_errs: u32 = if cfg!(any(target_os = "android", target_os = "ios")) { 90 } else { 5 };
         loop {
             if stop() {
                 return Ok(None);
             }
-            let now = self.status()?;
+            if APP_SUSPENDED.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+            let now = match self.status() {
+                Ok(s) => {
+                    consecutive_errs = 0;
+                    s
+                }
+                Err(e) => {
+                    // Switching to Chrome / Safari / Roblox app on mobile suspends
+                    // sockets or cuts background DNS. Retry until the user returns
+                    // (or the code lifetime elapses) before surfacing the error.
+                    if APP_SUSPENDED.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(250));
+                        continue;
+                    }
+                    consecutive_errs += 1;
+                    if consecutive_errs >= max_errs || started.elapsed() >= Duration::from_secs(330) {
+                        return Err(e);
+                    }
+                    for _ in 0..8 {
+                        if stop() {
+                            return Ok(None);
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    continue;
+                }
+            };
             if now != last {
                 on_status(&now);
                 last = now.clone();
@@ -183,7 +230,7 @@ impl QuickLogin {
                 QuickStatus::Cancelled | QuickStatus::Expired => return Ok(None),
                 _ => {}
             }
-            // Short sleeps so Cancel takes effect quickly.
+            // Short sleeps so Cancel and app-resume take effect quickly.
             for _ in 0..8 {
                 if stop() {
                     return Ok(None);

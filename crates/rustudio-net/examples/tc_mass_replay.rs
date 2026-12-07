@@ -50,6 +50,8 @@ fn op_name(op: &RepOp) -> &'static str {
         RepOp::Presence { .. } => "presence",
         RepOp::Event { .. } => "event",
         RepOp::Unhandled { .. } => "unhandled",
+        RepOp::StreamInfo { .. } => "stream_info",
+        RepOp::StreamRegions(_) => "stream_regions",
         RepOp::NetAsset { .. } => "net_asset",
         RepOp::Terrain { .. } => "terrain",
         RepOp::Services(_) => "services",
@@ -508,11 +510,8 @@ fn apply_terrain_chunks(
                         for dz in 0..scale {
                             let local = [bx + dx, by + dy, bz + dz];
                             if chunk.boxes.is_empty()
-                                || chunk.boxes.iter().any(|(offset, extent)| {
-                                    (0..3).all(|a| {
-                                        let s = i32::from(offset[a]);
-                                        (s..s + i32::from(extent[a])).contains(&local[a])
-                                    })
+                                || chunk.boxes.iter().any(|(min, max)| {
+                                    (0..3).all(|a| (i32::from(min[a])..i32::from(max[a])).contains(&local[a]))
                                 })
                             {
                                 let pos = [

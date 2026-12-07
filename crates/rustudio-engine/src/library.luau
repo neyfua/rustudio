@@ -2,9 +2,11 @@
 -- the public Roblox docs. Loaded once per runtime after the prelude.
 local create, fire = ...
 local M = __rs_lua_methods
--- The running thread's identity (src/security.rs; the global goes after load).
+-- The running thread's identity (src/security.rs; the globals go after load).
 local rs_identity = __rs_identity
 local rs_call_action = __rs_call_action
+local rs_get_script_owner = __rs_get_script_owner
+local rs_spawn_with_identity = __rs_spawn_with_identity
 
 -- Studio's micro-profiler markers (no profiler here). Their stack lives
 -- for one resumption of a thread (__rs_profile: +1 / -1, false when there
@@ -69,30 +71,82 @@ end
 -- A plain Luau signal for objects that aren't Instances.
 local LuaSignal = {}
 LuaSignal.__index = LuaSignal
+local lua_signal_by_owner = {}
+local lua_waiters_by_owner = {}
 -- A userdata like the engine's signals (typeof "RBXScriptSignal").
-function LuaSignal.new() return __rs_make_signal({ handlers = {} }, LuaSignal) end
-function LuaSignal:Connect(fn)
-    local c = { Connected = true, fn = fn }
+function LuaSignal.new() return __rs_make_signal({ handlers = {}, waiters = {} }, LuaSignal) end
+local function lua_signal_connect(self, fn, once)
+    local ident = rs_identity()
+    local owner = if rs_get_script_owner then rs_get_script_owner(fn) else 0
+    local c = { Connected = true, fn = fn, ident = ident, owner = owner, once = once == true }
     local list = self.handlers
-    function c.Disconnect() c.Connected = false; local i = table.find(list, c); if i then table.remove(list, i) end end
+    function c.Disconnect()
+        if not c.Connected then return end
+        c.Connected = false
+        local i = table.find(list, c)
+        if i then table.remove(list, i) end
+        if owner ~= 0 then
+            local set = lua_signal_by_owner[owner]
+            if set then
+                set[c] = nil
+                if next(set) == nil then lua_signal_by_owner[owner] = nil end
+            end
+        end
+    end
     c.disconnect = c.Disconnect
     table.insert(list, c)
+    if owner ~= 0 then
+        local set = lua_signal_by_owner[owner]
+        if not set then set = {}; lua_signal_by_owner[owner] = set end
+        set[c] = true
+    end
     return c
+end
+function LuaSignal:Connect(fn)
+    return lua_signal_connect(self, fn, false)
 end
 LuaSignal.connect = LuaSignal.Connect
 function LuaSignal:Once(fn)
-    local c
-    c = self:Connect(function(...) c.Disconnect(); fn(...) end)
-    return c
+    return lua_signal_connect(self, fn, true)
 end
 function LuaSignal:Wait()
     local th = coroutine.running()
-    self:Once(function(...) task.spawn(th, ...) end)
+    local owner = if rs_get_script_owner then rs_get_script_owner() else 0
+    local w = { th = th, list = self.waiters, owner = owner }
+    table.insert(self.waiters, w)
+    if owner ~= 0 then
+        local set = lua_waiters_by_owner[owner]
+        if not set then set = {}; lua_waiters_by_owner[owner] = set end
+        set[w] = true
+    end
     return coroutine.yield()
 end
 function LuaSignal:Fire(...)
     for _, c in table.clone(self.handlers) do
-        if c.Connected then task.spawn(c.fn, ...) end
+        if c.Connected then
+            if c.once then c.Disconnect() end
+            if rs_spawn_with_identity then
+                rs_spawn_with_identity("LuaSignal", c.ident, c.owner, c.fn, ...)
+            else
+                task.spawn(c.fn, ...)
+            end
+        end
+    end
+    local waiters = self.waiters
+    if #waiters > 0 then
+        self.waiters = {}
+        for _, w in waiters do
+            if w.owner ~= 0 then
+                local set = lua_waiters_by_owner[w.owner]
+                if set then
+                    set[w] = nil
+                    if next(set) == nil then lua_waiters_by_owner[w.owner] = nil end
+                end
+            end
+            if coroutine.status(w.th) == "suspended" then
+                task.spawn(w.th, ...)
+            end
+        end
     end
 end
 
@@ -767,6 +821,12 @@ end
 function M.Clear(self)
     __rs_particles(self, -1)
 end
+function M.FastForward(self, numFrames)
+    local n = math.floor(tonumber(numFrames) or 0)
+    if n > 0 then
+        __rs_particles_ff(self, n)
+    end
+end
 
 ----------------------------------------------------- LocalizationService
 -- (Translators and LocalizationTables: src/domains/players_chat*.)
@@ -918,7 +978,8 @@ local function fire_cas(self, ev, ...)
 end
 local function bind_in(tbl, name, fn, touch, priority, ...)
     action_seq += 1
-    tbl[name] = { fn = fn, inputs = { ... }, priority = priority, seq = action_seq, touch = touch, ident = rs_identity() }
+    local owner = if rs_get_script_owner then rs_get_script_owner(fn) else 0
+    tbl[name] = { fn = fn, inputs = { ... }, priority = priority, seq = action_seq, touch = touch, ident = rs_identity(), owner = owner }
     return tbl[name]
 end
 local function bind(self, name, fn, touch, priority, ...)
@@ -1027,7 +1088,7 @@ local function run_actions(input, state)
     local got, sunk = {}, false
     for _, e in list do
         if e.tbl[e.name] == e.a then
-            local ok, r = rs_call_action(e.a.ident, e.a.fn, e.name, state, input)
+            local ok, r = rs_call_action(e.a.ident, e.a.owner or 0, e.a.fn, e.name, state, input)
             if not ok then
                 task.spawn(error, r, 0)
             end
@@ -1336,8 +1397,15 @@ end
 -- ProjectionType Orthographic (Studio with SupportOrthoCameraApi): half the
 -- view's width and height in studs from OrthographicSize / Mode and
 -- ViewStretch; rays start on the camera plane and run along LookVector.
+-- Without that flag (a client's scripts outside Studio) Enum.ProjectionType doesn't
+-- exist and every camera is perspective: the item is looked up once.
+local ORTHO
 local function ortho_half(cam, vs)
-    if cam.ProjectionType ~= Enum.ProjectionType.Orthographic then return nil end
+    if ORTHO == nil then
+        local ok, item = pcall(function() return Enum.ProjectionType.Orthographic end)
+        ORTHO = ok and item or false
+    end
+    if not ORTHO or cam.ProjectionType ~= ORTHO then return nil end
     local a = vs.X / math.max(vs.Y, 1)
     local s = cam.OrthographicSize / 2
     local m = cam.OrthographicMode
@@ -1486,7 +1554,7 @@ function M.SetSharedTable(self, name, t) shared_tables[name] = t end
 local render_steps, render_order, render_conn = {}, {}, nil
 local function render_sort()
     render_order = {}
-    for name, e in render_steps do table.insert(render_order, { name = name, p = e.p, n = e.n, fn = e.fn, ident = e.ident }) end
+    for name, e in render_steps do table.insert(render_order, { name = name, p = e.p, n = e.n, fn = e.fn, ident = e.ident, owner = e.owner }) end
     table.sort(render_order, function(a, b) if a.p ~= b.p then return a.p < b.p end return a.n < b.n end)
 end
 local render_seq = 0
@@ -1494,14 +1562,18 @@ function M.BindToRenderStep(self, name, priority, fn)
     render_seq += 1
     local p = if typeof(priority) == "EnumItem" then priority.Value else tonumber(priority)
     local ident = if __rs_get_identity then __rs_get_identity() else 2
-    render_steps[name] = { p = p or 0, n = render_seq, fn = fn, ident = ident }
+    local owner = if rs_get_script_owner then rs_get_script_owner(fn) else 0
+    render_steps[name] = { p = p or 0, n = render_seq, fn = fn, ident = ident, owner = owner }
     render_sort()
     if not render_conn then
         render_conn = self.RenderStepped:Connect(function(dt)
             for _, e in render_order do
                 if render_steps[e.name] and render_steps[e.name].fn == e.fn then
-                    if __rs_spawn_with_identity then
-                        __rs_spawn_with_identity(e.name, e.ident, e.fn, dt)
+                    if rs_spawn_with_identity then
+                        -- Measured in Studio 0.749: destroying the binding LocalScript stops
+                        -- its BindToRenderStep callback itself, while signals/delays created
+                        -- earlier inside that callback survive (owner = 0).
+                        rs_spawn_with_identity(e.name, e.ident, 0, e.fn, dt)
                     else
                         task.spawn(e.fn, dt)
                     end
@@ -1559,6 +1631,13 @@ function __rs_seat(humanoid, seat, root)
     w.C0 = c0
     w.C1 = c1
     w.Parent = seat
+    __rs_seated(humanoid, seat)
+end
+-- A SeatWeld already under the seat holds the humanoid (one a script or
+-- the server made): what a Seat does for any Weld named SeatWeld
+-- added under it whose Part1 is a humanoid's body part: Occupant, SeatPart
+-- and Sit [verified: matches Roblox: the name "SeatWeld", IsA Weld].
+function __rs_seated(humanoid, seat)
     __rs_set_raw(seat, "Occupant", humanoid)
     __rs_set_raw(humanoid, "SeatPart", seat)
     humanoid.Sit = true
@@ -1578,4 +1657,39 @@ function __rs_unseat(humanoid, seat)
     end
     __rs_set_raw(humanoid, "SeatPart", nil)
     humanoid.Sit = false
+end
+
+-- Teardown hook called from runtime::stop_script_callbacks when scripts stop:
+-- disconnects LuaSignal handlers/waiters and unbinds RunService:BindToRenderStep
+-- entries owned by any stopped script slot.
+return function(slots)
+    local stopped = {}
+    for _, slot in slots do
+        stopped[slot] = true
+        local conns = lua_signal_by_owner[slot]
+        if conns then
+            lua_signal_by_owner[slot] = nil
+            for c in conns do
+                c.Disconnect()
+            end
+        end
+        local waiters = lua_waiters_by_owner[slot]
+        if waiters then
+            lua_waiters_by_owner[slot] = nil
+            for w in waiters do
+                local i = table.find(w.list, w)
+                if i then table.remove(w.list, i) end
+            end
+        end
+    end
+    local removed_step = false
+    for name, e in render_steps do
+        if e.owner and stopped[e.owner] then
+            render_steps[name] = nil
+            removed_step = true
+        end
+    end
+    if removed_step then
+        render_sort()
+    end
 end

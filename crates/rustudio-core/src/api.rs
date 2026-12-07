@@ -5,7 +5,7 @@
 //! game script may touch (Security None).
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
@@ -24,6 +24,15 @@ impl Kind {
             Kind::Callback => "callback",
         }
     }
+}
+
+/// A member's api-dump `ThreadSafety` (missing: Unsafe).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ThreadSafety {
+    #[default]
+    Unsafe,
+    ReadSafe,
+    Safe,
 }
 
 #[derive(Clone, Debug)]
@@ -45,6 +54,10 @@ pub struct Member {
     /// For Class-typed (`Variant::Ref`) properties, the expected Roblox class
     /// (e.g. "Attachment", "BasePart", "Instance").
     pub value_class: Option<String>,
+    /// `"SimulationAccess": true`: usable inside BindToSimulation /
+    /// BindToAnimation callbacks under Server Authority.
+    pub simulation_access: bool,
+    pub thread_safety: ThreadSafety,
 }
 
 #[derive(Debug, Default)]
@@ -94,23 +107,36 @@ fn dump_path() -> std::path::PathBuf {
         .unwrap_or_else(|| crate::paths::resource("api-dump.json"))
 }
 
-/// The dump, parsed once; None when the file is missing.
+/// The workspace's api-dump.json as it was at build time (build.rs).
+const BUILT_IN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/api-dump.json.gz"));
+
+fn built_in() -> Option<String> {
+    use std::io::Read as _;
+    let mut out = String::new();
+    flate2::read::GzDecoder::new(BUILT_IN).read_to_string(&mut out).ok()?;
+    Some(out)
+}
+
+/// The dump at `path`, else the built-in copy. A binary whose source tree
+/// is not on the machine it runs on (built on a build host or from a git
+/// dependency, as rustudio-client is) had no dump before the built-in copy:
+/// scripts then lost the dump's LegacyNames (`Enum.Font.GothamSemibold` is
+/// GothamMedium) and the member check that makes `module.source` a child
+/// named "source" rather than the Source property.
+fn read_dump(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path).ok().or_else(built_in)
+}
+
+/// The dump's JSON text: `RUSTUDIO_API_DUMP`, else api-dump.json beside the
+/// executable or in the source tree, else the copy built in.
+pub fn dump_text() -> Option<String> {
+    read_dump(&dump_path())
+}
+
+/// The dump, parsed once.
 pub fn get() -> Option<&'static Api> {
-    static API: OnceLock<Option<Api>> = OnceLock::new();
-    API.get_or_init(|| {
-        #[cfg(target_arch = "wasm32")]
-        let text = {
-            use std::io::Read as _;
-            const GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/api-dump.json.gz"));
-            let mut out = String::new();
-            flate2::read::GzDecoder::new(GZ).read_to_string(&mut out).ok()?;
-            out
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        let text = std::fs::read_to_string(dump_path()).ok()?;
-        parse(&text)
-    })
-    .as_ref()
+    static API: LazyLock<Option<Api>> = LazyLock::new(|| parse(&dump_text()?));
+    API.as_ref()
 }
 
 pub fn parse(text: &str) -> Option<Api> {
@@ -191,6 +217,12 @@ pub fn parse(text: &str) -> Option<Api> {
                         .and_then(|vt| vt.get("Name"))
                         .and_then(|n| n.as_str())
                         .map(str::to_string),
+                    simulation_access: m.get("SimulationAccess").and_then(|b| b.as_bool()).unwrap_or(false),
+                    thread_safety: match m.get("ThreadSafety").and_then(|t| t.as_str()) {
+                        Some("Safe") => ThreadSafety::Safe,
+                        Some("ReadSafe") => ThreadSafety::ReadSafe,
+                        _ => ThreadSafety::Unsafe,
+                    },
                 },
             );
         }
@@ -230,6 +262,25 @@ impl Api {
             let (k, info) = self.classes.get_key_value(c)?;
             if let Some(m) = info.members.get(name) {
                 return Some((k.as_str(), m));
+            }
+            cur = info.superclass.as_deref();
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+        }
+        None
+    }
+
+    /// `lookup` with the member's name as the dump spells it: (declaring
+    /// class, member name, member), all borrowed from the parsed dump.
+    pub fn lookup_entry<'a>(&'a self, class: &str, name: &str) -> Option<(&'a str, &'a str, &'a Member)> {
+        let mut cur = Some(class);
+        let mut guard = 0;
+        while let Some(c) = cur {
+            let (k, info) = self.classes.get_key_value(c)?;
+            if let Some((n, m)) = info.members.get_key_value(name) {
+                return Some((k.as_str(), n.as_str(), m));
             }
             cur = info.superclass.as_deref();
             guard += 1;
@@ -303,5 +354,67 @@ mod tests {
         assert!(api.lookup("Part", "Destroy").is_some());
         assert_eq!(api.enums.len(), 652);
         assert!(api.lookup("UserInputService", "IsWindowFocused").is_none());
+    }
+
+    /// The flags the simulation-access rule reads (sim_access.rs in the
+    /// engine), against this repo's dump.
+    #[test]
+    fn simulation_access_and_thread_safety() {
+        let Some(api) = super::get() else { return };
+        use super::ThreadSafety::*;
+        let sa = |c: &str, m: &str| api.lookup(c, m).unwrap_or_else(|| panic!("{c}.{m}")).1.simulation_access;
+        let ts = |c: &str, m: &str| api.lookup(c, m).unwrap_or_else(|| panic!("{c}.{m}")).1.thread_safety;
+        for (c, m) in [
+            ("Part", "CFrame"),
+            ("Part", "FindFirstChild"),
+            ("HingeConstraint", "AngularVelocity"),
+            ("VehicleSeat", "ThrottleFloat"),
+            ("PrismaticConstraint", "Velocity"),
+            ("Player", "GetCameraState"),
+        ] {
+            assert!(sa(c, m), "{c}.{m}");
+        }
+        for (c, m) in [("Part", "Color"), ("Part", "Destroy"), ("Player", "Character"), ("Part", "FindFirstChildOfClass")] {
+            assert!(!sa(c, m), "{c}.{m}");
+        }
+        for (c, m) in [
+            ("Players", "GetPlayers"),
+            ("Part", "IsA"),
+            ("Part", "FindFirstChildOfClass"),
+            ("CollectionService", "GetTagged"),
+            ("RunService", "IsServer"),
+        ] {
+            assert_eq!(ts(c, m), Safe, "{c}.{m}");
+        }
+        for (c, m) in [
+            ("DataModel", "GetService"),
+            ("Part", "WaitForChild"),
+            ("Part", "AddTag"),
+            ("RunService", "SetPredictionMode"),
+            ("Part", "Destroy"),
+            ("Part", "ClearAllChildren"),
+        ] {
+            assert_eq!(ts(c, m), Unsafe, "{c}.{m}");
+        }
+        assert_eq!(api.lookup("Part", "Color").unwrap().0, "BasePart");
+        assert_eq!(api.lookup("Part", "Name").unwrap().0, "Instance");
+        assert_eq!(api.lookup("PrismaticConstraint", "Velocity").unwrap().0, "SlidingBallConstraint");
+        assert_eq!(api.lookup("Part", "IsA").unwrap().0, "Object");
+        // 442 members of the API dump carry SimulationAccess.
+        let n: usize = api.classes.values().flat_map(|c| c.members.values()).filter(|m| m.simulation_access).count();
+        assert_eq!(n, 442);
+    }
+
+    #[test]
+    fn missing_dump_file_reads_the_built_in_copy() {
+        let text = super::read_dump(std::path::Path::new("/nonexistent/api-dump.json")).unwrap();
+        let api = super::parse(&text).unwrap();
+        // [verified: version-7f4fdf0456f844a4-API-Dump.json and Studio
+        // 0.744's: Font.GothamMedium = 18, LegacyNames GothamSemibold,
+        // MontserratMedium]
+        let key = ("Font".to_string(), "GothamSemibold".to_string());
+        assert_eq!(api.legacy_enum_items.get(&key).map(String::as_str), Some("GothamMedium"));
+        assert!(api.lookup("ModuleScript", "Source").is_some());
+        assert!(api.lookup("ModuleScript", "source").is_none());
     }
 }

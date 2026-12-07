@@ -16,7 +16,7 @@
 //!
 //! RUSTUDIO_RENDER_THREAD=0 performs on the calling thread.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex};
 
 use egui_wgpu::wgpu;
@@ -39,13 +39,16 @@ struct Thread {
 }
 
 static THREAD: LazyLock<Option<Thread>> = LazyLock::new(|| {
+    // (the window's painter joins this thread / flushes HELD before egui's paint)
+    egui_wgpu::prewarm::set_before_paint(wait);
     if cfg!(target_arch = "wasm32") || std::env::var("RUSTUDIO_RENDER_THREAD").is_ok_and(|v| v == "0") {
         return None;
     }
-    // (the window's painter joins this thread before egui's paint)
-    egui_wgpu::prewarm::set_before_paint(wait);
     let (tx, rx) = std::sync::mpsc::channel::<Job>();
-    let spawned = std::thread::Builder::new().name("rustudio-render".into()).spawn(move || {
+    let spawned = std::thread::Builder::new()
+        .name("rustudio-render".into())
+        .stack_size(crate::SHADER_STACK_SIZE)
+        .spawn(move || {
         // (waits for this initializer to finish)
         let Some(me) = THREAD.as_ref() else { return };
         for job in rx {
@@ -72,11 +75,36 @@ static THREAD: LazyLock<Option<Thread>> = LazyLock::new(|| {
 });
 /// Jobs handed to the thread so far.
 static SENT: AtomicU64 = AtomicU64::new(0);
+/// Forces all jobs onto the calling thread (set on OpenGL / `Backend::Gl`,
+/// where `wgpu-hal` guards the single GL context with a mutex that panics on
+/// >1 s cross-thread contention on Windows WGL).
+static INLINE: AtomicBool = AtomicBool::new(false);
+
+/// Forces all future `run`/`finish`/`perform` work onto the calling thread.
+/// Joins any already-queued jobs first so submission order is preserved.
+pub fn set_inline(inline: bool) {
+    if inline {
+        egui_wgpu::prewarm::set_before_paint(wait);
+        wait();
+    }
+    INLINE.store(inline, Ordering::Release);
+}
+
+/// Whether `run`/`finish`/`perform` execute synchronously on the calling thread.
+pub fn is_inline() -> bool {
+    INLINE.load(Ordering::Acquire)
+}
 
 /// Runs `job` on the render thread after the work handed over before it
 /// (here, now, without one).
 pub fn run(job: impl FnOnce() + Send + 'static) {
+    if INLINE.load(Ordering::Acquire) {
+        let _p = rustudio_core::bench::scope("render_inline_perform");
+        job();
+        return;
+    }
     let Some(t) = THREAD.as_ref() else {
+        let _p = rustudio_core::bench::scope("render_inline_perform");
         job();
         return;
     };
@@ -96,46 +124,69 @@ pub fn run(job: impl FnOnce() + Send + 'static) {
 /// it carries: bench `r_submit` was 0.9 ms a frame for the scene alone).
 /// Only the render thread (or, without one, the caller) touches it.
 struct Held {
-    queue: Option<wgpu::Queue>,
+    owner: Option<Owner>,
     bufs: Vec<wgpu::CommandBuffer>,
     after: Vec<Job>,
 }
 
-static HELD: Mutex<Held> = Mutex::new(Held { queue: None, bufs: Vec::new(), after: Vec::new() });
+/// Whose command buffers are held: the queue and the thread that handed
+/// them over. wgpu compares queues by their id within their own instance
+/// (`impl_eq_ord_hash_proxy!(CoreQueue => .id)`), so two instances' first
+/// queues are equal; held buffers merged into another instance's submit
+/// name ids in the wrong instance ("This command buffer has already been
+/// submitted", the frame lost). Parallel tests each build their own
+/// instance on their own thread; a player has one, on one thread.
+#[derive(Clone)]
+struct Owner {
+    queue: wgpu::Queue,
+    thread: std::thread::ThreadId,
+}
 
-/// Submits what is held for `queue` (another queue's on its own first)
+impl Owner {
+    fn of(queue: &wgpu::Queue) -> Self {
+        Self { queue: queue.clone(), thread: std::thread::current().id() }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.thread == other.thread && self.queue == other.queue
+    }
+}
+
+static HELD: Mutex<Held> = Mutex::new(Held { owner: None, bufs: Vec::new(), after: Vec::new() });
+
+/// Submits what is held for `owner` (another owner's on its own first)
 /// with `bufs`, then runs the held and the given `after`s.
-fn submit_with_held(queue: &wgpu::Queue, bufs: Vec<wgpu::CommandBuffer>, after: Option<Job>) {
+fn submit_with_held(owner: &Owner, bufs: Vec<wgpu::CommandBuffer>, after: Option<Job>) {
     let mut h = HELD.lock().unwrap_or_else(|e| e.into_inner());
-    let held_queue = h.queue.take();
+    let held_owner = h.owner.take();
     let held = std::mem::take(&mut h.bufs);
     let afters = std::mem::take(&mut h.after);
     drop(h);
-    let all = match held_queue {
-        Some(q) if q != *queue => {
-            q.submit(held);
+    let all = match held_owner {
+        Some(o) if !o.same(owner) => {
+            o.queue.submit(held);
             bufs
         }
         _ => held.into_iter().chain(bufs).collect(),
     };
-    queue.submit(all);
+    owner.queue.submit(all);
     afters.into_iter().chain(after).for_each(|a| a());
 }
 
 /// Finishes `encoders` on the render thread and holds them for the next
 /// `perform`'s submit; `after` runs after that submit.
 pub fn finish(queue: &wgpu::Queue, encoders: Vec<wgpu::CommandEncoder>, after: Option<Job>) {
-    let queue = queue.clone();
+    let owner = Owner::of(queue);
     run(move || {
         let bufs: Vec<_> = encoders.into_iter().map(wgpu::CommandEncoder::finish).collect();
         let mut h = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(q) = h.queue.take().filter(|q| *q != queue) {
+        if let Some(o) = h.owner.take().filter(|o| !o.same(&owner)) {
             let held = std::mem::take(&mut h.bufs);
             let afters = std::mem::take(&mut h.after);
-            q.submit(held);
+            o.queue.submit(held);
             afters.into_iter().for_each(|a| a());
         }
-        h.queue = Some(queue);
+        h.owner = Some(owner);
         h.bufs.extend(bufs);
         h.after.extend(after);
     });
@@ -145,10 +196,10 @@ pub fn finish(queue: &wgpu::Queue, encoders: Vec<wgpu::CommandEncoder>, after: O
 /// on the render thread, then runs `after` there (what must follow the
 /// submit: a read-back's `map_async`).
 pub fn perform(queue: &wgpu::Queue, encoders: Vec<wgpu::CommandEncoder>, after: Option<Job>) {
-    let queue = queue.clone();
+    let owner = Owner::of(queue);
     run(move || {
         let bufs: Vec<_> = encoders.into_iter().map(wgpu::CommandEncoder::finish).collect();
-        submit_with_held(&queue, bufs, after);
+        submit_with_held(&owner, bufs, after);
     });
 }
 
@@ -184,9 +235,9 @@ pub fn wait() {
             }
         }
     }
-    let queue = HELD.lock().unwrap_or_else(|e| e.into_inner()).queue.clone();
-    if let Some(queue) = queue {
-        submit_with_held(&queue, Vec::new(), None);
+    let owner = HELD.lock().unwrap_or_else(|e| e.into_inner()).owner.clone();
+    if let Some(owner) = owner {
+        submit_with_held(&owner, Vec::new(), None);
     }
 }
 
@@ -260,7 +311,27 @@ pub fn quiesce(limit: std::time::Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::wgpu;
     use std::sync::{Arc, Mutex};
+
+    /// Two wgpu instances' queues compare equal (wgpu compares ids within
+    /// an instance); held command buffers must still go to their own.
+    #[test]
+    fn another_instances_queue_is_another_owner() {
+        let queue = || {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+            pollster::block_on(adapter.request_device(&Default::default())).ok().map(|(_, q)| q)
+        };
+        let Some(a) = queue() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        let b = std::thread::spawn(move || queue().map(|q| super::Owner::of(&q))).join().unwrap().unwrap();
+        let here = super::Owner::of(&a);
+        assert!(here.same(&super::Owner::of(&a)));
+        assert!(!here.same(&b), "a queue of another instance, handed over from another thread");
+    }
 
     #[test]
     fn jobs_run_in_order_and_wait_joins_them() {
@@ -297,5 +368,19 @@ mod tests {
         let held = W.enter().unwrap();
         assert!(!W.quiesce(std::time::Duration::from_millis(20)));
         drop(held);
+    }
+
+    #[test]
+    fn inline_runs_on_calling_thread() {
+        let caller = std::thread::current().id();
+        super::set_inline(true);
+        assert!(super::is_inline());
+        let ran_on = Arc::new(Mutex::new(None));
+        let slot = ran_on.clone();
+        super::run(move || {
+            *slot.lock().unwrap() = Some(std::thread::current().id());
+        });
+        super::set_inline(false);
+        assert_eq!(*ran_on.lock().unwrap(), Some(caller));
     }
 }

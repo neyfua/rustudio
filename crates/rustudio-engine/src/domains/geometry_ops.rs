@@ -1122,7 +1122,7 @@ pub fn encode_child_data(doc: &Document, parts: &[Ref], union_xf: Xform) -> Vec<
         }
     }
     let mut out = Vec::new();
-    let _ = rbx_binary::to_writer(&mut out, &tmp, &roots);
+    let _ = rustudio_core::doc::binary_to_writer(&mut out, &tmp, &roots);
     out
 }
 

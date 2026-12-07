@@ -30,6 +30,37 @@ segfaulted in `Luau::CodeGen::compileInternal`; without native code the
 "function" was a string. Seen with a game's LocalScript whose
 bytecode had been through a lossy UTF-8 conversion.
 
+## luau_load checks the bytecode's structure (2026-12-05)
+
+`luau/VM/src/lvmload.cpp`: every read is bounds-checked, and every count,
+string id, proto id, constant index, opcode and instruction length is
+checked before it sizes an allocation or indexes a table. So is the type
+info layout native code generation relies on. A chunk that fails a check
+doesn't load: `luau_load` fails with `"<chunk>: malformed bytecode
+(<what>)"` (the error path of the patch above).
+
+Why: upstream trusts bytecode. A game's compiled LocalScript stored in a
+place file through a lossy UTF-8 conversion (every invalid byte widened
+to EF BF BD) had the loader index its string table out of range: Play
+died with SIGSEGV in `loadsafe` (2026-12-05, gdb). Only the structure is
+checked; like upstream, instruction operands (registers, jump targets,
+constant indices) are still trusted when the code runs.
+
+## MSVC builds unwind C++ exceptions (2026-12-05)
+
+`src/lib.rs`: an MSVC-style compiler (cl.exe, clang-cl) gets `/EHs`.
+
+Why: Luau's errors are C++ exceptions, and the VM frees temporaries in
+destructors as an error unwinds (`lvmload.cpp` `TempBuffer`). cc passes
+no `/EH` flag, and cl.exe without one catches the exception but runs no
+destructors in the frames it leaves. A malformed chunk failing to load
+while it held a constant table's `nilKeys` buffer leaked it, and
+`lua_close` failed `close_state`'s `g->freepages[i] == NULL` assert:
+the engine tests died on Windows with STATUS_BREAKPOINT in
+`damaged_bytecode_fails_the_load` (reproduced with cl.exe 19.52 under
+wine). `/EHs` without `c` also lets an `extern "C"` function (the whole
+`lua_*` API) throw, the same unwinding GCC and Clang give elsewhere.
+
 ## luau_compile_dump and luau_codegen_get_assembly (2026-12-04)
 
 `luau/Compiler/include/luacode.h`, `luau/Compiler/src/lcode.cpp`: `luau_compile_dump` /

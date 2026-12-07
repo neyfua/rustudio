@@ -71,7 +71,13 @@ pub struct TerrainChunk {
     pub size_log2: u8,
     pub lod: u8,
     pub runs: Vec<TerrainRun>,
-    /// Offset and extent within the chunk, in voxels.
+    /// The boxes the chunk writes (all of it when there are none), each its
+    /// lowest voxel and the one past its highest, within the chunk: a byte
+    /// an axis, the low nibble the start and the high one the end − 1
+    /// [verified: matches Roblox; a networked server's 12×24×12 FillBlock
+    /// at (24, 12, 0) came as x 4..8, y 0..6, z 14..16 and 0..2 of the
+    /// chunks at z −16 and 0]. Studio checks neither against the chunk's
+    /// size.
     pub boxes: Vec<([u8; 3], [u8; 3])>,
 }
 
@@ -123,6 +129,14 @@ pub enum RepOp {
     },
     /// Anything we recognise the kind of but can't decode the body of yet.
     Unhandled { kind: ItemKind },
+    /// `StreamDataInfoItem` (0x14): the 64-stud streaming region the server
+    /// streams this client around and how many rings of regions around it it
+    /// has finished sending [verified: matches Roblox: region id, then an
+    /// `i32`].
+    StreamInfo { region: [i32; 3], radius: i32 },
+    /// The streaming regions a `StreamDataItem` (0x0d / 0x25) completes: the
+    /// client counts them streamed in.
+    StreamRegions(Vec<[i32; 3]>),
     /// A net asset (a union's SolidMeshHolder contents) from the 0xa5
     /// channel, keyed by the id a holder property refers to.
     NetAsset { key: NetAssetId, data: Vec<u8> },
@@ -325,6 +339,13 @@ pub struct Schema {
     pub global_props: Vec<(u16, u16)>,
     /// (class index, event index) by global event index.
     pub global_events: Vec<(u16, u16)>,
+    /// The content id prefixes a prefixed ContentId's tag byte indexes
+    /// (`tag >> 1`): `""` first, then the schema packet's list
+    /// (`rbxassetid://`, `rbxgameasset://`, `http://www.roblox.com/`, …),
+    /// so tag 0 carries a whole URI [verified: matches Roblox: the list is
+    /// `""` followed by the packet's strings, indexed with `tag >> 1`]. Read
+    /// without the leading "", every prefixed id took the next prefix:
+    /// `rbxassetid://N` arrived as `rbxgameasset://N`.
     pub content_prefixes: Vec<String>,
     /// The common-name dictionary used by Name values (`0x80 | index`).
     pub names: Vec<String>,
@@ -402,7 +423,9 @@ impl Schema {
                 events,
             });
         }
-        for _ in 0..c.varint()? {
+        let prefixes = c.varint()?;
+        s.content_prefixes.push(String::new());
+        for _ in 0..prefixes {
             s.content_prefixes.push(c.varstr()?);
         }
         for _ in 0..c.varint()? {
@@ -444,14 +467,11 @@ impl Schema {
         }
         let tag = c.u8()?;
         let idx = usize::from(tag >> 1);
-        let prefix = if idx == 0 && self.content_prefixes.is_empty() {
-            ""
-        } else {
-            self.content_prefixes
-                .get(idx)
-                .map(String::as_str)
-                .ok_or_else(|| DecodeError::Bad(format!("content prefix index {idx}")))?
-        };
+        let prefix = self
+            .content_prefixes
+            .get(idx)
+            .map(String::as_str)
+            .ok_or_else(|| DecodeError::Bad(format!("content prefix index {idx}")))?;
         if tag & 1 != 0 {
             let id = c.zigzag()?;
             Ok(format!("{prefix}{id}"))
@@ -1158,7 +1178,7 @@ fn unzstd(d: &[u8], size: usize) -> R<Vec<u8>> {
 /// When streaming is disabled, the zstd block follows the reference directly.
 fn terrain_packet(body: &[u8], streaming: bool) -> R<RepOp> {
     let mut c = Cur::new(body);
-    let id = c.reference()?.ok_or(DecodeError::Bad("nil Terrain reference".into()))?;
+    let id = c.reference()?.ok_or_else(|| DecodeError::Bad("nil Terrain reference".into()))?;
     let mode = if streaming {
         let m = c.u8()?;
         if m >= 6 {
@@ -1195,7 +1215,6 @@ fn terrain_packet(body: &[u8], streaming: bool) -> R<RepOp> {
             return bad("unsupported terrain chunk size");
         }
         let shift = u32::from(size_log2 + lod);
-        let chunk_voxels = 1usize << shift;
         let mut origin = [0; 3];
         for (pos, prev) in origin.iter_mut().zip(&mut previous) {
             let delta = match header & 0x30 {
@@ -1204,7 +1223,7 @@ fn terrain_packet(body: &[u8], streaming: bool) -> R<RepOp> {
                 0x20 => c.u32()? as i32,
                 _ => return bad("invalid terrain coordinate width"),
             };
-            *prev = prev.checked_add(delta).ok_or(DecodeError::Bad("terrain coordinate overflow".into()))?;
+            *prev = prev.checked_add(delta).ok_or_else(|| DecodeError::Bad("terrain coordinate overflow".into()))?;
             let max_coord = 1i32 << (29 - shift);
             if !(-max_coord + 1..max_coord).contains(prev) {
                 return bad("terrain coordinate out of range");
@@ -1230,7 +1249,7 @@ fn terrain_packet(body: &[u8], streaming: bool) -> R<RepOp> {
                         }
                     }
                     remaining = remaining.checked_sub(usize::from(length))
-                        .ok_or(DecodeError::Bad("terrain run exceeds chunk".into()))?;
+                        .ok_or_else(|| DecodeError::Bad("terrain run exceeds chunk".into()))?;
                     runs.push(TerrainRun { length, material, occupancy, water });
                 }
             }
@@ -1241,12 +1260,7 @@ fn terrain_packet(body: &[u8], streaming: bool) -> R<RepOp> {
         let mut boxes = Vec::new();
         for _ in 0..count {
             let axes: [u8; 3] = c.take(3)?.try_into().unwrap();
-            let offset = axes.map(|b| b & 15);
-            let extent = axes.map(|b| (b >> 4) + 1);
-            if (0..3).any(|axis| usize::from(offset[axis]) + usize::from(extent[axis]) > chunk_voxels) {
-                return bad("terrain update box exceeds chunk");
-            }
-            boxes.push((offset, extent));
+            boxes.push((axes.map(|b| b & 15), axes.map(|b| (b >> 4) + 1)));
         }
         chunks.push(TerrainChunk { mode, origin, size_log2, lod, runs, boxes });
     }
@@ -1317,6 +1331,9 @@ pub struct Decoder {
     /// Capability bit 56 (replicator capability flags): enables
     /// the optional third `u32` on `StreamDataInfoItem` (`0x14`).
     pub stream_data_info_v2: bool,
+    /// The streaming region a StreamDataItem's next marker steps from
+    /// (`stream_data`).
+    stream_region: [i32; 3],
     /// Capability bit 51 (replicator capability flags):
     /// enables the optional `f32` on `PingItem` (`0x05`/`0x06`) when `flags & 0x10`.
     pub ping_extra_float: bool,
@@ -1497,7 +1514,7 @@ impl Decoder {
     fn schema(&self) -> R<&Schema> {
         self.schema
             .as_ref()
-            .ok_or(DecodeError::Bad("no schema yet".into()))
+            .ok_or_else(|| DecodeError::Bad("no schema yet".into()))
     }
 
     fn item(&mut self, c: &mut Cur, ops: &mut Vec<RepOp>) -> R<()> {
@@ -1561,7 +1578,7 @@ impl Decoder {
                 let &(ci, pi) = s
                     .global_props
                     .get(gi)
-                    .ok_or(DecodeError::Bad(format!("global prop {gi}")))?;
+                    .ok_or_else(|| DecodeError::Bad(format!("global prop {gi}")))?;
                 let cls = &s.classes[usize::from(ci)];
                 let p = &cls.props[usize::from(pi)];
                 let value = s.value(p.ty, c)?;
@@ -1621,7 +1638,7 @@ impl Decoder {
                 let &(ci, ei) = s
                     .global_events
                     .get(gi)
-                    .ok_or(DecodeError::Bad(format!("global event {gi}")))?;
+                    .ok_or_else(|| DecodeError::Bad(format!("global event {gi}")))?;
                 let cls = &s.classes[usize::from(ci)];
                 let e = &cls.events[usize::from(ei)];
                 let name = format!("{}.{}", cls.name, e.name);
@@ -1693,14 +1710,13 @@ impl Decoder {
             // coordinate, two u32 fields, plus optional third u32 when
             // capability bit 56 is enabled.
             0x14 => {
-                Self::skip_compact_region_coord(c)?;
-                c.take(8)?;
+                let region = Self::compact_region_coord(c)?;
+                let radius = c.u32()? as i32;
+                c.take(4)?;
                 if self.stream_data_info_v2 {
                     c.u32()?;
                 }
-                ops.push(RepOp::Unhandled {
-                    kind: ItemKind::StreamData,
-                });
+                ops.push(RepOp::StreamInfo { region, radius });
             }
             // ChangeAttributeItem (Studio 0.748): ref,
             // varint-length name, varint-length value (one attribute body:
@@ -1885,6 +1901,21 @@ impl Decoder {
 
     /// Compact region coordinate: `u8` mode (`0` → 3×i8,
     /// nonzero → 3×i32).
+    /// A streaming region id: a bool, then three `i32` when true, three `i8`
+    /// when false [verified: matches Roblox].
+    fn compact_region_coord(c: &mut Cur) -> R<[i32; 3]> {
+        if c.u8()? == 0 {
+            let b = c.take(3)?;
+            Ok([b[0] as i8 as i32, b[1] as i8 as i32, b[2] as i8 as i32])
+        } else {
+            let mut v = [0; 3];
+            for x in &mut v {
+                *x = c.u32()? as i32;
+            }
+            Ok(v)
+        }
+    }
+
     fn skip_compact_region_coord(c: &mut Cur) -> R<()> {
         if c.u8()? == 0 {
             c.take(3)?;
@@ -1912,16 +1943,43 @@ impl Decoder {
     /// `StreamDataItem` body, shared by `0x0d` and `0x25`.
     fn stream_data(&mut self, c: &mut Cur, ops: &mut Vec<RepOp>) -> R<()> {
         self.join_data_body(c, ops)?;
-        // Compact region marker list: bit 3 (0x08) means more
-        // markers follow; `(flags & !8) == 0` carries a compact region coord.
+        // Region markers: bit 3 (0x08) means more follow; the rest says
+        // which region: 0 one given next, 1 / 2 / 3 the last one's +Y / +Z /
+        // +X neighbour, 4 none [verified: matches Roblox]. The last region
+        // carries over between items.
+        let mut regions = Vec::new();
         loop {
             let flags = c.u8()?;
-            if (flags & !0x08) == 0 {
-                Self::skip_compact_region_coord(c)?;
+            let step = flags & !0x08;
+            let at = &mut self.stream_region;
+            let inserted = match step {
+                0 => {
+                    *at = Self::compact_region_coord(c)?;
+                    true
+                }
+                1 => {
+                    at[1] += 1;
+                    true
+                }
+                2 => {
+                    at[2] += 1;
+                    true
+                }
+                3 => {
+                    at[0] += 1;
+                    true
+                }
+                _ => false,
+            };
+            if inserted {
+                regions.push(*at);
             }
             if flags & 0x08 == 0 {
                 break;
             }
+        }
+        if !regions.is_empty() {
+            ops.push(RepOp::StreamRegions(regions));
         }
         Ok(())
     }
@@ -2015,7 +2073,7 @@ impl Decoder {
         let cls = s
             .classes
             .get(usize::from(ci))
-            .ok_or(DecodeError::Bad(format!("class {ci}")))?;
+            .ok_or_else(|| DecodeError::Bad(format!("class {ci}")))?;
         let mut props = Vec::new();
         loop {
             let pi = c.u8()?;
@@ -2025,7 +2083,7 @@ impl Decoder {
             let p = cls
                 .props
                 .get(usize::from(pi))
-                .ok_or(DecodeError::Bad(format!("{}: prop {pi}", cls.name)))?;
+                .ok_or_else(|| DecodeError::Bad(format!("{}: prop {pi}", cls.name)))?;
             let v = s.value_with(p.ty, c, prefixed && p.ty == 0x21)?;
             props.push((p.name.clone(), v));
         }
@@ -2084,14 +2142,15 @@ impl Decoder {
 
 /// Maps the server's instance referents to rbx-dom [`Ref`]s as instances
 /// arrive. Pending parents (a child seen before its parent) are not resolved
-/// here; the model holds them.
+/// here; the model holds them. (Fx-hashed: never iterated; with SipHash its
+/// inserts were ~15% of applying a 55k-instance snapshot, callgrind.)
 #[derive(Default)]
 pub struct RefMap {
-    fwd: std::collections::HashMap<u64, Ref>,
-    reverse: std::collections::HashMap<Ref, u64>,
+    fwd: rustc_hash::FxHashMap<u64, Ref>,
+    reverse: rustc_hash::FxHashMap<Ref, u64>,
     /// Instances whose referent another instance took (an id handed out
     /// twice): they still exist on the server, but can't be named there.
-    lost: std::collections::HashSet<Ref>,
+    lost: rustc_hash::FxHashSet<Ref>,
 }
 
 impl RefMap {
@@ -2322,6 +2381,27 @@ mod tests {
         assert!(dec.decode_frame(0x97, &m).is_empty());
         assert!(dec.errors.is_empty(), "{:?}", dec.errors);
         dec
+    }
+
+    #[test]
+    fn prefixed_content_ids_index_after_an_empty_prefix() {
+        // The schema lists ["rbxassetid://"]; the reader puts "" before it.
+        let dec = decoder();
+        let schema = dec.schema.as_ref().unwrap();
+        assert_eq!(schema.content_prefixes, ["", "rbxassetid://"]);
+        // tag (1 << 1) | 1: prefix 1, then zigzag id 113804694136285.
+        let mut id = vec![0x03];
+        crate::handshake::put_varint(&mut id, crate::handshake::zigzag(113804694136285));
+        let (v, used) = schema.decode_value_bytes(0x21, &id, true).unwrap();
+        assert_eq!(v, PropValue::String("rbxassetid://113804694136285".into()));
+        assert_eq!(used, id.len());
+        // tag 0: no prefix, the whole URI follows.
+        let mut whole = vec![0x00];
+        varstr(&mut whole, "rbxasset://textures/face.png");
+        let (v, _) = schema.decode_value_bytes(0x21, &whole, true).unwrap();
+        assert_eq!(v, PropValue::String("rbxasset://textures/face.png".into()));
+        // An index past the list is refused, as Roblox's reader throws.
+        assert!(schema.decode_value_bytes(0x21, &[0x05, 0x02], true).is_err());
     }
 
     #[test]
@@ -2601,12 +2681,7 @@ mod tests {
             ],
         );
         assert!(dec.errors.is_empty(), "{:?}", dec.errors);
-        assert!(matches!(
-            ops[0],
-            RepOp::Unhandled {
-                kind: ItemKind::StreamData
-            }
-        ));
+        assert!(matches!(ops[0], RepOp::StreamInfo { region: [0, 0, 0], .. }));
     }
 
     #[test]
@@ -2757,10 +2832,15 @@ mod tests {
     #[test]
     fn item_0x0d_stream_data_exact_length() {
         let mut dec = decoder();
-        // 0 records, two region markers: (flags 0x08 -> mode 0 compact 3B + more), (flags 0x05 -> non-zero mode, stop)
-        let b = vec![0x0d, 0, 0, 0, 0, 0x08, 0, 1, 2, 3, 0x05];
+        // 0 records, region markers: a given one (0x08: step 0 + more, the
+        // short i8 form), its +X neighbour (0x0b), +Y (0x09), +Z (0x0a), then none (0x04, last).
+        let b = vec![0x0d, 0, 0, 0, 0, 0x08, 0, 1, 2, 3, 0x0b, 0x09, 0x0a, 0x04];
         let ops = decode_then_marker(&mut dec, b);
-        assert!(ops.is_empty());
+        let [RepOp::StreamRegions(regions)] = ops.as_slice() else { panic!("{ops:?}") };
+        assert_eq!(regions, &[[1, 2, 3], [2, 2, 3], [2, 3, 3], [2, 3, 4]]);
+        // The next item steps on from the last region.
+        let ops = decode_then_marker(&mut dec, vec![0x0d, 0, 0, 0, 0, 0x03]);
+        assert!(matches!(ops.as_slice(), [RepOp::StreamRegions(r)] if r == &[[3, 3, 4]]));
     }
 
     #[test]
@@ -2819,10 +2899,14 @@ mod tests {
         dec.stream_data_info_v2 = true;
         // mode 1 (3×i32 = 12B) + 2×u32 + optional 3rd u32 (cap bit 56)
         let mut b = vec![0x14, 1];
-        b.extend_from_slice(&[0u8; 12]);
-        b.extend_from_slice(&[1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]);
+        b.extend_from_slice(&[0xfe, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0xf3, 0xff, 0xff, 0xff]);
+        b.extend_from_slice(&[4, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]);
         let ops = decode_then_marker(&mut dec, b);
-        assert!(matches!(ops.as_slice(), [RepOp::Unhandled { kind: ItemKind::StreamData }]));
+        assert!(matches!(ops.as_slice(), [RepOp::StreamInfo { region: [-2, 0, -13], radius: 4 }]));
+        // The short form: three i8.
+        dec.stream_data_info_v2 = false;
+        let ops = decode_then_marker(&mut dec, vec![0x14, 0, 0xff, 2, 0x80, 1, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(matches!(ops.as_slice(), [RepOp::StreamInfo { region: [-1, 2, -128], radius: 1 }]));
     }
 
     #[test]

@@ -41,7 +41,7 @@ pub fn property_with(
             (cls.name == class && prop.name == name).then_some((global, prop.ty))
         })
     };
-    let (global, ty) = find(wire_name(name))
+    let (global, ty) = find(wire_name_for(class, name))
         .or_else(|| find(name))
         .ok_or_else(|| format!("{class}.{name} is not replicated by this server"))?;
 
@@ -132,6 +132,32 @@ fn collision_group_wire<'a>(name: &str, value: &'a PropValue) -> std::borrow::Co
         }
         value => std::borrow::Cow::Borrowed(value),
     }
+}
+
+/// Class-aware wire property name (e.g. `Fire.Size` -> `size_xml` while
+/// `BasePart.Size` -> `size`, `Model.Scale` -> `ScaleFactor`, `TrussPart.Style`
+/// -> `style`, and legacy `ContentId` properties -> their `*Content` twin).
+pub fn wire_name_for<'a>(class: &str, name: &'a str) -> &'a str {
+    match (class, name) {
+        ("Fire", "Heat") => return "heat_xml",
+        ("Fire" | "Smoke", "Size") => return "size_xml",
+        ("Smoke", "Opacity") => return "opacity_xml",
+        ("Smoke", "RiseVelocity") => return "riseVelocity_xml",
+        ("Model", "Scale") => return "ScaleFactor",
+        ("TrussPart", "Style") => return "style",
+        ("Humanoid", "Health") => return "Health_XML",
+        ("MaterialService", "Use2022Materials") => return "Use2022MaterialsXml",
+        ("WeldConstraint", "Part0") => return "Part0Internal",
+        ("WeldConstraint", "Part1") => return "Part1Internal",
+        ("StarterPlayer", "AvatarJointUpgrade") => return "AvatarJointUpgrade_SerializedRollout",
+        ("TextSource", "UserId") => return "UserIdReplicated",
+        ("CharacterMesh", "MeshId") => return "MeshId",
+        _ => {}
+    }
+    if let Some(twin) = rustudio_core::doc::content_twin(name) {
+        return twin;
+    }
+    wire_name(name)
 }
 
 pub fn wire_name(name: &str) -> &str {
@@ -545,7 +571,7 @@ fn new_object(
     let mut skipped=Vec::new();
     for (name,value) in props {
         let find=|n: &str| cls.props.iter().enumerate().find(|(_,p)| p.name==n);
-        let Some((pi,prop))=find(wire_name(name)).or_else(|| find(name)) else {
+        let Some((pi,prop))=find(wire_name_for(class, name)).or_else(|| find(name)) else {
             skipped.push((name.clone(),format!("{class}.{name} is not replicated by this server")));
             continue;
         };
@@ -604,17 +630,6 @@ fn new_object(
 pub fn delete(id: u64) -> Vec<u8> {
     let mut out = vec![0x83, 1];
     put_reference(&mut out, id);
-    out.push(0);
-    out
-}
-
-/// `0x1b DestroyInstanceItem` (batch destroy matching server decode format).
-pub fn destroy_instances(ids: &[u64]) -> Vec<u8> {
-    let mut out = vec![0x83, 0x1b];
-    out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
-    for &id in ids {
-        put_reference(&mut out, id);
-    }
     out.push(0);
     out
 }
@@ -701,6 +716,8 @@ mod tests {
             let schema = Schema {
                 classes: vec![SchemaClass { name: class.into(), props: vec![SchemaProp { name: name.into(), ty }], events: vec![] }],
                 global_props: vec![(0, 0)],
+                // as a parsed schema always has it: tag 0, no prefix
+                content_prefixes: vec![String::new()],
                 ..Default::default()
             };
             let wire = crate::model::typed_value(&value)
@@ -1734,12 +1751,7 @@ mod tests {
     }
 
     #[test]
-    fn destroy_instances_and_stream_quota_wire_format() {
-        let frame = destroy_instances(&[42, 99]);
-        assert_eq!(frame[0], 0x83);
-        assert_eq!(frame[1], 0x1b);
-        assert_eq!(*frame.last().unwrap(), 0x00);
-
+    fn stream_quota_and_change_attribute_wire_format() {
         let quota = stream_quota(4_000, i16::MAX);
         assert_eq!(quota[0], 0x83);
         assert_eq!(quota[1], 0x1c);

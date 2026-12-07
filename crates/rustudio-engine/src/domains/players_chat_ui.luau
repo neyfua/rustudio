@@ -2069,9 +2069,9 @@ local function step_ui(dt)
 	local want_text = (active or (now - last_message_t) < 30.0) and 1 or 0
 	local fade_speed = dt * 5.0
 	if want_bg > bg_alpha then bg_alpha = math.min(1, bg_alpha + fade_speed * 2)
-	else bg_alpha = math.max(0, bg_alpha - fade_speed) end
+	elseif want_bg < bg_alpha then bg_alpha = math.max(0, bg_alpha - fade_speed) end
 	if want_text > text_alpha then text_alpha = math.min(1, text_alpha + fade_speed * 2)
-	else text_alpha = math.max(0, text_alpha - fade_speed * 0.5) end
+	elseif want_text < text_alpha then text_alpha = math.max(0, text_alpha - fade_speed * 0.5) end
 
 	local cwc_bg_t = (cwc and cwc.BackgroundTransparency) or 0.3
 	local cib_bg_t = (cib and cib.BackgroundTransparency) or 0.2

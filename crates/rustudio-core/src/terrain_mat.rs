@@ -435,6 +435,257 @@ pub fn terrain_override(doc: &crate::doc::Document, m: u8, use2022: bool) -> Opt
     Some(Tex { pack, tiling: 1.0 / studs.max(0.01), blend_max: 1.0, blend_scale: 0.1, ..Default::default() })
 }
 
+/// Filters a binary Roblox place file (`<roblox!`) down to a tiny valid `.rbxl`
+/// containing only `Workspace`, `Terrain`, and `MaterialService` plus the five
+/// terrain/material properties needed by Team Create's `saved_terrain` fallback
+/// (`SmoothGrid`, `MaterialColors`, `GrassLength`, `Decoration`,
+/// `Use2022Materials`, `Use2022MaterialsXml`).
+///
+/// This avoids deserializing hundreds of thousands of unrelated instances (e.g.
+/// `ReplicatedStorage` / `ServerStorage` parts) into a second full `WeakDom`
+/// just to read a handful of Terrain/MaterialService properties.
+pub fn filter_rbxl_for_terrain(bytes: &[u8]) -> Option<Vec<u8>> {
+    const MAGIC: &[u8; 14] = b"<roblox!\x89\xff\x0d\x0a\x1a\x0a";
+    const ZSTD_MAGIC: &[u8; 4] = &[0x28, 0xb5, 0x2f, 0xfd];
+    const MAX_CHUNK_UNCOMPRESSED: usize = 256 * 1024 * 1024;
+
+    if bytes.len() < 32 || &bytes[0..14] != MAGIC {
+        return None;
+    }
+    let version = u16::from_le_bytes([bytes[14], bytes[15]]);
+    if version != 0 || bytes[24..32] != [0; 8] {
+        return None;
+    }
+
+    fn decompress_chunk<'a>(
+        payload: &'a [u8],
+        compressed_len: usize,
+        uncompressed_len: usize,
+        scratch: &'a mut Vec<u8>,
+    ) -> Option<&'a [u8]> {
+        if uncompressed_len > MAX_CHUNK_UNCOMPRESSED {
+            return None;
+        }
+        if compressed_len == 0 {
+            return (payload.len() == uncompressed_len).then_some(payload);
+        }
+        scratch.resize(uncompressed_len, 0);
+        if payload.len() >= 4 && &payload[0..4] == ZSTD_MAGIC {
+            let n = zstd::bulk::decompress_to_buffer(payload, scratch).ok()?;
+            if n != uncompressed_len {
+                return None;
+            }
+        } else {
+            let n = lz4_flex::block::decompress_into(payload, scratch).ok()?;
+            if n != uncompressed_len {
+                return None;
+            }
+        }
+        Some(&scratch[..uncompressed_len])
+    }
+
+    fn read_le_u32(slice: &[u8], off: &mut usize) -> Option<u32> {
+        let end = off.checked_add(4)?;
+        let b: [u8; 4] = slice.get(*off..end)?.try_into().ok()?;
+        *off = end;
+        Some(u32::from_le_bytes(b))
+    }
+
+    fn read_referents(slice: &[u8], off: &mut usize, count: usize) -> Option<Vec<i32>> {
+        let byte_len = count.checked_mul(4)?;
+        let end = off.checked_add(byte_len)?;
+        let buf = slice.get(*off..end)?;
+        *off = end;
+        let mut out = Vec::with_capacity(count);
+        let mut last = 0i32;
+        for i in 0..count {
+            let raw = i32::from_be_bytes([
+                buf[i],
+                buf[i + count],
+                buf[i + count * 2],
+                buf[i + count * 3],
+            ]);
+            let delta = ((raw as u32) >> 1) as i32 ^ -(raw & 1);
+            last = last.wrapping_add(delta);
+            out.push(last);
+        }
+        Some(out)
+    }
+
+    fn write_referents(dst: &mut Vec<u8>, values: &[i32]) {
+        let count = values.len();
+        let base = dst.len();
+        dst.resize(base + count * 4, 0);
+        let mut last = 0i32;
+        for (i, &v) in values.iter().enumerate() {
+            let delta = v.wrapping_sub(last);
+            last = v;
+            let transformed = (delta << 1) ^ (delta >> 31);
+            let b = transformed.to_be_bytes();
+            dst[base + i] = b[0];
+            dst[base + count + i] = b[1];
+            dst[base + count * 2 + i] = b[2];
+            dst[base + count * 3 + i] = b[3];
+        }
+    }
+
+    let mut meta_chunks: Vec<&[u8]> = Vec::new();
+    let mut sstr_chunks: Vec<&[u8]> = Vec::new();
+    let mut body_chunks: Vec<Vec<u8>> = Vec::new();
+    let mut end_chunk: Option<&[u8]> = None;
+    let mut needs_sstr = false;
+
+    let mut kept_types: rustc_hash::FxHashMap<u32, &'static str> = Default::default();
+    let mut kept_refs: rustc_hash::FxHashSet<i32> = Default::default();
+    let mut kept_type_count: u32 = 0;
+    let mut kept_instance_count: u32 = 0;
+    let mut scratch: Vec<u8> = Vec::new();
+
+    let mut pos = 32usize;
+    while pos + 16 <= bytes.len() {
+        let chunk_start = pos;
+        let name: [u8; 4] = bytes[pos..pos + 4].try_into().ok()?;
+        let compressed_len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let uncompressed_len = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().ok()?) as usize;
+        let payload_len = if compressed_len > 0 { compressed_len } else { uncompressed_len };
+        let payload_start = pos + 16;
+        let chunk_end = payload_start.checked_add(payload_len)?;
+        if chunk_end > bytes.len() {
+            return None;
+        }
+        let payload = &bytes[payload_start..chunk_end];
+        let raw_chunk = &bytes[chunk_start..chunk_end];
+        pos = chunk_end;
+
+        match &name {
+            b"META" => meta_chunks.push(raw_chunk),
+            b"SSTR" => sstr_chunks.push(raw_chunk),
+            b"INST" => {
+                let data = decompress_chunk(payload, compressed_len, uncompressed_len, &mut scratch)?;
+                let mut off = 0usize;
+                let type_id = read_le_u32(data, &mut off)?;
+                let name_len = read_le_u32(data, &mut off)? as usize;
+                let name_end = off.checked_add(name_len)?;
+                let class_name = std::str::from_utf8(data.get(off..name_end)?).ok()?;
+                off = name_end;
+                let kept_class = match class_name {
+                    "Workspace" => Some("Workspace"),
+                    "Terrain" => Some("Terrain"),
+                    "MaterialService" => Some("MaterialService"),
+                    _ => None,
+                };
+                if let Some(cls) = kept_class {
+                    let _object_format = *data.get(off)?;
+                    off += 1;
+                    let num_instances = read_le_u32(data, &mut off)?;
+                    let refs = read_referents(data, &mut off, num_instances as usize)?;
+                    kept_types.insert(type_id, cls);
+                    kept_refs.extend(refs);
+                    kept_type_count = kept_type_count.checked_add(1)?;
+                    kept_instance_count = kept_instance_count.checked_add(num_instances)?;
+                    body_chunks.push(raw_chunk.to_vec());
+                }
+            }
+            b"PROP" => {
+                if kept_types.is_empty() {
+                    continue;
+                }
+                let data = decompress_chunk(payload, compressed_len, uncompressed_len, &mut scratch)?;
+                let mut off = 0usize;
+                let type_id = read_le_u32(data, &mut off)?;
+                let Some(&cls) = kept_types.get(&type_id) else {
+                    continue;
+                };
+                let prop_len = read_le_u32(data, &mut off)? as usize;
+                let prop_end = off.checked_add(prop_len)?;
+                let prop_name = std::str::from_utf8(data.get(off..prop_end)?).ok()?;
+                let keep = match cls {
+                    "Terrain" => matches!(
+                        prop_name,
+                        "SmoothGrid" | "MaterialColors" | "GrassLength" | "Decoration"
+                    ),
+                    "MaterialService" => matches!(
+                        prop_name,
+                        "Use2022Materials" | "Use2022MaterialsXml"
+                    ),
+                    _ => false,
+                };
+                if keep {
+                    // 0x1C = rbx_binary Type::SharedString; skip SSTR unless needed
+                    // so large places' MeshPart PhysicsData SharedStrings aren't decoded.
+                    if data.get(prop_end) == Some(&0x1C) {
+                        needs_sstr = true;
+                    }
+                    body_chunks.push(raw_chunk.to_vec());
+                }
+            }
+            b"PRNT" => {
+                if kept_refs.is_empty() {
+                    continue;
+                }
+                let data = decompress_chunk(payload, compressed_len, uncompressed_len, &mut scratch)?;
+                let mut off = 0usize;
+                let prnt_ver = *data.get(off)?;
+                off += 1;
+                if prnt_ver != 0 {
+                    return None;
+                }
+                let count = read_le_u32(data, &mut off)? as usize;
+                let subjects = read_referents(data, &mut off, count)?;
+                let parents = read_referents(data, &mut off, count)?;
+                let mut f_subjects = Vec::new();
+                let mut f_parents = Vec::new();
+                for (child, parent) in subjects.into_iter().zip(parents) {
+                    if kept_refs.contains(&child) && (parent == -1 || kept_refs.contains(&parent)) {
+                        f_subjects.push(child);
+                        f_parents.push(parent);
+                    }
+                }
+                let mut prnt_body = Vec::with_capacity(5 + f_subjects.len() * 8);
+                prnt_body.push(0u8);
+                prnt_body.extend_from_slice(&(f_subjects.len() as u32).to_le_bytes());
+                write_referents(&mut prnt_body, &f_subjects);
+                write_referents(&mut prnt_body, &f_parents);
+                let mut prnt_chunk = Vec::with_capacity(16 + prnt_body.len());
+                prnt_chunk.extend_from_slice(b"PRNT");
+                prnt_chunk.extend_from_slice(&0u32.to_le_bytes());
+                prnt_chunk.extend_from_slice(&(prnt_body.len() as u32).to_le_bytes());
+                prnt_chunk.extend_from_slice(&0u32.to_le_bytes());
+                prnt_chunk.extend_from_slice(&prnt_body);
+                body_chunks.push(prnt_chunk);
+            }
+            b"END\0" => {
+                end_chunk = Some(raw_chunk);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let end_chunk = end_chunk?;
+    if kept_type_count == 0 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(4096);
+    out.extend_from_slice(&bytes[0..32]);
+    out[16..20].copy_from_slice(&kept_type_count.to_le_bytes());
+    out[20..24].copy_from_slice(&kept_instance_count.to_le_bytes());
+    for c in meta_chunks {
+        out.extend_from_slice(c);
+    }
+    if needs_sstr {
+        for c in sstr_chunks {
+            out.extend_from_slice(c);
+        }
+    }
+    for c in body_chunks {
+        out.extend_from_slice(&c);
+    }
+    out.extend_from_slice(end_chunk);
+    Some(out)
+}
+
 #[cfg(test)]
 mod override_tests {
     use super::*;
@@ -464,5 +715,103 @@ mod override_tests {
         let mut params = vec![[0.0f32; 4]; 4];
         set_override_tint(&mut params, 0, &doc, 4, false, [127, 102, 63]);
         assert_eq!(params[2][3], 0.0);
+    }
+
+    #[test]
+    fn filter_rbxl_for_terrain_drops_unrelated_instances_and_keeps_terrain_props() {
+        use rbx_dom_weak::{types::BinaryString, WeakDom};
+
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let ws = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace").with_name("Workspace"));
+        let grid = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut colors = vec![9u8; 69];
+        colors[..6].fill(0);
+        dom.insert(
+            ws,
+            InstanceBuilder::new("Terrain")
+                .with_name("Terrain")
+                .with_property("SmoothGrid", BinaryString::from(grid.clone()))
+                .with_property("MaterialColors", BinaryString::from(colors.clone()))
+                .with_property("GrassLength", 0.75_f32)
+                .with_property("Decoration", true),
+        );
+        let ms = dom.insert(
+            dom.root_ref(),
+            InstanceBuilder::new("MaterialService")
+                .with_name("MaterialService")
+                .with_property("Use2022MaterialsXml", true),
+        );
+        // Simulate heavy ReplicatedStorage / ServerStorage with thousands of parts
+        // plus a stray nested Terrain inside a Model that must not crash PRNT filtering.
+        let rs = dom.insert(dom.root_ref(), InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"));
+        let ss = dom.insert(dom.root_ref(), InstanceBuilder::new("ServerStorage").with_name("ServerStorage"));
+        let stray_model = dom.insert(rs, InstanceBuilder::new("Model").with_name("Stray"));
+        dom.insert(stray_model, InstanceBuilder::new("Terrain").with_name("StrayTerrain"));
+        for i in 0..1000 {
+            let parent = if i % 2 == 0 { rs } else { ss };
+            dom.insert(
+                parent,
+                InstanceBuilder::new("Part")
+                    .with_name(format!("StoragePart_{i}"))
+                    .with_property("Transparency", 0.25_f32),
+            );
+        }
+        let mut full = Vec::new();
+        rbx_binary::to_writer(&mut full, &dom, &[ws, ms, rs, ss]).unwrap();
+
+        let filtered = filter_rbxl_for_terrain(&full).expect("filtered rbxl");
+        assert!(
+            filtered.len() * 4 < full.len(),
+            "expected filtered rbxl ({} B) to be much smaller than full ({} B)",
+            filtered.len(),
+            full.len()
+        );
+
+        let parsed = rbx_binary::from_reader(filtered.as_slice()).expect("parse filtered rbxl");
+        // Only Workspace, Terrain, and MaterialService survive in the tree (not the 1000 storage parts).
+        assert!(parsed.descendants().count() <= 4);
+        let p_ws = parsed
+            .root()
+            .children()
+            .iter()
+            .filter_map(|r| parsed.get_by_ref(*r))
+            .find(|i| i.class.as_str() == "Workspace")
+            .expect("Workspace");
+        let p_ter = p_ws
+            .children()
+            .iter()
+            .filter_map(|r| parsed.get_by_ref(*r))
+            .find(|i| i.class.as_str() == "Terrain")
+            .expect("Terrain");
+        assert_eq!(
+            p_ter.properties.get(&rbx_dom_weak::ustr("SmoothGrid")),
+            Some(&Variant::BinaryString(BinaryString::from(grid)))
+        );
+        assert_eq!(
+            p_ter
+                .properties
+                .get(&rbx_dom_weak::ustr("MaterialColors"))
+                .and_then(material_colors_bytes),
+            Some(colors)
+        );
+        assert_eq!(
+            p_ter.properties.get(&rbx_dom_weak::ustr("GrassLength")),
+            Some(&Variant::Float32(0.75))
+        );
+        assert_eq!(
+            p_ter.properties.get(&rbx_dom_weak::ustr("Decoration")),
+            Some(&Variant::Bool(true))
+        );
+        let p_ms = parsed
+            .root()
+            .children()
+            .iter()
+            .filter_map(|r| parsed.get_by_ref(*r))
+            .find(|i| i.class.as_str() == "MaterialService")
+            .expect("MaterialService");
+        assert_eq!(
+            p_ms.properties.get(&rbx_dom_weak::ustr("Use2022MaterialsXml")),
+            Some(&Variant::Bool(true))
+        );
     }
 }

@@ -601,11 +601,18 @@ pub mod play_worker {
             None
         }
         pub(crate) fn stop_play_worker(&mut self) {}
-        pub(crate) fn show_worker_side(
+        pub(crate) fn show_worker_target(
             &mut self,
             _side: rustudio_engine::runtime::Side,
+            _client_idx: usize,
             _host: &mut dyn crate::game::GameHost,
         ) {
+        }
+        pub(crate) fn add_worker_client(&mut self, _host: &mut dyn crate::game::GameHost) -> Option<usize> {
+            None
+        }
+        pub(crate) fn remove_worker_client(&mut self, _idx: usize, _host: &mut dyn crate::game::GameHost) -> bool {
+            false
         }
         pub(crate) fn threaded_step(
             &mut self,
@@ -617,6 +624,14 @@ pub mod play_worker {
         pub(crate) fn threaded_luau(
             &mut self,
             _side: rustudio_engine::runtime::Side,
+            _code: &str,
+            _identity: u8,
+        ) -> Option<String> {
+            None
+        }
+        pub(crate) fn threaded_luau_client(
+            &mut self,
+            _client_idx: usize,
             _code: &str,
             _identity: u8,
         ) -> Option<String> {

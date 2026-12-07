@@ -76,11 +76,15 @@ fn export_asset_bytes(doc:&Document,id:&str)->Result<Arc<Vec<u8>>,String>{
     progress::phase("Assets", id);
     if !assets::place_content_ok(id){return Err(format!("asset access denied: {id}"));}
     if let Some(bytes)=assets::cached_bytes(id,doc.path.as_deref().and_then(Path::parent)){return Ok(Arc::new(bytes));}
-    if assets::offline() || std::env::var_os("RUSTUDIO_EXPORT_FETCH").as_deref()!=Some(std::ffi::OsStr::new("1")){
+    let allow_fetch = progress::active() || std::env::var_os("RUSTUDIO_EXPORT_FETCH").as_deref()==Some(std::ffi::OsStr::new("1"));
+    if assets::offline() || !allow_fetch {
         return Err(format!("asset not cached: {id} (enable RUSTUDIO_EXPORT_FETCH=1 to queue downloads)"));
     }
     let a=assets::asset_ref(id).ok_or_else(||format!("missing local asset: {id}"))?;
     if a.version.is_some(){return Err(format!("requested asset version is not cached: {id}"));}
+    if progress::active() {
+        return assets::public_cached(a.id).map_err(|e| format!("asset unavailable: {id}: {e}"));
+    }
     match assets::public_prefetch(a.id){
         assets::Fetch::Ready(bytes)=>Ok(bytes),
         assets::Fetch::Pending=>Err(format!("asset downloading: {id}; export again after loading")),
@@ -346,14 +350,37 @@ fn export_material(doc:&Document, r:Ref, sp:&scene::ScenePart, color:[f32;3], al
     let variant=if sp.variant && sp.mesh_asset.is_none(){export_variant_maps(doc,r,sp.draw.material_id)}else{None};
     let tile=if variant.is_some(){sp.decals.iter().find(|d|d.base_surface).and_then(|d|d.tiling).map(|t|t[0]).filter(|v|v.is_finite()&&*v>0.0)}else{None};
     if sp.variant && tile.is_none(){notes.push(format!("{r:?}: MaterialVariant projection unavailable for this mesh"));}
+    let sa_pack = (tile.is_none() && sp.draw.surface_tint.is_some())
+        .then(|| scene::surface_appearance_pack(doc, r))
+        .flatten()
+        .and_then(|pack_id| match cache.native_pack(doc, pack_id) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                if sp.texture_id.is_none() {
+                    notes.push(format!("{r:?}: {e}"));
+                }
+                None
+            }
+        });
+    let pack_uri = |id: Option<u64>| id.map(|n| format!("rbxassetid://{n}"));
     let mut load=|id:&str| match cache.load(doc,id) {Ok(i)=>Some(i),Err(e)=>{notes.push(format!("{r:?}: {e}"));None}};
     let variant_base=tile.and_then(|_|variant.as_ref().and_then(|v|v[0].as_deref()));
-    let source=sp.texture_id.as_deref().or(variant_base).and_then(&mut load);
-    let maps=if tile.is_some(){variant.as_ref().map(|v|[v[1].clone(),v[2].clone(),v[3].clone()]).unwrap_or_default()}else{scene::surface_maps(doc,r).unwrap_or_default()};
+    let pack_color = sa_pack.as_ref().and_then(|p| pack_uri(p.color));
+    let source=sp.texture_id.as_deref().or(pack_color.as_deref()).or(variant_base).and_then(&mut load);
+    let mut maps=if tile.is_some(){variant.as_ref().map(|v|[v[1].clone(),v[2].clone(),v[3].clone()]).unwrap_or_default()}else{scene::surface_maps(doc,r).unwrap_or_default()};
+    if let Some(p) = &sa_pack {
+        if maps[0].is_none() { maps[0] = pack_uri(p.normal); }
+        if maps[1].is_none() { maps[1] = pack_uri(p.roughness); }
+        if maps[2].is_none() { maps[2] = pack_uri(p.metalness); }
+    }
     m.normal=maps[0].as_deref().and_then(&mut load);
     m.rough=maps[1].as_deref().and_then(&mut load);
     m.metal=maps[2].as_deref().and_then(&mut load);
     if let Some((id,tint))=&sp.emissive {m.emissive=load(id);if m.emissive.is_some(){m.emission=tint.map(|v|if v.is_finite(){v.max(0.0)}else{0.0});}}
+    else if let Some(em_uri) = sa_pack.as_ref().and_then(|p| pack_uri(p.emissive)) {
+        m.emissive = load(&em_uri);
+        if m.emissive.is_some() { m.emission = [1.0; 3]; }
+    }
     drop(load);
     if m.name=="Neon" && m.emissive.is_none() {m.emission=color.map(srgb_linear);}
     if tile.is_some() && (source.is_some() || m.normal.is_some() || m.rough.is_some() || m.metal.is_some()) {m.variant_tiles=tile;}
@@ -2628,5 +2655,34 @@ mod in_memory_export_tests {
         let entries = parse_stored_zip(&zip_bytes);
         assert!(entries.contains_key("My_Cool_Part.obj"));
         assert!(entries.contains_key("My_Cool_Part.mtl"));
+    }
+
+    #[test]
+    fn export_material_resolves_surface_appearance_texture_pack() {
+        let mut doc = Document::new_place();
+        let parent = doc.default_parent();
+        let part = doc.insert(parent, doc::new_part("PackedPart", 1, Vec3::ZERO, Vec3::splat(2.0), [255, 255, 255]));
+        let color_id = 9_880_001u64;
+        let pack_id = 9_880_002u64;
+        let sa = rbx_dom_weak::InstanceBuilder::new("SurfaceAppearance")
+            .with_name("SurfaceAppearance")
+            .with_property("TexturePack", Variant::String(format!("rbxassetid://{pack_id}")));
+        doc.insert(part, sa);
+
+        let sp = scene::part_draw(&doc, doc.dom.get_by_ref(part).unwrap()).unwrap();
+        let mut cache = ExportImageCache::default();
+        let pack = rustudio_core::texture_pack::parse_pack(&format!(
+            "<roblox><texturepack_version>2</texturepack_version><color>rbxassetid://{color_id}</color></roblox>"
+        ))
+        .unwrap();
+        cache.packs.insert(pack_id, Ok(pack));
+        cache.images.insert(
+            format!("source:rbxassetid://{color_id}"),
+            Ok(Arc::new(Rgba { width: 2, height: 2, pixels: vec![80, 30, 200, 255].repeat(4) })),
+        );
+        let mut notes = Vec::new();
+        let m = export_material(&doc, part, &sp, [1.0, 1.0, 1.0], 1.0, &mut cache, true, &mut notes);
+        assert!(m.base.is_some(), "TexturePack ColorMap should resolve on SurfaceAppearance: notes={notes:?}");
+        assert!(notes.is_empty(), "{notes:?}");
     }
 }

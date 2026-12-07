@@ -158,7 +158,21 @@ export function attachUdpRelay(server, opts = {}) {
       ? PING_INTERVAL_MS
       : Math.max(0, Number(rawPing) || 0);
 
+  const logFn =
+    typeof opts.onLog === "function"
+      ? opts.onLog
+      : opts.quiet || process.env.TC_RELAY_QUIET === "1"
+        ? null
+        : (line) => console.log(line);
+  const log = (msg) => {
+    if (!logFn) return;
+    try {
+      logFn(`[tc-udp-relay] ${msg}`);
+    } catch {}
+  };
+
   let totalConns = 0;
+  let nextConnId = 0;
   const connsByIp = new Map();
 
   server.on("upgrade", (req, socket, head) => {
@@ -167,15 +181,18 @@ export function attachUdpRelay(server, opts = {}) {
       return;
     }
 
+    const clientIp = getClientIp(req);
     const upgrade = String(req.headers.upgrade || "").toLowerCase();
     const key = req.headers["sec-websocket-key"];
     if (upgrade !== "websocket" || typeof key !== "string" || !key) {
+      log(`reject 400 client=${clientIp} reason="bad websocket upgrade"`);
       return rejectUpgrade(socket, 400, "Bad WebSocket Upgrade");
     }
 
     if (allowedOrigins) {
       const origin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
       if (!origin || !allowedOrigins.has(origin)) {
+        log(`reject 403 client=${clientIp} reason="origin not allowed" origin=${origin || "none"}`);
         return rejectUpgrade(socket, 403, "Forbidden: origin not allowed");
       }
     }
@@ -185,20 +202,23 @@ export function attachUdpRelay(server, opts = {}) {
       allowAnyPublic,
     });
     if (!check.ok) {
+      log(`reject 403 client=${clientIp} reason="${check.reason}"`);
       return rejectUpgrade(socket, 403, `Forbidden: ${check.reason}`);
     }
 
-    const clientIp = getClientIp(req);
     const curIpConns = connsByIp.get(clientIp) || 0;
     if (maxConns > 0 && totalConns >= maxConns) {
+      log(`reject 429 client=${clientIp} reason="global cap (${totalConns}/${maxConns})"`);
       return rejectUpgrade(socket, 429, "Too Many Requests: global relay limit reached");
     }
     if (maxPerIp > 0 && curIpConns >= maxPerIp) {
+      log(`reject 429 client=${clientIp} reason="per-ip cap (${curIpConns}/${maxPerIp})"`);
       return rejectUpgrade(socket, 429, "Too Many Requests: per-IP relay limit reached");
     }
 
     totalConns += 1;
     connsByIp.set(clientIp, curIpConns + 1);
+    const connId = ++nextConnId;
 
     const accept = crypto.createHash("sha1").update(key + WS_MAGIC).digest("base64");
     socket.setNoDelay(true);
@@ -212,10 +232,19 @@ export function attachUdpRelay(server, opts = {}) {
 
     const { host, port } = check;
     const udp = dgram.createSocket("udp4");
+    const startedAt = Date.now();
+    let txPkts = 0;
+    let txBytes = 0;
+    let rxPkts = 0;
+    let rxBytes = 0;
+    let lastTxAt = 0;
+    let lastRxAt = 0;
     let closed = false;
     let rxBuf = Buffer.alloc(0);
     let fragOpcode = 0;
     let fragChunks = [];
+
+    log(`#${connId} open client=${clientIp} target=${host}:${port} active=${totalConns}`);
 
     let idleTimer = setTimeout(() => cleanup("idle timeout"), idleTimeoutMs);
     idleTimer.unref?.();
@@ -231,14 +260,14 @@ export function attachUdpRelay(server, opts = {}) {
         if (closed || socket.destroyed || !socket.writable) return;
         try {
           socket.write(encodeWsFrame(0x9, Buffer.alloc(0)));
-        } catch {
-          cleanup();
+        } catch (err) {
+          cleanup(`ws ping error: ${err?.code || err?.message || "write failed"}`);
         }
       }, pingIntervalMs);
       pingTimer.unref?.();
     }
 
-    function cleanup() {
+    function cleanup(reason = "closed") {
       if (closed) return;
       closed = true;
       clearTimeout(idleTimer);
@@ -247,6 +276,14 @@ export function attachUdpRelay(server, opts = {}) {
       const next = (connsByIp.get(clientIp) || 1) - 1;
       if (next <= 0) connsByIp.delete(clientIp);
       else connsByIp.set(clientIp, next);
+      const now = Date.now();
+      const durSec = ((now - startedAt) / 1000).toFixed(1);
+      const fmtAgo = (t) => (t ? `${((now - t) / 1000).toFixed(1)}s` : "never");
+      log(
+        `#${connId} close target=${host}:${port} reason="${reason}" dur=${durSec}s ` +
+          `tx=${txPkts}pkt/${txBytes}B rx=${rxPkts}pkt/${rxBytes}B ` +
+          `lastTx=${fmtAgo(lastTxAt)} lastRx=${fmtAgo(lastRxAt)} active=${totalConns}`,
+      );
       try { udp.close(); } catch {}
       try { socket.end(); } catch {}
     }
@@ -255,10 +292,13 @@ export function attachUdpRelay(server, opts = {}) {
       if (closed) return;
       if (rinfo.address !== host || rinfo.port !== port) return;
       if (msg.length > MAX_DGRAM_BYTES) return;
+      rxPkts += 1;
+      rxBytes += msg.length;
+      lastRxAt = Date.now();
       bumpIdle();
       socket.write(encodeWsFrame(0x2, msg));
     });
-    udp.on("error", () => cleanup());
+    udp.on("error", (err) => cleanup(`udp error: ${err?.code || err?.message || "unknown"}`));
     udp.bind(0);
 
     function handleChunk(chunk) {
@@ -282,7 +322,7 @@ export function attachUdpRelay(server, opts = {}) {
           offset = 10;
         }
         if (len > MAX_DGRAM_BYTES * 4) {
-          cleanup();
+          cleanup(`ws frame too large (${len}B)`);
           return;
         }
         const need = offset + (masked ? 4 : 0) + len;
@@ -297,8 +337,14 @@ export function attachUdpRelay(server, opts = {}) {
 
         if (opcode === 0x8) {
           // Close
+          let detail = "ws close frame";
+          if (payload.length >= 2) {
+            const code = payload.readUInt16BE(0);
+            const text = payload.subarray(2).toString("utf8").replace(/[\r\n"]/g, " ").trim().slice(0, 120);
+            detail = text ? `ws close code=${code} ${text}` : `ws close code=${code}`;
+          }
           socket.write(encodeWsFrame(0x8, Buffer.alloc(0)));
-          cleanup();
+          cleanup(detail);
           return;
         } else if (opcode === 0x9) {
           // Ping -> Pong
@@ -318,6 +364,9 @@ export function attachUdpRelay(server, opts = {}) {
             fragOpcode = 0;
             fragChunks = [];
             if (dgramBuf.length > 0 && dgramBuf.length <= MAX_DGRAM_BYTES) {
+              txPkts += 1;
+              txBytes += dgramBuf.length;
+              lastTxAt = Date.now();
               bumpIdle();
               udp.send(dgramBuf, port, host);
             }
@@ -327,9 +376,9 @@ export function attachUdpRelay(server, opts = {}) {
     }
 
     socket.on("data", handleChunk);
-    socket.on("end", () => cleanup());
-    socket.on("close", () => cleanup());
-    socket.on("error", () => cleanup());
+    socket.on("end", () => cleanup("ws socket end"));
+    socket.on("close", (hadError) => cleanup(hadError ? "ws socket close (hadError)" : "ws socket close"));
+    socket.on("error", (err) => cleanup(`ws socket error: ${err?.code || err?.message || "unknown"}`));
     if (head && head.length) handleChunk(head);
   });
 }

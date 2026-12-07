@@ -140,9 +140,13 @@ pub enum Reader {
     ModelParts = 28,
     /// ForceField instances under Workspace (crates/rustudio-player/src/game_view.rs).
     ForceFields = 29,
+    /// Lazy client-owned BasePart detector (crates/rustudio-physics/src/physics_client.rs).
+    ClientSim = 30,
 }
 
-const JOURNAL_READERS: usize = Reader::ForceFields as usize + 1;
+const JOURNAL_READERS: usize = Reader::ClientSim as usize + 1;
+
+const FILTERED_READERS: usize = 9;
 
 /// Readers that keep only the marks they use in lists of their own
 /// (`Journal::filtered`): their slot there.
@@ -151,6 +155,12 @@ fn filtered_slot(reader: Reader) -> Option<usize> {
         Reader::Query => Some(0),
         Reader::Tags => Some(1),
         Reader::ModelParts => Some(2),
+        Reader::Anim => Some(3),
+        Reader::Media => Some(4),
+        Reader::Highlights => Some(5),
+        Reader::ForceFields => Some(6),
+        Reader::AnimatorBindings => Some(7),
+        Reader::ClientSim => Some(8),
         _ => None,
     }
 }
@@ -172,9 +182,11 @@ struct Journal {
     /// general journal and rebuild: spatial queries (`Reader::Query`:
     /// tree, CFrame, Size, CanCollide, CanQuery, SmoothGrid and Shape
     /// marks), CollectionService's tag index (`Reader::Tags`: tree and
-    /// Tags marks) and model part lists (`Reader::ModelParts`: tree marks).
+    /// Tags marks), tree-only indices (`Reader::ModelParts`, `Reader::Anim`,
+    /// `Reader::Media`, `Reader::Highlights`, `Reader::ForceFields`), and
+    /// `Reader::AnimatorBindings` (tree + joint attachment/part refs).
     /// By `filtered_slot`; None means the next read must rebuild.
-    filtered: [Option<Vec<Mark>>; 3],
+    filtered: [Option<Vec<Mark>>; FILTERED_READERS],
     /// Selector inputs can outlive the general journal between GUI steps.
     styles: Option<Vec<Mark>>,
     /// Next sequence number each reader wants; None = hasn't read yet.
@@ -201,6 +213,24 @@ pub struct Command {
 }
 
 pub use rustudio_account::CloudOrigin;
+
+/// Disk-spilled property payloads removed from a paused edit `Document`
+/// during iOS Playtest to stay under Jetsam RAM limits. Cleans up its temp
+/// file on drop.
+pub struct SpilledBlobs {
+    path: PathBuf,
+    refs: Vec<Ref>,
+    keys: Vec<Ustr>,
+    pub total_bytes: usize,
+    pub spilled_props: usize,
+    pub kept_props: usize,
+}
+
+impl Drop for SpilledBlobs {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
 
 pub struct Document {
     pub dom: WeakDom,
@@ -321,9 +351,16 @@ pub fn studio_default(class: &str, name: &str) -> Option<Variant> {
     }
     match (class, name) {
         ("Lighting", "Brightness") => Some(Variant::Float32(crate::mech::LIGHTING_BRIGHTNESS_DEFAULT)),
+        ("Lighting", "ClockTime") => Some(Variant::Float32(crate::mech::CLOCK_TIME)),
+        ("Humanoid", "Health") => Some(Variant::Float32(100.0)),
+        ("TrussPart", "Style") => Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0))),
+        (c, "BrickColor") if is_a(c, "BasePart") => Some(Variant::BrickColor(rbx_dom_weak::types::BrickColor::MediumStoneGrey)),
         // Studio's UICorner default; the reflection database has none, and
         // files saved at the default leave it out (Place B's index UI).
-        ("UICorner", "CornerRadius") => Some(Variant::UDim(rbx_dom_weak::types::UDim::new(0.0, 8))),
+        (
+            "UICorner",
+            "CornerRadius" | "TopLeftRadius" | "TopRightRadius" | "BottomLeftRadius" | "BottomRightRadius",
+        ) => Some(Variant::UDim(rbx_dom_weak::types::UDim::new(0.0, 8))),
         // Every instance's (a plugin reads false: ); the
         // reflection database has no default.
         (_, "RobloxLocked") => Some(Variant::Bool(false)),
@@ -414,7 +451,48 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
         ("WeldConstraint", "State") => Some(Variant::Int32(3)),
         ("Script" | "LocalScript" | "BaseScript", "Enabled") => Some(Variant::Bool(true)),
         ("Player", "CanLoadCharacterAppearance") => Some(Variant::Bool(true)),
+        // A new Player's TeamColor is 1 (White) and its Neutral
+        // true [verified: matches Roblox]. A networked
+        // server leaves them out of a new Player at those values: players on
+        // a White team arrived with no TeamColor [verified: a networked
+        // session].
+        ("Player", "TeamColor") => Some(Variant::BrickColor(rbx_dom_weak::types::BrickColor::White)),
+        ("Player", "Neutral") => Some(Variant::Bool(true)),
         ("BubbleChatMessageProperties", "TailVisible") => Some(Variant::Bool(true)),
+        // Fire / Smoke constructor defaults (
+        // Fire ctor, Smoke ctor ).
+        ("Fire", "Color") => Some(Variant::Color3(rbx_dom_weak::types::Color3::new(
+            236.0 / 255.0,
+            139.0 / 255.0,
+            70.0 / 255.0,
+        ))),
+        ("Fire", "SecondaryColor") => Some(Variant::Color3(rbx_dom_weak::types::Color3::new(
+            139.0 / 255.0,
+            80.0 / 255.0,
+            55.0 / 255.0,
+        ))),
+        ("Fire", "Size") => Some(Variant::Float32(5.0)),
+        ("Fire", "Heat") => Some(Variant::Float32(9.0)),
+        ("Fire", "TimeScale") => Some(Variant::Float32(1.0)),
+        ("Fire", "Enabled") => Some(Variant::Bool(true)),
+        ("Fire", "LocalTransparencyModifier") => Some(Variant::Float32(0.0)),
+        ("Smoke", "Color") => Some(Variant::Color3(rbx_dom_weak::types::Color3::new(1.0, 1.0, 1.0))),
+        ("Smoke", "Size") => Some(Variant::Float32(1.0)),
+        ("Smoke", "Opacity") => Some(Variant::Float32(0.5)),
+        ("Smoke", "RiseVelocity") => Some(Variant::Float32(1.0)),
+        ("Smoke", "TimeScale") => Some(Variant::Float32(1.0)),
+        ("Smoke", "Enabled") => Some(Variant::Bool(true)),
+        ("Smoke", "LocalTransparencyModifier") => Some(Variant::Float32(0.0)),
+        // Explosion constructor defaults.
+        ("Explosion", "Position") => Some(Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0))),
+        ("Explosion", "BlastPressure") => Some(Variant::Float32(500_000.0)),
+        ("Explosion", "BlastRadius") => Some(Variant::Float32(4.0)),
+        ("Explosion", "DestroyJointRadiusPercent") => Some(Variant::Float32(1.0)),
+        ("Explosion", "ExplosionType") => Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1))),
+        ("Explosion", "LocalTransparencyModifier") => Some(Variant::Float32(0.0)),
+        ("Explosion", "TimeScale") => Some(Variant::Float32(1.0)),
+        ("Explosion", "Visible") => Some(Variant::Bool(true)),
+        ("Sparkles" | "ParticleEmitter" | "Beam" | "Trail", "LocalTransparencyModifier") => Some(Variant::Float32(0.0)),
         _ => None,
     }
 }
@@ -528,6 +606,87 @@ pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
     rbx_reflection_database::get().unwrap_or_else(|_| rbx_reflection_database::get_bundled())
 }
 
+/// Reflection database sanitized for `rbx_binary` serialization.
+///
+/// Upstream `rbx_reflection_database 3.0.1+roblox-741` has at least one broken
+/// migration (`Decal.ColorMap -> Decal.ColorMapContent`) whose target property
+/// is marked `DoesNotSerialize`, which makes `rbx_binary::Serializer` panic at
+/// `state.rs:343` ("migration target property descriptors should serialize") on
+/// any Copy/Cut/Save/Export of that instance. Repair any such migration targets
+/// once in a cached clone so binary serialization can never panic on them.
+pub fn serialize_db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
+    use rbx_reflection::{PropertyKind, PropertySerialization};
+    use std::sync::OnceLock;
+    static DB: OnceLock<rbx_reflection::ReflectionDatabase<'static>> = OnceLock::new();
+    DB.get_or_init(|| {
+        let mut cloned = db().clone();
+        for class in cloned.classes.values_mut() {
+            let mut make_serializable: Vec<String> = Vec::new();
+            let mut drop_migration: Vec<String> = Vec::new();
+            for (&pname, p) in &class.properties {
+                if let PropertyKind::Canonical {
+                    serialization: PropertySerialization::Migrate(m),
+                } = &p.kind
+                {
+                    for &target in m.new_property_names() {
+                        match class.properties.get(target) {
+                            Some(td) => match &td.kind {
+                                PropertyKind::Canonical {
+                                    serialization: PropertySerialization::DoesNotSerialize,
+                                } => make_serializable.push(target.to_string()),
+                                PropertyKind::Alias { alias_for } => {
+                                    if matches!(
+                                        class.properties.get(alias_for).map(|a| &a.kind),
+                                        Some(PropertyKind::Canonical {
+                                            serialization: PropertySerialization::DoesNotSerialize,
+                                        })
+                                    ) {
+                                        make_serializable.push((*alias_for).to_string());
+                                    } else if !class.properties.contains_key(alias_for) {
+                                        drop_migration.push(pname.to_string());
+                                    }
+                                }
+                                _ => {}
+                            },
+                            None => drop_migration.push(pname.to_string()),
+                        }
+                    }
+                }
+            }
+            for target in make_serializable {
+                if let Some(td) = class.properties.get_mut(target.as_str()) {
+                    td.kind = PropertyKind::Canonical {
+                        serialization: PropertySerialization::Serializes,
+                    };
+                }
+            }
+            for pname in drop_migration {
+                if let Some(p) = class.properties.get_mut(pname.as_str()) {
+                    p.kind = PropertyKind::Canonical {
+                        serialization: PropertySerialization::Serializes,
+                    };
+                }
+            }
+        }
+        cloned
+    })
+}
+
+/// Returns an `rbx_binary::Serializer` configured with [`serialize_db`].
+pub fn binary_serializer() -> rbx_binary::Serializer<'static> {
+    rbx_binary::Serializer::new().reflection_database(serialize_db())
+}
+
+/// Serializes `refs` from `dom` to `writer` in Roblox binary format using the
+/// sanitized [`serialize_db`].
+pub fn binary_to_writer<W: std::io::Write>(
+    writer: W,
+    dom: &WeakDom,
+    refs: &[Ref],
+) -> Result<(), rbx_binary::EncodeError> {
+    binary_serializer().serialize(writer, dom, refs)
+}
+
 /// Services Studio keeps for the session only (never saved with the place):
 /// the plugin host puts plugin widgets and plugin GUI in them.
 pub const UNSAVED_SERVICES: &[&str] = &[
@@ -591,6 +750,32 @@ pub fn xform_of(doc: &Document, r: Ref) -> Option<Xform> {
     };
     // Old places can hold slightly skewed rotations.
     Some(xf.orthonormalized())
+}
+
+/// `ustr(name)` for the property names engine code reads by their text
+/// (`d.prop(r, "CFrame")`, many per frame), without the global string
+/// table's hash and lock on each: a per-thread direct-mapped table slotted
+/// by the name's length and leading bytes and checked against the name.
+pub fn key(name: &str) -> Ustr {
+    const SLOTS: usize = 256;
+    thread_local! {
+        static KEYS: [std::cell::Cell<Option<Ustr>>; SLOTS] = const { [const { std::cell::Cell::new(None) }; SLOTS] };
+    }
+    let b = name.as_bytes();
+    let mut w = [0u8; 8];
+    let n = b.len().min(8);
+    w[..n].copy_from_slice(&b[..n]);
+    let h = (u64::from_le_bytes(w) ^ ((b.len() as u64) << 56) ^ b.last().map_or(0, |&c| (c as u64) << 48))
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let slot = (h >> 56) as usize & (SLOTS - 1);
+    KEYS.with(|k| match k[slot].get() {
+        Some(u) if u.as_str() == name => u,
+        _ => {
+            let u = ustr(name);
+            k[slot].set(Some(u));
+            u
+        }
+    })
 }
 
 /// `Instance:IsA` against the reflection database.
@@ -666,6 +851,9 @@ pub fn is_a(class: &str, base: &str) -> bool {
                 | "SpotLight"
                 | "SurfaceLight"
                 | "ParticleEmitter"
+                | "Fire"
+                | "Smoke"
+                | "Sparkles"
                 | "Beam"
                 | "Trail"
                 | "Highlight"
@@ -703,27 +891,72 @@ pub fn is_a(class: &str, base: &str) -> bool {
         }
         _ => {}
     }
-    // Memoized: engine code asks this per part per frame in places, and
-    // every script property read or method call asks it many times (each
-    // engine domain checks the class). Keyed by the strings themselves,
-    // base first: interning both names for the key (two locked, hashed
-    // lookups in the global string table) was the single largest cost of
-    // a property read from Luau (Ustr::from: 10-14 % of a Play frame).
+    // A small direct-mapped table in front of the memo below (an engine
+    // domain's class test runs on every property read from Luau). A name of
+    // up to 16 bytes is fully described by its length and two overlapping
+    // 8-byte windows (two 4-byte ones under 8 bytes), so a hit is a few
+    // integer compares instead of hashing both names and probing twice;
+    // longer names go to the memo.
+    const FRONT_SLOTS: usize = 512;
+    type Fp = (usize, u64, u64);
     thread_local! {
+        static FRONT: [std::cell::Cell<Option<(Fp, Fp, bool)>>; FRONT_SLOTS] =
+            const { [const { std::cell::Cell::new(None) }; FRONT_SLOTS] };
+        // Memoized: engine code asks this per part per frame in places, and
+        // every script property read or method call asks it many times (each
+        // engine domain checks the class). Keyed by the strings themselves,
+        // base first: interning both names for the key (two locked, hashed
+        // lookups in the global string table) was the single largest cost of
+        // a property read from Luau (Ustr::from: 10-14 % of a Play frame).
         static CACHE: std::cell::RefCell<rustc_hash::FxHashMap<Box<str>, rustc_hash::FxHashMap<Box<str>, bool>>> =
             Default::default();
     }
-    if let Some(v) = CACHE.with(|c| c.borrow().get(base).and_then(|m| m.get(class).copied())) {
-        return v;
+    /// The exact fingerprint of a name of at most 16 bytes.
+    #[inline]
+    fn fp(s: &str) -> Option<Fp> {
+        let b = s.as_bytes();
+        let n = b.len();
+        let p = b.as_ptr();
+        // SAFETY: every read lies inside `b` (n >= 8 / n >= 4 checked).
+        unsafe {
+            Some(match n {
+                17.. => return None,
+                8.. => (n, (p as *const u64).read_unaligned(), (p.add(n - 8) as *const u64).read_unaligned()),
+                4.. => (n, (p as *const u32).read_unaligned() as u64, (p.add(n - 4) as *const u32).read_unaligned() as u64),
+                _ => (n, b.iter().enumerate().fold(0u64, |x, (i, &c)| x | (c as u64) << (8 * i)), 0),
+            })
+        }
     }
-    let db = db();
-    let v = match db.classes.get(class) {
-        Some(c) => db.superclasses_iter(c).any(|d| d.name == base),
-        // Classes newer than the reflection database (UIBlur,
-        // ParticleEmitter2D…): the API dump's hierarchy.
-        None => crate::api::get().is_some_and(|a| a.is_a(class, base)),
+    let front = fp(class).zip(fp(base));
+    let slot = front.map(|((cn, c0, c1), (bn, b0, b1))| {
+        let h = (c0 ^ c1.rotate_left(29) ^ cn as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (b0 ^ b1.rotate_left(29) ^ bn as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        (h >> 55) as usize & (FRONT_SLOTS - 1)
+    });
+    if let (Some((c, b)), Some(slot)) = (front, slot) {
+        if let Some((sc, sb, v)) = FRONT.with(|f| f[slot].get()) {
+            if sc == c && sb == b {
+                return v;
+            }
+        }
+    }
+    let v = match CACHE.with(|c| c.borrow().get(base).and_then(|m| m.get(class).copied())) {
+        Some(v) => v,
+        None => {
+            let db = db();
+            let v = match db.classes.get(class) {
+                Some(c) => db.superclasses_iter(c).any(|d| d.name == base),
+                // Classes newer than the reflection database (UIBlur,
+                // ParticleEmitter2D…): the API dump's hierarchy.
+                None => crate::api::get().is_some_and(|a| a.is_a(class, base)),
+            };
+            CACHE.with(|c| c.borrow_mut().entry(base.into()).or_default().insert(class.into(), v));
+            v
+        }
     };
-    CACHE.with(|c| c.borrow_mut().entry(base.into()).or_default().insert(class.into(), v));
+    if let (Some((c, b)), Some(slot)) = (front, slot) {
+        FRONT.with(|f| f[slot].set(Some((c, b, v))));
+    }
     v
 }
 
@@ -891,7 +1124,7 @@ impl Document {
             journal: Journal {
                 base: 0,
                 marks: Vec::new(),
-                filtered: [None, None, None],
+                filtered: [const { None }; FILTERED_READERS],
                 styles: None,
                 read: [None; JOURNAL_READERS],
                 graph_pos: std::sync::atomic::AtomicU64::new(0),
@@ -933,7 +1166,7 @@ impl Document {
 
     /// Everything may have changed: readers rebuild.
     pub fn mark_all(&mut self) {
-        self.journal.filtered = [None, None, None];
+        self.journal.filtered = [const { None }; FILTERED_READERS];
         self.journal.styles = None;
         self.style_revision += 1;
         self.reset_general_marks();
@@ -965,26 +1198,40 @@ impl Document {
 
     fn push_mark(&mut self, m: Mark) {
         let j = &mut self.journal;
-        if j.filtered.iter().any(Option::is_some) {
-            // Which filtered readers keep it (by slot, see `filtered_slot`).
-            let keeps = match m {
-                Mark::Tree(_) => [true; 3],
-                Mark::Prop(_, name) => {
-                    let s = name.as_str();
-                    [
-                        matches!(s, "CFrame" | "Size" | "CanCollide" | "CanQuery" | "SmoothGrid" | "Shape"),
-                        s == "Tags",
-                        false,
-                    ]
+        let push_slot = |slot: &mut Option<Vec<Mark>>| {
+            if let Some(marks) = slot.as_mut() {
+                if marks.len() >= mech::JOURNAL_READER_LAG {
+                    *slot = None;
+                } else {
+                    marks.push(m);
                 }
-            };
-            for (list, keep) in j.filtered.iter_mut().zip(keeps) {
-                if let (Some(marks), true) = (list.as_mut(), keep) {
-                    if marks.len() >= mech::JOURNAL_READER_LAG {
-                        *list = None;
-                    } else {
-                        marks.push(m);
-                    }
+            }
+        };
+        match m {
+            Mark::Tree(_) => {
+                for slot in &mut j.filtered {
+                    push_slot(slot);
+                }
+            }
+            Mark::Prop(_, name) => {
+                let s = name.as_str();
+                if j.filtered[0].is_some()
+                    && matches!(s, "CFrame" | "Size" | "CanCollide" | "CanQuery" | "SmoothGrid" | "Shape")
+                {
+                    push_slot(&mut j.filtered[0]);
+                }
+                if j.filtered[1].is_some() && s == "Tags" {
+                    push_slot(&mut j.filtered[1]);
+                }
+                if j.filtered[7].is_some()
+                    && matches!(s, "Part0" | "Part1" | "Attachment0" | "Attachment1" | "Enabled")
+                {
+                    push_slot(&mut j.filtered[7]);
+                }
+                if j.filtered[8].is_some()
+                    && matches!(s, "Anchored" | "CanCollide")
+                {
+                    push_slot(&mut j.filtered[8]);
                 }
             }
         }
@@ -1074,8 +1321,13 @@ impl Document {
         }
         let gp = j.graph_pos.load(Relaxed).checked_sub(1);
         let keep_from = j.read.iter().flatten().copied().chain(gp).min().unwrap_or(end);
-        if keep_from > j.base {
-            let n = ((keep_from - j.base) as usize).min(j.marks.len());
+        // Keep a small tail of recent marks so non-reader `marks_since`
+        // consumers (e.g. `abs_scan`, `BoardList`, `panel_cache`) don't fall
+        // behind `j.base` when a fast reader drains the journal mid-frame.
+        const JOURNAL_TAIL_KEEP: u64 = 8192;
+        let drain_to = keep_from.saturating_sub(JOURNAL_TAIL_KEEP);
+        if drain_to > j.base {
+            let n = ((drain_to - j.base) as usize).min(j.marks.len());
             j.marks.drain(..n);
             j.base += n as u64;
         }
@@ -1276,6 +1528,747 @@ impl Document {
         doc
     }
 
+    /// Spills instance properties from this paused edit `Document`'s DOM into a
+    /// zstd-compressed file at `path` while leaving every instance shell and
+    /// `Ref` intact in memory (so Team Create / plugin references stay valid).
+    ///
+    /// Importantly, this iterates `PropMap` via read-only `.iter()` (never
+    /// `.iter_mut()`, which would call `own_everything()` and undo
+    /// `WeakDom::share_properties()`) and then `.clear()`s each instance's
+    /// property map before calling `heap::trim()`. Restore losslessly with
+    /// [`Document::restore_heavy_blobs`].
+    pub fn spill_heavy_blobs(&mut self, path: &Path) -> std::io::Result<SpilledBlobs> {
+        use rbx_dom_weak::types::{
+            Attributes, Axes, BinaryString, BrickColor, CFrame, Color3, Color3uint8, ColorSequence,
+            ColorSequenceKeypoint, Content, ContentId, ContentType, CustomPhysicalProperties, Enum,
+            EnumItem, Faces, Font, FontStyle, FontWeight, MaterialColors, Matrix3, NetAssetRef,
+            NumberRange, NumberSequence, NumberSequenceKeypoint, PhysicalProperties, Ray, Rect,
+            Region3, Region3int16, SecurityCapabilities, SharedString, Tags, UDim, UDim2, UniqueId,
+            Vector2, Vector2int16, Vector3, Vector3int16,
+        };
+        use std::io::Write;
+
+        fn write_cf(buf: &mut Vec<u8>, cf: &CFrame) {
+            for f in [
+                cf.position.x, cf.position.y, cf.position.z,
+                cf.orientation.x.x, cf.orientation.x.y, cf.orientation.x.z,
+                cf.orientation.y.x, cf.orientation.y.y, cf.orientation.y.z,
+                cf.orientation.z.x, cf.orientation.z.y, cf.orientation.z.z,
+            ] {
+                buf.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+
+        fn encode_variant(
+            val: &Variant,
+            ref_to_idx: &rustc_hash::FxHashMap<Ref, u32>,
+            buf: &mut Vec<u8>,
+        ) -> bool {
+            match val {
+                Variant::Bool(b) => {
+                    buf.push(0);
+                    buf.push(*b as u8);
+                }
+                Variant::Int32(v) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                Variant::Int64(v) => {
+                    buf.push(2);
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                Variant::Float32(v) => {
+                    buf.push(3);
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                Variant::Float64(v) => {
+                    buf.push(4);
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                Variant::Enum(e) => {
+                    buf.push(5);
+                    buf.extend_from_slice(&e.to_u32().to_le_bytes());
+                }
+                Variant::BrickColor(bc) => {
+                    buf.push(6);
+                    buf.extend_from_slice(&(*bc as u16).to_le_bytes());
+                }
+                Variant::Color3(c) => {
+                    buf.push(7);
+                    for f in [c.r, c.g, c.b] {
+                        buf.extend_from_slice(&f.to_le_bytes());
+                    }
+                }
+                Variant::Color3uint8(c) => {
+                    buf.push(8);
+                    buf.extend_from_slice(&[c.r, c.g, c.b]);
+                }
+                Variant::Vector2(v) => {
+                    buf.push(9);
+                    buf.extend_from_slice(&v.x.to_le_bytes());
+                    buf.extend_from_slice(&v.y.to_le_bytes());
+                }
+                Variant::Vector3(v) => {
+                    buf.push(10);
+                    for f in [v.x, v.y, v.z] {
+                        buf.extend_from_slice(&f.to_le_bytes());
+                    }
+                }
+                Variant::CFrame(cf) => {
+                    buf.push(11);
+                    write_cf(buf, cf);
+                }
+                Variant::OptionalCFrame(ocf) => {
+                    buf.push(12);
+                    match ocf {
+                        Some(cf) => {
+                            buf.push(1);
+                            write_cf(buf, cf);
+                        }
+                        None => buf.push(0),
+                    }
+                }
+                Variant::UDim(u) => {
+                    buf.push(13);
+                    buf.extend_from_slice(&u.scale.to_le_bytes());
+                    buf.extend_from_slice(&u.offset.to_le_bytes());
+                }
+                Variant::UDim2(u) => {
+                    buf.push(14);
+                    buf.extend_from_slice(&u.x.scale.to_le_bytes());
+                    buf.extend_from_slice(&u.x.offset.to_le_bytes());
+                    buf.extend_from_slice(&u.y.scale.to_le_bytes());
+                    buf.extend_from_slice(&u.y.offset.to_le_bytes());
+                }
+                Variant::Faces(f) => {
+                    buf.push(15);
+                    buf.push(f.bits());
+                }
+                Variant::Axes(a) => {
+                    buf.push(16);
+                    buf.push(a.bits());
+                }
+                Variant::String(s) => {
+                    let b = s.as_bytes();
+                    let Ok(len) = u32::try_from(b.len()) else { return false };
+                    buf.push(17);
+                    buf.extend_from_slice(&len.to_le_bytes());
+                    buf.extend_from_slice(b);
+                }
+                Variant::BinaryString(bs) => {
+                    let b: &[u8] = bs.as_ref();
+                    let Ok(len) = u32::try_from(b.len()) else { return false };
+                    buf.push(18);
+                    buf.extend_from_slice(&len.to_le_bytes());
+                    buf.extend_from_slice(b);
+                }
+                Variant::SharedString(ss) => {
+                    let b = ss.data();
+                    let Ok(len) = u32::try_from(b.len()) else { return false };
+                    buf.push(19);
+                    buf.extend_from_slice(&len.to_le_bytes());
+                    buf.extend_from_slice(b);
+                }
+                Variant::ContentId(c) => {
+                    let b = c.as_str().as_bytes();
+                    let Ok(len) = u32::try_from(b.len()) else { return false };
+                    buf.push(20);
+                    buf.extend_from_slice(&len.to_le_bytes());
+                    buf.extend_from_slice(b);
+                }
+                Variant::Ref(target) => {
+                    let idx = if target.is_none() {
+                        0u32
+                    } else if let Some(&i) = ref_to_idx.get(target) {
+                        i
+                    } else {
+                        return false;
+                    };
+                    buf.push(21);
+                    buf.extend_from_slice(&idx.to_le_bytes());
+                }
+                Variant::NumberRange(nr) => {
+                    buf.push(22);
+                    buf.extend_from_slice(&nr.min.to_le_bytes());
+                    buf.extend_from_slice(&nr.max.to_le_bytes());
+                }
+                Variant::Rect(rc) => {
+                    buf.push(23);
+                    for f in [rc.min.x, rc.min.y, rc.max.x, rc.max.y] {
+                        buf.extend_from_slice(&f.to_le_bytes());
+                    }
+                }
+                Variant::Tags(tags) => {
+                    let Ok(count) = u32::try_from(tags.len()) else { return false };
+                    buf.push(24);
+                    buf.extend_from_slice(&count.to_le_bytes());
+                    for t in tags.iter() {
+                        let b = t.as_bytes();
+                        let Ok(len) = u32::try_from(b.len()) else { return false };
+                        buf.extend_from_slice(&len.to_le_bytes());
+                        buf.extend_from_slice(b);
+                    }
+                }
+                Variant::PhysicalProperties(pp) => {
+                    buf.push(25);
+                    match pp {
+                        PhysicalProperties::Default => buf.push(0),
+                        PhysicalProperties::Custom(c) => {
+                            buf.push(1);
+                            for f in [
+                                c.density(),
+                                c.friction(),
+                                c.elasticity(),
+                                c.friction_weight(),
+                                c.elasticity_weight(),
+                                c.acoustic_absorption(),
+                            ] {
+                                buf.extend_from_slice(&f.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                Variant::UniqueId(u) => {
+                    buf.push(26);
+                    buf.extend_from_slice(&u.index().to_le_bytes());
+                    buf.extend_from_slice(&u.time().to_le_bytes());
+                    buf.extend_from_slice(&u.random().to_le_bytes());
+                }
+                Variant::SecurityCapabilities(sc) => {
+                    buf.push(27);
+                    buf.extend_from_slice(&sc.bits().to_le_bytes());
+                }
+                Variant::Content(c) => {
+                    buf.push(28);
+                    match c.value() {
+                        ContentType::None => buf.push(0),
+                        ContentType::Uri(uri) => {
+                            let b = uri.as_bytes();
+                            let Ok(len) = u32::try_from(b.len()) else { return false };
+                            buf.push(1);
+                            buf.extend_from_slice(&len.to_le_bytes());
+                            buf.extend_from_slice(b);
+                        }
+                        ContentType::Object(target) => {
+                            let idx = if target.is_none() {
+                                0u32
+                            } else if let Some(&i) = ref_to_idx.get(target) {
+                                i
+                            } else {
+                                return false;
+                            };
+                            buf.push(2);
+                            buf.extend_from_slice(&idx.to_le_bytes());
+                        }
+                        _ => return false,
+                    }
+                }
+                Variant::Font(f) => {
+                    let fb = f.family.as_bytes();
+                    let Ok(flen) = u32::try_from(fb.len()) else { return false };
+                    buf.push(30);
+                    buf.extend_from_slice(&flen.to_le_bytes());
+                    buf.extend_from_slice(fb);
+                    buf.extend_from_slice(&f.weight.as_u16().to_le_bytes());
+                    buf.push(f.style.as_u8());
+                    match &f.cached_face_id {
+                        None => buf.push(0),
+                        Some(cid) => {
+                            let cb = cid.as_bytes();
+                            let Ok(clen) = u32::try_from(cb.len()) else { return false };
+                            buf.push(1);
+                            buf.extend_from_slice(&clen.to_le_bytes());
+                            buf.extend_from_slice(cb);
+                        }
+                    }
+                }
+                Variant::Attributes(a) => {
+                    let mut raw = Vec::new();
+                    if a.to_writer(&mut raw).is_err() {
+                        return false;
+                    }
+                    let Ok(len) = u32::try_from(raw.len()) else { return false };
+                    buf.push(31);
+                    buf.extend_from_slice(&len.to_le_bytes());
+                    buf.extend_from_slice(&raw);
+                }
+                Variant::NumberSequence(ns) => {
+                    let Ok(n) = u32::try_from(ns.keypoints.len()) else { return false };
+                    buf.push(32);
+                    buf.extend_from_slice(&n.to_le_bytes());
+                    for kp in &ns.keypoints {
+                        for f in [kp.time, kp.value, kp.envelope] {
+                            buf.extend_from_slice(&f.to_le_bytes());
+                        }
+                    }
+                }
+                Variant::ColorSequence(cs) => {
+                    let Ok(n) = u32::try_from(cs.keypoints.len()) else { return false };
+                    buf.push(33);
+                    buf.extend_from_slice(&n.to_le_bytes());
+                    for kp in &cs.keypoints {
+                        for f in [kp.time, kp.color.r, kp.color.g, kp.color.b] {
+                            buf.extend_from_slice(&f.to_le_bytes());
+                        }
+                    }
+                }
+                Variant::Vector2int16(v) => {
+                    buf.push(34);
+                    buf.extend_from_slice(&v.x.to_le_bytes());
+                    buf.extend_from_slice(&v.y.to_le_bytes());
+                }
+                Variant::Vector3int16(v) => {
+                    buf.push(35);
+                    buf.extend_from_slice(&v.x.to_le_bytes());
+                    buf.extend_from_slice(&v.y.to_le_bytes());
+                    buf.extend_from_slice(&v.z.to_le_bytes());
+                }
+                Variant::Ray(ray) => {
+                    buf.push(36);
+                    for f in [
+                        ray.origin.x, ray.origin.y, ray.origin.z,
+                        ray.direction.x, ray.direction.y, ray.direction.z,
+                    ] {
+                        buf.extend_from_slice(&f.to_le_bytes());
+                    }
+                }
+                Variant::Region3(r3) => {
+                    buf.push(37);
+                    for f in [
+                        r3.min.x, r3.min.y, r3.min.z,
+                        r3.max.x, r3.max.y, r3.max.z,
+                    ] {
+                        buf.extend_from_slice(&f.to_le_bytes());
+                    }
+                }
+                Variant::Region3int16(r3) => {
+                    buf.push(38);
+                    for i in [
+                        r3.min.x, r3.min.y, r3.min.z,
+                        r3.max.x, r3.max.y, r3.max.z,
+                    ] {
+                        buf.extend_from_slice(&i.to_le_bytes());
+                    }
+                }
+                Variant::MaterialColors(mc) => {
+                    let raw = mc.encode();
+                    let Ok(len) = u32::try_from(raw.len()) else { return false };
+                    buf.push(39);
+                    buf.extend_from_slice(&len.to_le_bytes());
+                    buf.extend_from_slice(&raw);
+                }
+                Variant::EnumItem(ei) => {
+                    let tb = ei.ty.as_bytes();
+                    let Ok(len) = u32::try_from(tb.len()) else { return false };
+                    buf.push(40);
+                    buf.extend_from_slice(&len.to_le_bytes());
+                    buf.extend_from_slice(tb);
+                    buf.extend_from_slice(&ei.value.to_le_bytes());
+                }
+                Variant::NetAssetRef(nar) => {
+                    let b = nar.data();
+                    let Ok(len) = u32::try_from(b.len()) else { return false };
+                    buf.push(41);
+                    buf.extend_from_slice(&len.to_le_bytes());
+                    buf.extend_from_slice(b);
+                }
+                _ => return false,
+            }
+            true
+        }
+
+        // Silence unused import warnings for types only constructed in restore.
+        let _ = (
+            std::marker::PhantomData::<(Attributes, Axes, BinaryString, BrickColor, Color3, Color3uint8)>,
+            std::marker::PhantomData::<(ColorSequence, ColorSequenceKeypoint, Content, ContentId, CustomPhysicalProperties, Enum)>,
+            std::marker::PhantomData::<(EnumItem, Faces, Font, FontStyle, FontWeight, MaterialColors)>,
+            std::marker::PhantomData::<(Matrix3, NetAssetRef, NumberRange, NumberSequence, NumberSequenceKeypoint, Ray)>,
+            std::marker::PhantomData::<(Rect, Region3, Region3int16, SecurityCapabilities, SharedString, Tags)>,
+            std::marker::PhantomData::<(UDim, UDim2, UniqueId, Vector2, Vector2int16, Vector3, Vector3int16)>,
+        );
+
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        // Collect all non-root instance refs in DFS order (keep DataModel root's
+        // tiny metadata props like PlaceId/GameId in RAM).
+        let root = self.dom.root_ref();
+        let mut refs: Vec<Ref> = Vec::new();
+        let mut stack: Vec<Ref> = self.dom.root().children().iter().copied().rev().collect();
+        while let Some(r) = stack.pop() {
+            let Some(inst) = self.dom.get_by_ref(r) else { continue };
+            refs.push(r);
+            for &c in inst.children().iter().rev() {
+                stack.push(c);
+            }
+        }
+        let mut ref_to_idx: rustc_hash::FxHashMap<Ref, u32> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(refs.len() + 1, Default::default());
+        ref_to_idx.insert(root, 1);
+        for (i, &r) in refs.iter().enumerate() {
+            ref_to_idx.insert(r, (i + 2) as u32);
+        }
+
+        let file = std::fs::File::create(path)?;
+        let mut enc = zstd::stream::write::Encoder::new(std::io::BufWriter::new(file), 1)?;
+
+        let mut keys: Vec<Ustr> = Vec::new();
+        let mut key_to_idx: rustc_hash::FxHashMap<Ustr, u16> = Default::default();
+        let mut inst_buf: Vec<u8> = Vec::new();
+        let mut keep: Vec<(Ustr, Variant)> = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut spilled_props = 0usize;
+        let mut kept_props = 0usize;
+
+        for (i, &r) in refs.iter().enumerate() {
+            inst_buf.clear();
+            keep.clear();
+            let mut count: u16 = 0;
+            {
+                let Some(inst) = self.dom.get_by_ref(r) else { continue };
+                if inst.properties.is_empty() {
+                    continue;
+                }
+                for (&key, val) in inst.properties.iter() {
+                    let key_idx = match key_to_idx.get(&key).copied() {
+                        Some(k) => Some(k),
+                        None if keys.len() < u16::MAX as usize => {
+                            let k = keys.len() as u16;
+                            keys.push(key);
+                            key_to_idx.insert(key, k);
+                            Some(k)
+                        }
+                        None => None,
+                    };
+                    let start = inst_buf.len();
+                    if let Some(k) = key_idx {
+                        if count < u16::MAX {
+                            inst_buf.extend_from_slice(&k.to_le_bytes());
+                            if encode_variant(val, &ref_to_idx, &mut inst_buf) {
+                                count += 1;
+                                continue;
+                            }
+                            inst_buf.truncate(start);
+                        }
+                    }
+                    keep.push((key, val.clone()));
+                }
+            }
+            kept_props = kept_props.saturating_add(keep.len());
+            if count > 0 {
+                enc.write_all(&(i as u32).to_le_bytes())?;
+                enc.write_all(&count.to_le_bytes())?;
+                enc.write_all(&inst_buf)?;
+                total_bytes = total_bytes.saturating_add(inst_buf.len());
+                spilled_props = spilled_props.saturating_add(count as usize);
+                if let Some(inst) = self.dom.get_by_ref_mut(r) {
+                    inst.properties.clear();
+                    for (k, v) in keep.drain(..) {
+                        inst.properties.insert(k, v);
+                    }
+                }
+            }
+        }
+        enc.write_all(&u32::MAX.to_le_bytes())?;
+        let mut writer = enc.finish()?;
+        writer.flush()?;
+        drop(writer);
+        drop(ref_to_idx);
+        crate::heap::trim();
+        Ok(SpilledBlobs { path: path.to_path_buf(), refs, keys, total_bytes, spilled_props, kept_props })
+    }
+
+    /// Restores property payloads previously spilled by [`Document::spill_heavy_blobs`].
+    pub fn restore_heavy_blobs(&mut self, spill: SpilledBlobs) {
+        use rbx_dom_weak::types::{
+            Attributes, Axes, BinaryString, BrickColor, CFrame, Color3, Color3uint8, ColorSequence,
+            ColorSequenceKeypoint, Content, ContentId, CustomPhysicalProperties, Enum, EnumItem,
+            Faces, Font, FontStyle, FontWeight, MaterialColors, Matrix3, NetAssetRef, NumberRange,
+            NumberSequence, NumberSequenceKeypoint, PhysicalProperties, Ray, Rect, Region3,
+            Region3int16, SecurityCapabilities, SharedString, Tags, UDim, UDim2, UniqueId,
+            Vector2, Vector2int16, Vector3, Vector3int16,
+        };
+        use std::io::Read;
+
+        if spill.spilled_props == 0 {
+            return;
+        }
+        let Ok(file) = std::fs::File::open(&spill.path) else {
+            log::error!(target: "rustudio::mem", "failed to open play spill file {:?}", spill.path);
+            return;
+        };
+        let Ok(mut dec) = zstd::stream::read::Decoder::new(std::io::BufReader::new(file)) else {
+            log::error!(target: "rustudio::mem", "failed to decode play spill file {:?}", spill.path);
+            return;
+        };
+
+        fn r_u8<R: Read>(r: &mut R) -> Option<u8> {
+            let mut b = [0u8; 1];
+            r.read_exact(&mut b).ok()?;
+            Some(b[0])
+        }
+        fn r_u16<R: Read>(r: &mut R) -> Option<u16> {
+            let mut b = [0u8; 2];
+            r.read_exact(&mut b).ok()?;
+            Some(u16::from_le_bytes(b))
+        }
+        fn r_u32<R: Read>(r: &mut R) -> Option<u32> {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b).ok()?;
+            Some(u32::from_le_bytes(b))
+        }
+        fn r_i16<R: Read>(r: &mut R) -> Option<i16> {
+            let mut b = [0u8; 2];
+            r.read_exact(&mut b).ok()?;
+            Some(i16::from_le_bytes(b))
+        }
+        fn r_i32<R: Read>(r: &mut R) -> Option<i32> {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b).ok()?;
+            Some(i32::from_le_bytes(b))
+        }
+        fn r_i64<R: Read>(r: &mut R) -> Option<i64> {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b).ok()?;
+            Some(i64::from_le_bytes(b))
+        }
+        fn r_u64<R: Read>(r: &mut R) -> Option<u64> {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b).ok()?;
+            Some(u64::from_le_bytes(b))
+        }
+        fn r_f32<R: Read>(r: &mut R) -> Option<f32> {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b).ok()?;
+            Some(f32::from_le_bytes(b))
+        }
+        fn r_f64<R: Read>(r: &mut R) -> Option<f64> {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b).ok()?;
+            Some(f64::from_le_bytes(b))
+        }
+        fn r_bytes<R: Read>(r: &mut R) -> Option<Vec<u8>> {
+            let len = r_u32(r)? as usize;
+            let mut v = vec![0u8; len];
+            r.read_exact(&mut v).ok()?;
+            Some(v)
+        }
+        fn r_cf<R: Read>(r: &mut R) -> Option<CFrame> {
+            let pos = Vector3::new(r_f32(r)?, r_f32(r)?, r_f32(r)?);
+            let x = Vector3::new(r_f32(r)?, r_f32(r)?, r_f32(r)?);
+            let y = Vector3::new(r_f32(r)?, r_f32(r)?, r_f32(r)?);
+            let z = Vector3::new(r_f32(r)?, r_f32(r)?, r_f32(r)?);
+            Some(CFrame::new(pos, Matrix3::new(x, y, z)))
+        }
+
+        let root = self.dom.root_ref();
+        while let Some(idx) = r_u32(&mut dec) {
+            if idx == u32::MAX {
+                break;
+            }
+            let Some(count) = r_u16(&mut dec) else { break };
+            let target_ref = spill.refs.get(idx as usize).copied();
+            let mut decoded: Vec<(Ustr, Variant)> = Vec::with_capacity(count as usize);
+            let mut ok = true;
+            for _ in 0..count {
+                let Some(key_idx) = r_u16(&mut dec) else { ok = false; break };
+                let Some(tag) = r_u8(&mut dec) else { ok = false; break };
+                let val = match tag {
+                    0 => r_u8(&mut dec).map(|b| Variant::Bool(b != 0)),
+                    1 => r_i32(&mut dec).map(Variant::Int32),
+                    2 => r_i64(&mut dec).map(Variant::Int64),
+                    3 => r_f32(&mut dec).map(Variant::Float32),
+                    4 => r_f64(&mut dec).map(Variant::Float64),
+                    5 => r_u32(&mut dec).map(|v| Variant::Enum(Enum::from_u32(v))),
+                    6 => r_u16(&mut dec).map(|n| {
+                        Variant::BrickColor(
+                            BrickColor::from_number(n).unwrap_or(BrickColor::MediumStoneGrey),
+                        )
+                    }),
+                    7 => (|| Some(Variant::Color3(Color3::new(r_f32(&mut dec)?, r_f32(&mut dec)?, r_f32(&mut dec)?))))(),
+                    8 => (|| Some(Variant::Color3uint8(Color3uint8::new(r_u8(&mut dec)?, r_u8(&mut dec)?, r_u8(&mut dec)?))))(),
+                    9 => (|| Some(Variant::Vector2(Vector2::new(r_f32(&mut dec)?, r_f32(&mut dec)?))))(),
+                    10 => (|| Some(Variant::Vector3(Vector3::new(r_f32(&mut dec)?, r_f32(&mut dec)?, r_f32(&mut dec)?))))(),
+                    11 => r_cf(&mut dec).map(Variant::CFrame),
+                    12 => (|| {
+                        let present = r_u8(&mut dec)?;
+                        Some(Variant::OptionalCFrame(if present != 0 { Some(r_cf(&mut dec)?) } else { None }))
+                    })(),
+                    13 => (|| Some(Variant::UDim(UDim::new(r_f32(&mut dec)?, r_i32(&mut dec)?))))(),
+                    14 => (|| {
+                        let xs = r_f32(&mut dec)?;
+                        let xo = r_i32(&mut dec)?;
+                        let ys = r_f32(&mut dec)?;
+                        let yo = r_i32(&mut dec)?;
+                        Some(Variant::UDim2(UDim2::new(UDim::new(xs, xo), UDim::new(ys, yo))))
+                    })(),
+                    15 => r_u8(&mut dec).map(|b| Variant::Faces(Faces::from_bits(b).unwrap_or_else(Faces::empty))),
+                    16 => r_u8(&mut dec).map(|b| Variant::Axes(Axes::from_bits(b).unwrap_or_else(Axes::empty))),
+                    17 => r_bytes(&mut dec).and_then(|b| String::from_utf8(b).ok()).map(Variant::String),
+                    18 => r_bytes(&mut dec).map(|b| Variant::BinaryString(BinaryString::from(b))),
+                    19 => r_bytes(&mut dec).map(|b| Variant::SharedString(SharedString::new(b))),
+                    20 => r_bytes(&mut dec)
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .map(|s| Variant::ContentId(ContentId::from(s))),
+                    21 => r_u32(&mut dec).map(|ri| {
+                        let r = match ri {
+                            0 => Ref::none(),
+                            1 => root,
+                            n => spill.refs.get((n - 2) as usize).copied().unwrap_or_else(Ref::none),
+                        };
+                        Variant::Ref(r)
+                    }),
+                    22 => (|| Some(Variant::NumberRange(NumberRange::new(r_f32(&mut dec)?, r_f32(&mut dec)?))))(),
+                    23 => (|| {
+                        let min = Vector2::new(r_f32(&mut dec)?, r_f32(&mut dec)?);
+                        let max = Vector2::new(r_f32(&mut dec)?, r_f32(&mut dec)?);
+                        Some(Variant::Rect(Rect::new(min, max)))
+                    })(),
+                    24 => (|| {
+                        let n = r_u32(&mut dec)? as usize;
+                        let mut tags = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            let s = String::from_utf8(r_bytes(&mut dec)?).ok()?;
+                            tags.push(s);
+                        }
+                        Some(Variant::Tags(Tags::from(tags)))
+                    })(),
+                    25 => (|| {
+                        let custom = r_u8(&mut dec)?;
+                        if custom == 0 {
+                            Some(Variant::PhysicalProperties(PhysicalProperties::Default))
+                        } else {
+                            let c = CustomPhysicalProperties::new(
+                                r_f32(&mut dec)?,
+                                r_f32(&mut dec)?,
+                                r_f32(&mut dec)?,
+                                r_f32(&mut dec)?,
+                                r_f32(&mut dec)?,
+                                r_f32(&mut dec)?,
+                            );
+                            Some(Variant::PhysicalProperties(PhysicalProperties::Custom(c)))
+                        }
+                    })(),
+                    26 => (|| {
+                        let index = r_u32(&mut dec)?;
+                        let time = r_u32(&mut dec)?;
+                        let random = r_i64(&mut dec)?;
+                        Some(Variant::UniqueId(UniqueId::new(index, time, random)))
+                    })(),
+                    27 => r_u64(&mut dec).map(|b| Variant::SecurityCapabilities(SecurityCapabilities::from_bits(b))),
+                    28 => (|| {
+                        match r_u8(&mut dec)? {
+                            0 => Some(Variant::Content(Content::none())),
+                            1 => {
+                                let uri = String::from_utf8(r_bytes(&mut dec)?).ok()?;
+                                Some(Variant::Content(Content::from_uri(uri)))
+                            }
+                            2 => {
+                                let idx = r_u32(&mut dec)?;
+                                let r = if idx == 0 {
+                                    Ref::none()
+                                } else if idx == 1 {
+                                    root
+                                } else {
+                                    spill.refs.get((idx - 2) as usize).copied()?
+                                };
+                                Some(Variant::Content(Content::from_referent(r)))
+                            }
+                            _ => None,
+                        }
+                    })(),
+                    30 => (|| {
+                        let family = String::from_utf8(r_bytes(&mut dec)?).ok()?;
+                        let weight = FontWeight::from_u16(r_u16(&mut dec)?).unwrap_or_default();
+                        let style = FontStyle::from_u8(r_u8(&mut dec)?).unwrap_or_default();
+                        let cached_face_id = match r_u8(&mut dec)? {
+                            0 => None,
+                            1 => Some(String::from_utf8(r_bytes(&mut dec)?).ok()?),
+                            _ => return None,
+                        };
+                        Some(Variant::Font(Font { family, weight, style, cached_face_id }))
+                    })(),
+                    31 => (|| {
+                        let raw = r_bytes(&mut dec)?;
+                        let a = Attributes::from_reader(raw.as_slice()).ok()?;
+                        Some(Variant::Attributes(a))
+                    })(),
+                    32 => (|| {
+                        let n = r_u32(&mut dec)? as usize;
+                        let mut keypoints = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            keypoints.push(NumberSequenceKeypoint::new(
+                                r_f32(&mut dec)?,
+                                r_f32(&mut dec)?,
+                                r_f32(&mut dec)?,
+                            ));
+                        }
+                        Some(Variant::NumberSequence(NumberSequence { keypoints }))
+                    })(),
+                    33 => (|| {
+                        let n = r_u32(&mut dec)? as usize;
+                        let mut keypoints = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            let time = r_f32(&mut dec)?;
+                            let color = Color3::new(r_f32(&mut dec)?, r_f32(&mut dec)?, r_f32(&mut dec)?);
+                            keypoints.push(ColorSequenceKeypoint::new(time, color));
+                        }
+                        Some(Variant::ColorSequence(ColorSequence { keypoints }))
+                    })(),
+                    34 => (|| Some(Variant::Vector2int16(Vector2int16::new(r_i16(&mut dec)?, r_i16(&mut dec)?))))(),
+                    35 => (|| Some(Variant::Vector3int16(Vector3int16::new(r_i16(&mut dec)?, r_i16(&mut dec)?, r_i16(&mut dec)?))))(),
+                    36 => (|| {
+                        let o = Vector3::new(r_f32(&mut dec)?, r_f32(&mut dec)?, r_f32(&mut dec)?);
+                        let d = Vector3::new(r_f32(&mut dec)?, r_f32(&mut dec)?, r_f32(&mut dec)?);
+                        Some(Variant::Ray(Ray::new(o, d)))
+                    })(),
+                    37 => (|| {
+                        let lo = Vector3::new(r_f32(&mut dec)?, r_f32(&mut dec)?, r_f32(&mut dec)?);
+                        let hi = Vector3::new(r_f32(&mut dec)?, r_f32(&mut dec)?, r_f32(&mut dec)?);
+                        Some(Variant::Region3(Region3::new(lo, hi)))
+                    })(),
+                    38 => (|| {
+                        let lo = Vector3int16::new(r_i16(&mut dec)?, r_i16(&mut dec)?, r_i16(&mut dec)?);
+                        let hi = Vector3int16::new(r_i16(&mut dec)?, r_i16(&mut dec)?, r_i16(&mut dec)?);
+                        Some(Variant::Region3int16(Region3int16::new(lo, hi)))
+                    })(),
+                    39 => (|| {
+                        let raw = r_bytes(&mut dec)?;
+                        let mc = MaterialColors::decode(&raw).ok()?;
+                        Some(Variant::MaterialColors(mc))
+                    })(),
+                    40 => (|| {
+                        let ty = String::from_utf8(r_bytes(&mut dec)?).ok()?;
+                        let value = r_u32(&mut dec)?;
+                        Some(Variant::EnumItem(EnumItem { ty, value }))
+                    })(),
+                    41 => r_bytes(&mut dec).map(|b| Variant::NetAssetRef(NetAssetRef::new(b))),
+                    _ => None,
+                };
+                match (spill.keys.get(key_idx as usize).copied(), val) {
+                    (Some(k), Some(v)) => decoded.push((k, v)),
+                    _ => { ok = false; break; }
+                }
+            }
+            if !ok {
+                log::error!(target: "rustudio::mem", "truncated play spill stream");
+                break;
+            }
+            if let Some(r) = target_ref {
+                if let Some(inst) = self.dom.get_by_ref_mut(r) {
+                    for (k, v) in decoded {
+                        inst.properties.insert(k, v);
+                    }
+                }
+            }
+        }
+        if spill.refs.len() >= 1_000 {
+            self.dom.share_properties();
+            crate::heap::trim();
+        }
+    }
+
     pub fn kind_for(path: &Path) -> Option<(DocKind, bool)> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         match ext.as_str() {
@@ -1297,7 +2290,18 @@ impl Document {
         let xml = (head.starts_with(b"<roblox") && !head.starts_with(b"<roblox!"))
             || head.starts_with(b"<?xml");
         if xml {
-            rbx_xml::from_reader_default(Cursor::new(head)).map_err(|e| e.to_string())
+            let clean = strip_invalid_xml_char_refs(head);
+            match rbx_xml::from_reader_default(Cursor::new(clean.as_ref())) {
+                Ok(dom) => Ok(dom),
+                Err(first_err) => {
+                    if let Some(fixed) = normalize_xml_struct_properties(clean.as_ref()) {
+                        if let Ok(dom) = rbx_xml::from_reader_default(Cursor::new(&fixed)) {
+                            return Ok(dom);
+                        }
+                    }
+                    Err(first_err.to_string())
+                }
+            }
         } else {
             let clean = strip_binary_signature_chunks(bytes);
             rbx_binary::from_reader(Cursor::new(clean.as_ref())).map_err(|e| e.to_string())
@@ -1539,30 +2543,66 @@ impl Document {
     /// DataModel (a Team Create server never sends one: the 2026-11-20 FTF
     /// [DEV] join has no Camera record). Made in place, not as an edit.
     pub fn ensure_current_camera(&mut self) -> Option<Ref> {
+        self.replenish_camera();
+        let ws = self.workspace()?;
+        match self.prop(ws, "CurrentCamera") {
+            Some(Variant::Ref(c)) if self.exists(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Studio's rule for a Workspace.CurrentCamera that is nil, destroyed or
+    /// moved out of Workspace: the first Camera child of Workspace becomes
+    /// it, else a new Camera parented to Workspace does. Returns the camera
+    /// it set and whether it made it; None when the current one stands.
+    /// [verified: Studio 0.747 `Workspace::replenishCamera` walks the current
+    /// camera's ancestors for the Workspace, else takes
+    /// `findConstFirstChildOfType<Camera>`, else clones the Workspace's own
+    /// unparented Camera (made by `Workspace::Workspace`), `setParent`s it
+    /// to the Workspace, then `WorkspaceProp::setCurrentCamera`]
+    pub fn replenish_camera(&mut self) -> Option<(Ref, bool)> {
         let ws = self.workspace()?;
         if let Some(Variant::Ref(c)) = self.prop(ws, "CurrentCamera") {
-            if self.exists(c) {
-                return Some(c);
+            if self.exists(c) && self.is_ancestor(ws, c) {
+                return None;
             }
         }
-        let cam = self.find_child(ws, "Camera").unwrap_or_else(|| {
-            self.dom.insert(
-                ws,
-                InstanceBuilder::new("Camera").with_name("Camera").with_property("FieldOfView", mech::FOV_DEG),
-            )
+        let first = self.dom.get_by_ref(ws).and_then(|w| {
+            w.children().iter().copied().find(|c| self.dom.get_by_ref(*c).is_some_and(|i| i.class == "Camera"))
         });
+        let (cam, made) = match first {
+            Some(c) => (c, false),
+            None => (
+                self.dom.insert(
+                    ws,
+                    InstanceBuilder::new("Camera").with_name("Camera").with_property("FieldOfView", mech::FOV_DEG),
+                ),
+                true,
+            ),
+        };
         if let Some(i) = self.dom.get_by_ref_mut(ws) {
             i.properties.insert(rbx_dom_weak::ustr("CurrentCamera"), Variant::Ref(cam));
         }
-        Some(cam)
+        Some((cam, made))
     }
 
     pub fn encode(&self, refs: &[Ref], xml: bool) -> Result<Vec<u8>, String> {
+        // (a shared terrain grid's stand-in is saved as its voxels)
+        let copied;
+        let (dom, refs) = if crate::terrain_store::has_stand_in(&self.dom) {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let roots = self.dom.clone_multiple_into_external(refs, &mut dom);
+            crate::terrain_store::materialize(&mut dom);
+            copied = (dom, roots);
+            (&copied.0, copied.1.as_slice())
+        } else {
+            (&self.dom, refs)
+        };
         let mut out = Vec::new();
         if xml {
-            rbx_xml::to_writer_default(&mut out, &self.dom, refs).map_err(|e| e.to_string())?;
+            rbx_xml::to_writer_default(&mut out, dom, refs).map_err(|e| e.to_string())?;
         } else {
-            rbx_binary::to_writer(&mut out, &self.dom, refs).map_err(|e| e.to_string())?;
+            binary_to_writer(&mut out, dom, refs).map_err(|e| e.to_string())?;
         }
         Ok(out)
     }
@@ -1579,6 +2619,7 @@ impl Document {
     pub fn save_snapshot(&self) -> (WeakDom, Vec<Ref>) {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let roots = self.dom.clone_multiple_into_external(&self.save_roots(), &mut dom);
+        crate::terrain_store::materialize(&mut dom);
         (dom, roots)
     }
 
@@ -1792,24 +2833,51 @@ impl Document {
     /// Reads a property, falling back to the class default.
     #[inline]
     pub fn prop(&self, r: Ref, name: &str) -> Option<Variant> {
-        self.prop_key(r, ustr(name))
+        self.prop_key(r, key(name))
     }
 
     /// `prop` by an already interned name (the runtime's member routes).
     pub fn prop_key(&self, r: Ref, key: rbx_dom_weak::Ustr) -> Option<Variant> {
-        static SPECIAL_KEYS: std::sync::OnceLock<[Ustr; 7]> = std::sync::OnceLock::new();
-        let [k_enabled, k_disabled, k_ignore_gui_inset, k_screen_insets, k_material_colors, k_lighting_style, k_prioritize_lighting_quality] =
-            *SPECIAL_KEYS.get_or_init(|| {
-                [
-                    ustr("Enabled"),
-                    ustr("Disabled"),
-                    ustr("IgnoreGuiInset"),
-                    ustr("ScreenInsets"),
-                    ustr("MaterialColors"),
-                    ustr("LightingStyle"),
-                    ustr("PrioritizeLightingQuality"),
-                ]
-            });
+        static SPECIAL_KEYS: std::sync::OnceLock<[Ustr; 17]> = std::sync::OnceLock::new();
+        let [
+            k_enabled,
+            k_disabled,
+            k_ignore_gui_inset,
+            k_screen_insets,
+            k_material_colors,
+            k_lighting_style,
+            k_prioritize_lighting_quality,
+            k_clock_time,
+            k_time_of_day,
+            k_brick_color,
+            k_color,
+            k_health,
+            k_health_xml,
+            k_style,
+            k_style_lower,
+            k_use2022,
+            k_use2022_xml,
+        ] = *SPECIAL_KEYS.get_or_init(|| {
+            [
+                ustr("Enabled"),
+                ustr("Disabled"),
+                ustr("IgnoreGuiInset"),
+                ustr("ScreenInsets"),
+                ustr("MaterialColors"),
+                ustr("LightingStyle"),
+                ustr("PrioritizeLightingQuality"),
+                ustr("ClockTime"),
+                ustr("TimeOfDay"),
+                ustr("BrickColor"),
+                ustr("Color"),
+                ustr("Health"),
+                ustr("Health_XML"),
+                ustr("Style"),
+                ustr("style"),
+                ustr("Use2022Materials"),
+                ustr("Use2022MaterialsXml"),
+            ]
+        });
         let inst = self.dom.get_by_ref(r)?;
         if key == k_enabled {
             if inst.class == "WeldConstraint" {
@@ -1821,11 +2889,73 @@ impl Document {
                         && !matches!(inst.properties.get(&k_enabled), Some(Variant::Bool(false))),
                 ));
             }
+        } else if key == k_disabled && is_a(&inst.class, "BaseScript") {
+            if let Some(v) = inst.properties.get(&k_disabled) {
+                return Some(v.clone());
+            }
+            if let Some(Variant::Bool(on)) = inst.properties.get(&k_enabled) {
+                return Some(Variant::Bool(!on));
+            }
+            return Some(Variant::Bool(false));
         } else if (key == k_ignore_gui_inset || key == k_screen_insets) && inst.class == "ScreenGui" {
             return Some(screen_insets_read(inst, key.as_str()));
+        } else if (key == k_clock_time || key == k_time_of_day) && inst.class == "Lighting" {
+            return Some(lighting_time_read(inst, key.as_str()));
+        } else if (key == k_brick_color || key == k_color) && is_a(&inst.class, "BasePart") {
+            if let Some(v) = base_part_color_read(inst, key == k_brick_color) {
+                return Some(v);
+            }
+        } else if (key == k_health || key == k_health_xml) && inst.class == "Humanoid" {
+            if let Some(v) = inst.properties.get(&key) {
+                return Some(v.clone());
+            }
+            let alt = if key == k_health { k_health_xml } else { k_health };
+            if let Some(v) = inst.properties.get(&alt) {
+                return Some(v.clone());
+            }
+            return Some(Variant::Float32(100.0));
+        } else if (key == k_style || key == k_style_lower) && inst.class == "TrussPart" {
+            if let Some(v) = inst.properties.get(&key) {
+                return Some(v.clone());
+            }
+            let alt = if key == k_style { k_style_lower } else { k_style };
+            if let Some(v) = inst.properties.get(&alt) {
+                return Some(v.clone());
+            }
+            return Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)));
+        } else if (key == k_use2022 || key == k_use2022_xml) && inst.class == "MaterialService" {
+            if let Some(v) = inst.properties.get(&key) {
+                return Some(v.clone());
+            }
+            let alt = if key == k_use2022 { k_use2022_xml } else { k_use2022 };
+            if let Some(v) = inst.properties.get(&alt) {
+                return Some(v.clone());
+            }
+        } else if inst.class == "BodyColors" {
+            if let Some(v) = body_colors_read(inst, key.as_str()) {
+                return Some(v);
+            }
+        } else if inst.class == "UICorner" {
+            if let Some(v) = ui_corner_read(inst, key.as_str()) {
+                return Some(v);
+            }
+        } else if inst.class == "Model" && key.as_str() == "WorldPivot" {
+            if let Some(v) = inst.properties.get(&key) {
+                return Some(v.clone());
+            }
+            if let Some(Variant::OptionalCFrame(Some(cf))) = inst.properties.get(&ustr("WorldPivotData")) {
+                return Some(Variant::CFrame(*cf));
+            }
         }
         if let Some(v) = inst.properties.get(&key) {
             return Some(v.clone());
+        }
+        // Content properties (AudioContent, ImageContent, SkyboxBackContent…)
+        // fall back to any stored legacy ContentId twin before the class default.
+        if key.as_str().ends_with("Content") {
+            if let Some(v) = content_from_legacy(inst, key.as_str()) {
+                return Some(v);
+            }
         }
         // Reflection's Terrain.MaterialColors default describes the legacy
         // palette. A modern place with no saved blob uses the 2022 tints.
@@ -2096,15 +3226,25 @@ impl Document {
     ) {
         let mut changes = Vec::new();
         let mut edits = edits;
-        let twins: Vec<_> = edits
-            .iter()
-            .filter_map(|(r, name, value)| {
-                let class = self.dom.get_by_ref(*r)?.class;
-                screen_insets_twin(class.as_str(), name.as_str(), value)
-                    .or_else(|| lighting_time_twin(class.as_str(), name.as_str(), value))
-                    .map(|(n, v)| (*r, ustr(n), v))
-            })
-            .collect();
+        for (r, name, value) in &mut edits {
+            if let Some(inst) = self.dom.get_by_ref(*r) {
+                normalize_lighting_clock_time(inst.class.as_str(), name.as_str(), value);
+            }
+        }
+        let mut twins: Vec<(Ref, Ustr, Variant)> = Vec::new();
+        for (r, name, value) in &edits {
+            let Some(inst) = self.dom.get_by_ref(*r) else {
+                continue;
+            };
+            for (twin_name, twin_val) in prop_twins(inst.class.as_str(), Some(inst), name.as_str(), value) {
+                let twin_ustr = ustr(twin_name);
+                if !edits.iter().any(|(er, en, _)| er == r && *en == twin_ustr)
+                    && !twins.iter().any(|(er, en, _)| er == r && *en == twin_ustr)
+                {
+                    twins.push((*r, twin_ustr, twin_val));
+                }
+            }
+        }
         edits.extend(twins);
         for (r, name, value) in edits {
             let Some(inst) = self.dom.get_by_ref_mut(r) else {
@@ -2123,13 +3263,39 @@ impl Document {
         self.push(label, changes, merge_key);
     }
 
-    /// Records property values that were already changed live (gizmo drags).
-    pub fn record_props(
-        &mut self,
-        label: &str,
+    fn expand_recorded_twins(
+        &self,
         changes: Vec<(Ref, Ustr, Option<Variant>, Variant)>,
-    ) {
-        let changes = changes
+    ) -> Vec<Change> {
+        let mut expanded = Vec::with_capacity(changes.len());
+        let mut twins = Vec::new();
+        for (r, name, old, mut new) in changes {
+            if let Some(inst) = self.dom.get_by_ref(r) {
+                let cls = inst.class;
+                normalize_lighting_clock_time(cls.as_str(), name.as_str(), &mut new);
+                let new_twins = prop_twins(cls.as_str(), Some(inst), name.as_str(), &new);
+                if !new_twins.is_empty() {
+                    let old_twins = old
+                        .as_ref()
+                        .map(|v| prop_twins(cls.as_str(), Some(inst), name.as_str(), v))
+                        .unwrap_or_default();
+                    for (twin_name, twin_new) in new_twins {
+                        let twin_old = old_twins
+                            .iter()
+                            .find(|(n, _)| *n == twin_name)
+                            .map(|(_, v)| v.clone());
+                        twins.push((r, ustr(twin_name), twin_old, twin_new));
+                    }
+                }
+            }
+            expanded.push((r, name, old, new));
+        }
+        for (r, tname, told, tnew) in twins {
+            if !expanded.iter().any(|(er, en, _, _)| *er == r && *en == tname) {
+                expanded.push((r, tname, told, tnew));
+            }
+        }
+        expanded
             .into_iter()
             .filter(|(_, _, old, new)| old.as_ref() != Some(new))
             .map(|(r, name, old, new)| Change::Prop {
@@ -2138,8 +3304,39 @@ impl Document {
                 old,
                 new: Some(new),
             })
-            .collect();
+            .collect()
+    }
+
+    /// Records property values that were already changed live (gizmo drags).
+    pub fn record_props(
+        &mut self,
+        label: &str,
+        changes: Vec<(Ref, Ustr, Option<Variant>, Variant)>,
+    ) {
+        let changes = self.expand_recorded_twins(changes);
         self.push(label, changes, None);
+    }
+
+    /// Moves `r` out of the live DOM into limbo (without recording an undo
+    /// entry yet) and returns `(r, old_parent)` so a drag can record it in one
+    /// step via [`record_drag_with_removed`] or put it back if the drag cancels.
+    pub fn remove_to_limbo(&mut self, r: Ref) -> Option<(Ref, Ref)> {
+        if !self.exists(r) {
+            return None;
+        }
+        let parent = self.dom.get_by_ref(r)?.parent();
+        let lr = self.limbo.root_ref();
+        self.dom.transfer(r, &mut self.limbo, lr);
+        self.mark_tree(r);
+        Some((r, parent))
+    }
+
+    /// Restores an instance previously moved out by [`remove_to_limbo`].
+    pub fn restore_from_limbo(&mut self, r: Ref, parent: Ref) {
+        if self.limbo.get_by_ref(r).is_some() && self.exists(parent) {
+            self.limbo.transfer(r, &mut self.dom, parent);
+            self.mark_tree(r);
+        }
     }
 
     /// Records a drag as one step: property values already changed live and
@@ -2150,20 +3347,48 @@ impl Document {
         changes: Vec<(Ref, Ustr, Option<Variant>, Variant)>,
         created: Vec<(Ref, Ref)>,
     ) {
-        let mut all: Vec<Change> = changes
+        self.record_drag_with_removed(label, changes, created, Vec::new());
+    }
+
+    /// Records a drag as one step: property changes, created instances (e.g.
+    /// Join Surfaces welds) and removed instances (e.g. broken outsider joints).
+    pub fn record_drag_with_removed(
+        &mut self,
+        label: &str,
+        changes: Vec<(Ref, Ustr, Option<Variant>, Variant)>,
+        created: Vec<(Ref, Ref)>,
+        removed: Vec<(Ref, Ref)>,
+    ) {
+        let mut all: Vec<Change> = removed
             .into_iter()
-            .filter(|(_, _, old, new)| old.as_ref() != Some(new))
-            .map(|(r, name, old, new)| Change::Prop { r, name, old, new: Some(new) })
+            .map(|(r, parent)| Change::Remove { r, parent })
             .collect();
+        all.extend(self.expand_recorded_twins(changes));
         all.extend(created.into_iter().map(|(r, parent)| Change::Create { r, parent }));
         self.push(label, all, None);
     }
 
     /// Changes a property without recording undo (live preview while dragging).
-    pub fn set_prop_live(&mut self, r: Ref, name: Ustr, value: Variant) {
-        if let Some(inst) = self.dom.get_by_ref_mut(r) {
+    pub fn set_prop_live(&mut self, r: Ref, name: Ustr, mut value: Variant) {
+        let twins: Vec<(Ustr, Variant)> = {
+            let Some(inst) = self.dom.get_by_ref_mut(r) else {
+                return;
+            };
+            let class = inst.class;
+            normalize_lighting_clock_time(class.as_str(), name.as_str(), &mut value);
+            let twins: Vec<(Ustr, Variant)> = prop_twins(class.as_str(), Some(inst), name.as_str(), &value)
+                .into_iter()
+                .map(|(n, v)| (ustr(n), v))
+                .collect();
             inst.properties.insert(name, value);
-            self.mark_prop(r, name);
+            for (tname, tval) in &twins {
+                inst.properties.insert(*tname, tval.clone());
+            }
+            twins
+        };
+        self.mark_prop(r, name);
+        for (tname, _) in twins {
+            self.mark_prop(r, tname);
         }
     }
 
@@ -2651,6 +3876,46 @@ impl Document {
 mod tests {
     use super::*;
 
+    /// `is_a`'s front table answers as the reflection walk does for names
+    /// of every length class (under 4, 4–7, 8–16, over 16 bytes), asked
+    /// twice (the second from the table), and with names that share a
+    /// length and their first and last bytes.
+    #[test]
+    fn is_a_front_table_agrees_with_the_hierarchy() {
+        let cases = [
+            ("Part", "BasePart", true),
+            ("Sky", "Instance", true),
+            ("Model", "PVInstance", true),
+            ("Attachment", "Instance", true),
+            ("Attachment", "BasePart", false),
+            ("ParticleEmitter", "Instance", true),
+            ("HumanoidDescription", "Instance", true),
+            ("UIAspectRatioConstraint", "UIConstraint", true),
+            ("UIAspectRatioConstraint", "Constraint", false),
+            ("SpotLight", "Light", true),
+            ("SpotLight", "Lighting", false),
+            ("Folder", "Model", false),
+            ("HingeConstraint", "Constraint", true),
+            ("RopeConstraint", "Constraint", true),
+        ];
+        for _ in 0..2 {
+            for (class, base, want) in cases {
+                // (owned copies: the table must not depend on where the text lives)
+                assert_eq!(is_a(&class.to_string(), &base.to_string()), want, "{class} is_a {base}");
+                assert_eq!(is_a(class, base), want, "{class} is_a {base}");
+            }
+        }
+    }
+
+    /// `key` interns as `ustr` does, whatever the text and wherever it lives.
+    #[test]
+    fn key_is_ustr() {
+        for name in ["CFrame", "Size", "Position", "A", "", "WorldPivotData", "a much longer property name than most"] {
+            assert_eq!(key(name), ustr(name));
+            assert_eq!(key(&name.to_string()), ustr(name));
+        }
+    }
+
     #[test]
     fn idle_queries_keep_spatial_marks_through_unrelated_journal_churn() {
         let mut doc = Document::new_place();
@@ -2777,6 +4042,12 @@ mod tests {
             None,
         );
         assert_eq!(d.prop(enum_item, "IgnoreGuiInset"), Some(Variant::Bool(false)));
+        // Writing IgnoreGuiInset = true when ScreenInsets is already TopbarSafeInsets (3)
+        // or None (0) must not clobber ScreenInsets back to DeviceSafeInsets (1).
+        d.set_props("t", vec![(enum_item, ustr("ScreenInsets"), Variant::Enum(Enum::from_u32(3)))], None);
+        d.set_props("t", vec![(enum_item, ustr("IgnoreGuiInset"), Variant::Bool(true))], None);
+        assert_eq!(d.prop(enum_item, "ScreenInsets"), Some(Variant::Enum(Enum::from_u32(3))));
+        assert_eq!(d.prop(enum_item, "IgnoreGuiInset"), Some(Variant::Bool(true)));
     }
 
     /// A Toolbox model (a Model with a Part) inserted as one step, as the
@@ -3281,20 +4552,77 @@ fn screen_insets_read(inst: &rbx_dom_weak::Instance, name: &str) -> Variant {
 }
 
 /// The other half of a ScreenGui inset write: IgnoreGuiInset true/false sets
-/// ScreenInsets DeviceSafeInsets / CoreUISafeInsets, and ScreenInsets sets
-/// IgnoreGuiInset (measured in Studio: assignments either way stay in step).
-pub fn screen_insets_twin(class: &str, name: &str, value: &Variant) -> Option<(&'static str, Variant)> {
+/// ScreenInsets DeviceSafeInsets / CoreUISafeInsets (without clobbering an
+/// existing `None` / `TopbarSafeInsets` value when `IgnoreGuiInset` is already
+/// `true`), and ScreenInsets sets IgnoreGuiInset.
+pub fn screen_insets_twin(
+    class: &str,
+    inst: Option<&rbx_dom_weak::Instance>,
+    name: &str,
+    value: &Variant,
+) -> Option<(&'static str, Variant)> {
     use rbx_dom_weak::types::Enum;
     if class != "ScreenGui" {
         return None;
     }
     match (name, value) {
         ("IgnoreGuiInset", Variant::Bool(b)) => {
+            if *b {
+                let cur = inst.and_then(|i| match i.properties.get(&ustr("ScreenInsets")) {
+                    Some(Variant::Enum(e)) => Some(e.to_u32()),
+                    Some(Variant::EnumItem(e)) => Some(e.value),
+                    _ => None,
+                });
+                if matches!(cur, Some(0 | 1 | 3)) {
+                    return None;
+                }
+            }
             Some(("ScreenInsets", Variant::Enum(Enum::from_u32(if *b { 1 } else { 2 }))))
         }
         ("ScreenInsets", Variant::Enum(e)) => Some(("IgnoreGuiInset", Variant::Bool(e.to_u32() != 2))),
         ("ScreenInsets", Variant::EnumItem(e)) => Some(("IgnoreGuiInset", Variant::Bool(e.value != 2))),
         _ => None,
+    }
+}
+
+/// Lighting.ClockTime and TimeOfDay are one value in Studio (the time of day
+/// in whole seconds; files and Team Create carry only TimeOfDay): reading
+/// either falls back to its twin before Studio's 14:00 default.
+fn lighting_time_read(inst: &rbx_dom_weak::Instance, name: &str) -> Variant {
+    let k_clock = ustr("ClockTime");
+    let k_tod = ustr("TimeOfDay");
+    if name == "ClockTime" {
+        if let Some(v) = inst.properties.get(&k_clock) {
+            return match v {
+                Variant::Float32(h) => Variant::Float32(crate::mech::clock_time(*h)),
+                Variant::Float64(h) => Variant::Float32(crate::mech::clock_time(*h as f32)),
+                other => other.clone(),
+            };
+        }
+        if let Some(Variant::String(s)) = inst.properties.get(&k_tod) {
+            if let Some(h) = crate::mech::parse_time_of_day(s) {
+                return Variant::Float32(crate::mech::clock_time(h));
+            }
+        }
+        Variant::Float32(crate::mech::CLOCK_TIME)
+    } else {
+        if let Some(v) = inst.properties.get(&k_tod) {
+            return v.clone();
+        }
+        if let Some(h) = f32_of(inst.properties.get(&k_clock).cloned()) {
+            return Variant::String(crate::mech::format_time_of_day(h));
+        }
+        Variant::String(crate::mech::format_time_of_day(crate::mech::CLOCK_TIME))
+    }
+}
+
+fn normalize_lighting_clock_time(class: &str, name: &str, value: &mut Variant) {
+    if class == "Lighting" && name == "ClockTime" {
+        match value {
+            Variant::Float32(h) => *h = crate::mech::clock_time(*h),
+            Variant::Float64(h) => *h = f64::from(crate::mech::clock_time(*h as f32)),
+            _ => {}
+        }
     }
 }
 
@@ -3313,6 +4641,306 @@ pub fn lighting_time_twin(class: &str, name: &str, value: &Variant) -> Option<(&
     }
 }
 
+/// The palette BrickColor closest to an sRGB triple.
+pub fn nearest_brick(rgb: [u8; 3]) -> rbx_dom_weak::types::BrickColor {
+    use rbx_dom_weak::types::BrickColor;
+    (1u16..=1032)
+        .filter_map(BrickColor::from_number)
+        .min_by_key(|b| {
+            let c = b.to_color3uint8();
+            let d = |x: u8, y: u8| (x as i32 - y as i32).pow(2);
+            d(rgb[0], c.r) + d(rgb[1], c.g) + d(rgb[2], c.b)
+        })
+        .unwrap_or(BrickColor::MediumStoneGrey)
+}
+
+fn color_rgb_of(v: &Variant) -> Option<[u8; 3]> {
+    match v {
+        Variant::Color3uint8(c) => Some([c.r, c.g, c.b]),
+        Variant::Color3(c) => Some([
+            (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        ]),
+        _ => None,
+    }
+}
+
+fn base_part_color_read(inst: &rbx_dom_weak::Instance, want_brick: bool) -> Option<Variant> {
+    let color = inst
+        .properties
+        .get(&ustr("Color"))
+        .or_else(|| inst.properties.get(&ustr("Color3uint8")));
+    if want_brick {
+        if let Some(rgb) = color.and_then(color_rgb_of) {
+            return Some(Variant::BrickColor(nearest_brick(rgb)));
+        }
+        if let Some(v) = inst.properties.get(&ustr("BrickColor")) {
+            return Some(v.clone());
+        }
+        Some(Variant::BrickColor(rbx_dom_weak::types::BrickColor::MediumStoneGrey))
+    } else {
+        if let Some(v) = color {
+            return Some(v.clone());
+        }
+        if let Some(Variant::BrickColor(b)) = inst.properties.get(&ustr("BrickColor")) {
+            return Some(Variant::Color3uint8(b.to_color3uint8()));
+        }
+        None
+    }
+}
+
+const BODY_COLOR_PAIRS: [(&str, &str); 6] = [
+    ("HeadColor", "HeadColor3"),
+    ("LeftArmColor", "LeftArmColor3"),
+    ("LeftLegColor", "LeftLegColor3"),
+    ("RightArmColor", "RightArmColor3"),
+    ("RightLegColor", "RightLegColor3"),
+    ("TorsoColor", "TorsoColor3"),
+];
+
+fn body_colors_read(inst: &rbx_dom_weak::Instance, name: &str) -> Option<Variant> {
+    for &(brick_name, color3_name) in &BODY_COLOR_PAIRS {
+        if name == brick_name {
+            if let Some(rgb) = inst.properties.get(&ustr(color3_name)).and_then(color_rgb_of) {
+                return Some(Variant::BrickColor(nearest_brick(rgb)));
+            }
+            if let Some(v) = inst.properties.get(&ustr(brick_name)) {
+                return Some(v.clone());
+            }
+            return None;
+        }
+        if name == color3_name {
+            if let Some(v) = inst.properties.get(&ustr(color3_name)) {
+                return Some(v.clone());
+            }
+            if let Some(Variant::BrickColor(b)) = inst.properties.get(&ustr(brick_name)) {
+                return Some(Variant::Color3(rbx_dom_weak::types::Color3::from(b.to_color3uint8())));
+            }
+            return None;
+        }
+    }
+    None
+}
+
+const UICORNER_RADII: [&str; 4] = [
+    "TopLeftRadius",
+    "TopRightRadius",
+    "BottomLeftRadius",
+    "BottomRightRadius",
+];
+
+fn ui_corner_read(inst: &rbx_dom_weak::Instance, name: &str) -> Option<Variant> {
+    if name == "CornerRadius" {
+        if let Some(v) = inst.properties.get(&ustr("CornerRadius")) {
+            return Some(v.clone());
+        }
+        if let Some(v) = inst.properties.get(&ustr("TopLeftRadius")) {
+            return Some(v.clone());
+        }
+        return Some(Variant::UDim(rbx_dom_weak::types::UDim::new(0.0, 8)));
+    }
+    if UICORNER_RADII.contains(&name) {
+        if let Some(v) = inst.properties.get(&ustr(name)) {
+            return Some(v.clone());
+        }
+        if let Some(v) = inst.properties.get(&ustr("CornerRadius")) {
+            return Some(v.clone());
+        }
+        return Some(Variant::UDim(rbx_dom_weak::types::UDim::new(0.0, 8)));
+    }
+    None
+}
+
+fn content_from_legacy(inst: &rbx_dom_weak::Instance, content_prop: &str) -> Option<Variant> {
+    if !class_has_prop_type(inst.class.as_str(), content_prop, rbx_dom_weak::types::VariantType::Content) {
+        return None;
+    }
+    for legacy in content_legacy_names(content_prop) {
+        if !class_has_prop_type(inst.class.as_str(), legacy, rbx_dom_weak::types::VariantType::ContentId) {
+            continue;
+        }
+        match inst.properties.get(&ustr(legacy)) {
+            Some(Variant::ContentId(c)) => {
+                return Some(Variant::Content(rbx_dom_weak::types::Content::from(c.as_str().to_string())));
+            }
+            Some(Variant::String(s)) => {
+                return Some(Variant::Content(rbx_dom_weak::types::Content::from(s.clone())));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn class_has_prop_type(class: &str, name: &str, want: rbx_dom_weak::types::VariantType) -> bool {
+    let db = db();
+    if let Some(c) = db.classes.get(class) {
+        if let Some(p) = db.superclasses_iter(c).find_map(|s| s.properties.get(name)) {
+            return matches!(p.data_type, rbx_reflection::DataType::Value(t) if t == want);
+        }
+    }
+    false
+}
+
+/// The key a twin edit is stored under: Workspace.SignalBehavior goes to
+/// `SignalBehavior2` when that is the name the file keeps it under (and
+/// not the other), so the value runtime_signals.rs reads is the new one.
+fn stored_twin_name(inst: &rbx_dom_weak::Instance, name: &'static str) -> &'static str {
+    if name == "SignalBehavior"
+        && !inst.properties.contains_key(&ustr("SignalBehavior"))
+        && inst.properties.contains_key(&ustr("SignalBehavior2"))
+    {
+        return "SignalBehavior2";
+    }
+    name
+}
+
+/// All twin properties that Roblox keeps in step with `(class, name) = value`,
+/// so live drags (`set_prop_live`), recorded drags (`record_props` / `record_drag`),
+/// discrete edits (`set_props`), local saves, and Team Create replication stay
+/// consistent across every paired property family.
+pub fn prop_twins(
+    class: &str,
+    inst: Option<&rbx_dom_weak::Instance>,
+    name: &str,
+    value: &Variant,
+) -> Vec<(&'static str, Variant)> {
+    if let Some(pair) = screen_insets_twin(class, inst, name, value)
+        .or_else(|| lighting_time_twin(class, name, value))
+    {
+        return vec![pair];
+    }
+    let auth = crate::authority::authority_twins(class, name, value);
+    if !auth.is_empty() {
+        return auth
+            .into_iter()
+            .map(|(n, v)| (inst.map_or(n, |i| stored_twin_name(i, n)), v))
+            .collect();
+    }
+    if is_a(class, "BaseScript") {
+        match (name, value) {
+            ("Enabled", Variant::Bool(on)) => return vec![("Disabled", Variant::Bool(!on))],
+            ("Disabled", Variant::Bool(off)) => return vec![("Enabled", Variant::Bool(!off))],
+            _ => {}
+        }
+    }
+    if class == "WeldConstraint" {
+        match (name, value) {
+            ("Enabled", Variant::Bool(on)) => {
+                let prev = match inst.and_then(|i| i.properties.get(&ustr("State"))) {
+                    Some(Variant::Int32(s)) => *s,
+                    _ => 3,
+                };
+                let next = if *on { prev | 1 } else { prev & !1 };
+                return vec![("State", Variant::Int32(next))];
+            }
+            ("State", Variant::Int32(s)) => return vec![("Enabled", Variant::Bool((*s & 1) != 0))],
+            ("Part0", Variant::Ref(r)) => return vec![("Part0Internal", Variant::Ref(*r))],
+            ("Part0Internal", Variant::Ref(r)) => return vec![("Part0", Variant::Ref(*r))],
+            ("Part1", Variant::Ref(r)) => return vec![("Part1Internal", Variant::Ref(*r))],
+            ("Part1Internal", Variant::Ref(r)) => return vec![("Part1", Variant::Ref(*r))],
+            _ => {}
+        }
+    }
+    if class == "MaterialService" {
+        match (name, value) {
+            ("Use2022Materials", Variant::Bool(on)) => return vec![("Use2022MaterialsXml", Variant::Bool(*on))],
+            ("Use2022MaterialsXml", Variant::Bool(on)) => return vec![("Use2022Materials", Variant::Bool(*on))],
+            _ => {}
+        }
+    }
+    if is_a(class, "BasePart") {
+        match (name, value) {
+            ("BrickColor", Variant::BrickColor(b)) => {
+                return vec![("Color", Variant::Color3uint8(b.to_color3uint8()))];
+            }
+            ("Color", v) => {
+                if let Some(rgb) = color_rgb_of(v) {
+                    return vec![("BrickColor", Variant::BrickColor(nearest_brick(rgb)))];
+                }
+            }
+            _ => {}
+        }
+    }
+    if class == "BodyColors" {
+        for &(brick_name, color3_name) in &BODY_COLOR_PAIRS {
+            if name == brick_name {
+                if let Variant::BrickColor(b) = value {
+                    return vec![(color3_name, Variant::Color3(rbx_dom_weak::types::Color3::from(b.to_color3uint8())))];
+                }
+            } else if name == color3_name {
+                if let Some(rgb) = color_rgb_of(value) {
+                    return vec![(brick_name, Variant::BrickColor(nearest_brick(rgb)))];
+                }
+            }
+        }
+    }
+    if class == "Humanoid" {
+        match (name, value) {
+            ("Health", Variant::Float32(h)) => return vec![("Health_XML", Variant::Float32(*h))],
+            ("Health", Variant::Float64(h)) => return vec![("Health_XML", Variant::Float32(*h as f32))],
+            ("Health_XML", Variant::Float32(h)) => return vec![("Health", Variant::Float32(*h))],
+            ("Health_XML", Variant::Float64(h)) => return vec![("Health", Variant::Float32(*h as f32))],
+            _ => {}
+        }
+    }
+    if class == "TrussPart" {
+        match (name, value) {
+            ("Style", Variant::Enum(e)) => return vec![("style", Variant::Enum(*e))],
+            ("style", Variant::Enum(e)) => return vec![("Style", Variant::Enum(*e))],
+            _ => {}
+        }
+    }
+    if class == "UICorner" && name == "CornerRadius" {
+        if let Variant::UDim(u) = value {
+            return UICORNER_RADII.iter().map(|&r| (r, Variant::UDim(*u))).collect();
+        }
+    }
+    if class == "Model" && name == "WorldPivot" {
+        if let Variant::CFrame(cf) = value {
+            return vec![("WorldPivotData", Variant::OptionalCFrame(Some(*cf)))];
+        }
+    }
+    // Legacy ContentId -> Content twin (e.g. SkyboxBk -> SkyboxBackContent, Texture -> TextureContent).
+    if let Some(twin) = content_twin(name) {
+        if class_has_prop_type(class, name, rbx_dom_weak::types::VariantType::ContentId)
+            && class_has_prop_type(class, twin, rbx_dom_weak::types::VariantType::Content)
+        {
+            let uri = match value {
+                Variant::ContentId(c) => Some(c.as_str().to_string()),
+                Variant::String(s) => Some(s.clone()),
+                _ => None,
+            };
+            if let Some(uri) = uri {
+                return vec![(twin, Variant::Content(rbx_dom_weak::types::Content::from(uri)))];
+            }
+        }
+    }
+    // Content -> Legacy ContentId twin (skip object-backed EditableImage/EditableMesh Content).
+    if name.ends_with("Content")
+        && class_has_prop_type(class, name, rbx_dom_weak::types::VariantType::Content)
+    {
+        let uri = match value {
+            Variant::Content(c) if c.as_object().is_none() => Some(c.as_uri().unwrap_or("").to_string()),
+            Variant::String(s) => Some(s.clone()),
+            _ => None,
+        };
+        if let Some(uri) = uri {
+            let mut out = Vec::new();
+            for legacy in content_legacy_names(name) {
+                if class_has_prop_type(class, legacy, rbx_dom_weak::types::VariantType::ContentId) {
+                    out.push((legacy, Variant::ContentId(uri.clone().into())));
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+    Vec::new()
+}
+
 /// The Content twin newer files keep a legacy asset-id property in
 /// (MeshId → MeshContent …). Roblox treats the pair as one property: setting
 /// either changes both.
@@ -3326,10 +4954,16 @@ pub fn content_twin(name: &str) -> Option<&'static str> {
         // (api-dump.json: Graphic ContentId, TextureContent Content).
         "Graphic" => "TextureContent",
         "Image" => "ImageContent",
+        "HoverImage" => "HoverImageContent",
+        "PressedImage" => "PressedImageContent",
+        "TopImage" => "TopImageContent",
+        "MidImage" => "MidImageContent",
+        "BottomImage" => "BottomImageContent",
         "ColorMap" => "ColorMapContent",
         "NormalMap" => "NormalMapContent",
         "MetalnessMap" => "MetalnessMapContent",
         "RoughnessMap" => "RoughnessMapContent",
+        "TexturePack" => "TexturePackContent",
         "SoundId" => "AudioContent",
         // AudioPlayer (the only class with Asset): files keep AudioContent,
         // scripts read Asset ("rbxassetid://…" in Studio, not "").
@@ -3345,6 +4979,14 @@ pub fn content_twin(name: &str) -> Option<&'static str> {
         "SkyboxUp" => "SkyboxUpContent",
         "SunTextureId" => "SunTextureContent",
         "MoonTextureId" => "MoonTextureContent",
+        "CursorIcon" => "CursorIconContent",
+        "ActivatedCursorIcon" => "ActivatedCursorIconContent",
+        "Video" => "VideoContent",
+        "FallbackImage" => "FallbackImageContent",
+        "CageMeshId" => "CageMeshContent",
+        "ReferenceMeshId" => "ReferenceMeshContent",
+        "Icon" => "IconContent",
+        "MouseIcon" => "MouseIconContent",
         _ => return None,
     })
 }
@@ -3352,11 +4994,15 @@ pub fn content_twin(name: &str) -> Option<&'static str> {
 /// The legacy names whose Content twin is `twin` (TextureContent → Texture,
 /// TextureID, TextureId).
 pub fn content_legacy_names(twin: &str) -> Vec<&'static str> {
-    const LEGACY: [&str; 23] = [
+    const LEGACY: [&str; 37] = [
         "MeshId", "TextureID", "TextureId", "Texture", "ShirtTemplate", "PantsTemplate", "Graphic",
-        "Image", "ColorMap", "NormalMap", "MetalnessMap", "RoughnessMap", "SoundId", "Asset", "AnimationId",
-        "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp", "SunTextureId",
-        "MoonTextureId",
+        "Image", "HoverImage", "PressedImage", "TopImage", "MidImage", "BottomImage",
+        "ColorMap", "NormalMap", "MetalnessMap", "RoughnessMap", "TexturePack",
+        "SoundId", "Asset", "AnimationId",
+        "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp",
+        "SunTextureId", "MoonTextureId",
+        "CursorIcon", "ActivatedCursorIcon", "Video", "FallbackImage",
+        "CageMeshId", "ReferenceMeshId", "Icon", "MouseIcon",
     ];
     LEGACY.into_iter().filter(|l| content_twin(l) == Some(twin)).collect()
 }
@@ -3501,6 +5147,247 @@ mod lighting_time_tests {
         Document::sync_lighting_time(&mut dom);
         let d = Document::from_dom(dom, DocKind::Place, None, String::new());
         assert_eq!(d.prop(l, "ClockTime"), Some(Variant::Float32(1.7)));
+    }
+
+    #[test]
+    fn clock_time_reads_from_time_of_day_and_defaults_to_14() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        // Team Create Lighting carries only TimeOfDay (no ClockTime property).
+        let l = dom.insert(
+            root,
+            InstanceBuilder::new("Lighting")
+                .with_name("Lighting")
+                .with_property("TimeOfDay", Variant::String("07:36:00".into())),
+        );
+        let d = Document::from_dom(dom, DocKind::Place, None, String::new());
+        assert_eq!(d.prop(l, "ClockTime"), Some(Variant::Float32(7.6)));
+        assert_eq!(d.prop(l, "TimeOfDay"), Some(Variant::String("07:36:00".into())));
+        assert_eq!(class_default("Lighting", "ClockTime"), Some(Variant::Float32(14.0)));
+
+        // Bare Lighting with neither property reads Studio's 14:00 default.
+        let mut bare = Document::empty();
+        let root = bare.dom.root_ref();
+        let bl = bare.dom.insert(root, InstanceBuilder::new("Lighting").with_name("Lighting"));
+        assert_eq!(bare.prop(bl, "ClockTime"), Some(Variant::Float32(14.0)));
+        assert_eq!(bare.prop(bl, "TimeOfDay"), Some(Variant::String("14:00:00".into())));
+    }
+
+    #[test]
+    fn set_prop_live_and_record_props_keep_time_of_day_synced_for_team_create_and_undo() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let l = dom.insert(
+            root,
+            InstanceBuilder::new("Lighting")
+                .with_name("Lighting")
+                .with_property("TimeOfDay", Variant::String("07:36:00".into())),
+        );
+        let mut d = Document::from_dom(dom, DocKind::Place, None, String::new());
+        let _ = d.marks_for(Reader::TeamCreate);
+
+        let old = d.prop(l, "ClockTime").unwrap();
+        assert_eq!(old, Variant::Float32(7.6));
+
+        // Dragging the ClockTime slider updates both properties and marks TimeOfDay.
+        d.set_prop_live(l, ustr("ClockTime"), Variant::Float32(9.0));
+        assert_eq!(d.prop(l, "ClockTime"), Some(Variant::Float32(9.0)));
+        assert_eq!(d.prop(l, "TimeOfDay"), Some(Variant::String("09:00:00".into())));
+        assert_eq!(
+            d.dom.get_by_ref(l).unwrap().properties.get(&ustr("TimeOfDay")),
+            Some(&Variant::String("09:00:00".into())),
+        );
+        let Marks::Some(marks) = d.marks_for(Reader::TeamCreate) else { panic!("expected marks") };
+        assert!(marks.contains(&Mark::Prop(l, ustr("TimeOfDay"))));
+
+        // Stopping the drag records both ClockTime and TimeOfDay so Undo reverts both.
+        d.record_props("Set ClockTime", vec![(l, ustr("ClockTime"), Some(old), Variant::Float32(9.0))]);
+        let _ = d.marks_for(Reader::TeamCreate);
+        assert!(d.undo().is_some());
+        assert_eq!(d.prop(l, "ClockTime"), Some(Variant::Float32(7.6)));
+        assert_eq!(d.prop(l, "TimeOfDay"), Some(Variant::String("07:36:00".into())));
+        let Marks::Some(undo_marks) = d.marks_for(Reader::TeamCreate) else { panic!("expected undo marks") };
+        assert!(undo_marks.contains(&Mark::Prop(l, ustr("TimeOfDay"))));
+
+        assert!(d.redo().is_some());
+        assert_eq!(d.prop(l, "ClockTime"), Some(Variant::Float32(9.0)));
+        assert_eq!(d.prop(l, "TimeOfDay"), Some(Variant::String("09:00:00".into())));
+    }
+
+    #[test]
+    fn all_paired_property_twins_stay_in_sync_and_round_trip_save() {
+        use rbx_dom_weak::types::{BrickColor, Color3, Color3uint8, Content, ContentId, Enum, UDim};
+
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let lighting = d.find_child(d.dom.root_ref(), "Lighting").unwrap();
+
+        let part = d.insert(ws, InstanceBuilder::new("Part").with_name("P"));
+        let script = d.insert(ws, InstanceBuilder::new("Script").with_name("S"));
+        let hum = d.insert(ws, InstanceBuilder::new("Humanoid").with_name("H"));
+        let truss = d.insert(ws, InstanceBuilder::new("TrussPart").with_name("T"));
+        let bc = d.insert(ws, InstanceBuilder::new("BodyColors").with_name("BC"));
+        let sg = d.insert(ws, InstanceBuilder::new("ScreenGui").with_name("SG"));
+        let corner = d.insert(sg, InstanceBuilder::new("UICorner").with_name("UC"));
+        let sky = d.insert(lighting, InstanceBuilder::new("Sky").with_name("Sky"));
+        let decal = d.insert(part, InstanceBuilder::new("Decal").with_name("D"));
+        let weld = d.insert(part, InstanceBuilder::new("WeldConstraint").with_name("W"));
+
+        // BasePart.BrickColor <-> Color (including live preview + undo).
+        d.set_props("bc", vec![(part, ustr("BrickColor"), Variant::BrickColor(BrickColor::BrightRed))], None);
+        assert_eq!(d.prop(part, "Color"), Some(Variant::Color3uint8(BrickColor::BrightRed.to_color3uint8())));
+        let old_col = d.prop(part, "Color").unwrap();
+        let blue = Variant::Color3uint8(BrickColor::BrightBlue.to_color3uint8());
+        d.set_prop_live(part, ustr("Color"), blue.clone());
+        assert_eq!(d.prop(part, "BrickColor"), Some(Variant::BrickColor(BrickColor::BrightBlue)));
+        d.record_props("Set Color", vec![(part, ustr("Color"), Some(old_col), blue)]);
+        assert!(d.undo().is_some());
+        assert_eq!(d.prop(part, "BrickColor"), Some(Variant::BrickColor(BrickColor::BrightRed)));
+        assert!(d.redo().is_some());
+        assert_eq!(d.prop(part, "BrickColor"), Some(Variant::BrickColor(BrickColor::BrightBlue)));
+
+        // BaseScript.Enabled <-> Disabled.
+        d.set_props("en", vec![(script, ustr("Enabled"), Variant::Bool(false))], None);
+        assert_eq!(d.prop(script, "Disabled"), Some(Variant::Bool(true)));
+        assert_eq!(d.prop(script, "Enabled"), Some(Variant::Bool(false)));
+
+        // Humanoid.Health <-> Health_XML (via live slider drag).
+        let old_hp = d.prop(hum, "Health").unwrap();
+        assert_eq!(old_hp, Variant::Float32(100.0));
+        d.set_prop_live(hum, ustr("Health"), Variant::Float32(42.0));
+        assert_eq!(d.prop(hum, "Health_XML"), Some(Variant::Float32(42.0)));
+        d.record_props("Set Health", vec![(hum, ustr("Health"), Some(old_hp), Variant::Float32(42.0))]);
+
+        // TrussPart.Style <-> style.
+        d.set_props("truss", vec![(truss, ustr("Style"), Variant::Enum(Enum::from_u32(1)))], None);
+        assert_eq!(d.prop(truss, "style"), Some(Variant::Enum(Enum::from_u32(1))));
+
+        // BodyColors.HeadColor <-> HeadColor3.
+        d.set_props("head", vec![(bc, ustr("HeadColor"), Variant::BrickColor(BrickColor::BrightYellow))], None);
+        assert_eq!(d.prop(bc, "HeadColor3"), Some(Variant::Color3(Color3::from(BrickColor::BrightYellow.to_color3uint8()))));
+        d.set_props("head3", vec![(bc, ustr("HeadColor3"), Variant::Color3(Color3::new(0.0, 0.0, 1.0)))], None);
+        assert_eq!(d.prop(bc, "HeadColor"), Some(Variant::BrickColor(nearest_brick([0, 0, 255]))));
+
+        // UICorner.CornerRadius <-> TopLeftRadius..BottomRightRadius.
+        let r12 = UDim::new(0.0, 12);
+        d.set_props("corner", vec![(corner, ustr("CornerRadius"), Variant::UDim(r12))], None);
+        for k in ["TopLeftRadius", "TopRightRadius", "BottomLeftRadius", "BottomRightRadius"] {
+            assert_eq!(d.prop(corner, k), Some(Variant::UDim(r12)), "UICorner.{k}");
+        }
+
+        // Content twins: SkyboxBk <-> SkyboxBackContent, Decal.Texture <-> TextureContent.
+        d.set_props("sky", vec![(sky, ustr("SkyboxBk"), Variant::ContentId(ContentId::from("rbxassetid://111")))], None);
+        assert_eq!(d.prop(sky, "SkyboxBackContent"), Some(Variant::Content(Content::from_uri("rbxassetid://111"))));
+        d.set_props("decal", vec![(decal, ustr("TextureContent"), Variant::Content(Content::from_uri("rbxassetid://222")))], None);
+        assert_eq!(d.prop(decal, "Texture"), Some(Variant::ContentId(ContentId::from("rbxassetid://222"))));
+
+        // WeldConstraint.Enabled <-> State bit 0.
+        d.set_props("weld", vec![(weld, ustr("Enabled"), Variant::Bool(false))], None);
+        assert_eq!(d.prop(weld, "State"), Some(Variant::Int32(2)));
+        assert_eq!(d.prop(weld, "Enabled"), Some(Variant::Bool(false)));
+
+        // Lighting.ClockTime <-> TimeOfDay.
+        d.set_prop_live(lighting, ustr("ClockTime"), Variant::Float32(9.0));
+
+        // Round-trip both binary (.rbxl) and XML (.rbxlx) without panicking or losing edits.
+        for xml in [false, true] {
+            let bytes = d.encode_all(xml).expect("encode place");
+            let loaded = Document::from_place_bytes(&bytes, "rt".into()).expect("reopen place");
+            let by_name = |parent: Ref, name: &str| {
+                loaded
+                    .dom
+                    .get_by_ref(parent)
+                    .unwrap()
+                    .children()
+                    .iter()
+                    .copied()
+                    .find(|&c| loaded.dom.get_by_ref(c).is_some_and(|i| i.name == name))
+                    .unwrap_or_else(|| panic!("missing {name} (xml={xml})"))
+            };
+            let l2 = loaded.find_child(loaded.dom.root_ref(), "Lighting").unwrap();
+            let ws2 = loaded.workspace().unwrap();
+            let p2 = by_name(ws2, "P");
+            let s2 = by_name(ws2, "S");
+            let h2 = by_name(ws2, "H");
+            let t2 = by_name(ws2, "T");
+            let bc2 = by_name(ws2, "BC");
+            let sg2 = by_name(ws2, "SG");
+            let uc2 = by_name(sg2, "UC");
+            let sky2 = by_name(l2, "Sky");
+            let d2 = by_name(p2, "D");
+            let w2 = by_name(p2, "W");
+
+            assert_eq!(loaded.prop(l2, "ClockTime"), Some(Variant::Float32(9.0)), "xml={xml}");
+            assert_eq!(loaded.prop(l2, "TimeOfDay"), Some(Variant::String("09:00:00".into())), "xml={xml}");
+            assert_eq!(loaded.prop(p2, "BrickColor"), Some(Variant::BrickColor(BrickColor::BrightBlue)), "xml={xml}");
+            assert_eq!(loaded.prop(p2, "Color"), Some(Variant::Color3uint8(Color3uint8::new(13, 105, 172))), "xml={xml}");
+            assert_eq!(loaded.prop(s2, "Enabled"), Some(Variant::Bool(false)), "xml={xml}");
+            assert_eq!(loaded.prop(h2, "Health"), Some(Variant::Float32(42.0)), "xml={xml}");
+            assert_eq!(loaded.prop(t2, "Style"), Some(Variant::Enum(Enum::from_u32(1))), "xml={xml}");
+            assert_eq!(loaded.prop(bc2, "HeadColor"), Some(Variant::BrickColor(nearest_brick([0, 0, 255]))), "xml={xml}");
+            assert_eq!(loaded.prop(uc2, "CornerRadius"), Some(Variant::UDim(r12)), "xml={xml}");
+            assert_eq!(loaded.prop(sky2, "SkyboxBk"), Some(Variant::ContentId(ContentId::from("rbxassetid://111"))), "xml={xml}");
+            assert_eq!(loaded.prop(d2, "Texture"), Some(Variant::ContentId(ContentId::from("rbxassetid://222"))), "xml={xml}");
+            assert_eq!(loaded.prop(w2, "Enabled"), Some(Variant::Bool(false)), "xml={xml}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod authority_twin_tests {
+    use super::*;
+    use rbx_dom_weak::types::Enum;
+
+    const SIX: [&str; 6] = [
+        "AuthorityMode",
+        "NextGenerationReplication",
+        "PlayerScriptsUseInputActionSystem",
+        "SignalBehavior",
+        "UseFixedSimulation",
+        "StreamingEnabled",
+    ];
+
+    fn saved(d: &Document, ws: Ref) -> Vec<Option<Variant>> {
+        let inst = d.dom.get_by_ref(ws).unwrap();
+        SIX.iter().map(|n| inst.properties.get(&ustr(n)).cloned()).collect()
+    }
+
+    #[test]
+    fn authority_mode_server_sets_its_twins_in_one_undo_step() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let before = saved(&d, ws);
+        d.set_props("Set AuthorityMode", vec![(ws, ustr("AuthorityMode"), Variant::Enum(Enum::from_u32(0)))], None);
+        for (name, value) in crate::authority::server_twins() {
+            assert_eq!(d.dom.get_by_ref(ws).unwrap().properties.get(&ustr(name)), Some(&value), "{name}");
+        }
+        assert!(crate::authority::effective(&d).server);
+        d.undo();
+        assert_eq!(saved(&d, ws), before);
+        assert_eq!(crate::authority::mode(&d), crate::authority::Mode::Automatic);
+    }
+
+    #[test]
+    fn authority_mode_automatic_leaves_the_rest() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        d.set_props("Set AuthorityMode", vec![(ws, ustr("AuthorityMode"), Variant::Enum(Enum::from_u32(0)))], None);
+        d.set_props("Set AuthorityMode", vec![(ws, ustr("AuthorityMode"), Variant::Enum(Enum::from_u32(1)))], None);
+        for (name, value) in crate::authority::server_twins() {
+            assert_eq!(d.dom.get_by_ref(ws).unwrap().properties.get(&ustr(name)), Some(&value), "{name}");
+        }
+        assert_eq!(crate::authority::mode(&d), crate::authority::Mode::Automatic);
+    }
+
+    #[test]
+    fn signal_behavior_twin_follows_the_saved_name() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        d.dom.get_by_ref_mut(ws).unwrap().properties.insert(ustr("SignalBehavior2"), Variant::Enum(Enum::from_u32(1)));
+        d.set_props("Set AuthorityMode", vec![(ws, ustr("AuthorityMode"), Variant::Enum(Enum::from_u32(0)))], None);
+        let inst = d.dom.get_by_ref(ws).unwrap();
+        assert_eq!(inst.properties.get(&ustr("SignalBehavior2")), Some(&Variant::Enum(Enum::from_u32(2))));
+        assert_eq!(inst.properties.get(&ustr("SignalBehavior")), None);
     }
 }
 
@@ -3699,6 +5586,17 @@ mod studio_defaults_tests {
         assert_eq!(d.prop(btn, "Position"), Some(Variant::UDim2(pos1)));
     }
 
+    /// A Player nobody set TeamColor or Neutral on reads Roblox's defaults:
+    /// White, Neutral.
+    #[test]
+    fn player_team_defaults_are_white_and_neutral() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let p = d.dom.insert(players, InstanceBuilder::new("Player"));
+        assert_eq!(d.prop(p, "TeamColor"), Some(Variant::BrickColor(rbx_dom_weak::types::BrickColor::White)));
+        assert_eq!(d.prop(p, "Neutral"), Some(Variant::Bool(true)));
+    }
+
     #[test]
     fn enabled_defaults_true_for_welds_and_similar_classes() {
         let mut d = Document::new_place();
@@ -3870,6 +5768,122 @@ mod studio_defaults_tests {
         assert_eq!(inst.name, "Idle");
         assert_eq!(inst.children().len(), 1);
     }
+
+    #[test]
+    fn decode_strips_invalid_xml_char_refs() {
+        let xml = concat!(
+            "<roblox version=\"4\">\n",
+            "  <Item class=\"HumanoidDescription\" referent=\"RBX0\">\n",
+            "    <Properties>\n",
+            "      <string name=\"Name\">Desc</string>\n",
+            "      <string name=\"EmotesDataInternal\">a&#24;b&#1;c&#x18;d&#0;e&#9;f&#127;g</string>\n",
+            "    </Properties>\n",
+            "    <Item class=\"Script\" referent=\"RBX1\">\n",
+            "      <Properties>\n",
+            "        <string name=\"Name\">TestScript</string>\n",
+            "        <ProtectedString name=\"Source\"><![CDATA[print(\"&#24;\")]]></ProtectedString>\n",
+            "      </Properties>\n",
+            "    </Item>\n",
+            "  </Item>\n",
+            "</roblox>\n",
+        );
+        let decoded = Document::decode(xml.as_bytes())
+            .expect("XML with Roblox control-char references must decode");
+        let child = decoded.root().children().first().copied().expect("decoded item must exist");
+        let inst = decoded.get_by_ref(child).unwrap();
+        assert_eq!(inst.class, "HumanoidDescription");
+        assert_eq!(inst.name, "Desc");
+        match inst.properties.get(&"EmotesDataInternal".into()) {
+            Some(rbx_types::Variant::String(s)) => assert_eq!(s, "abcde\tf\x7fg"),
+            other => panic!("unexpected EmotesDataInternal property: {other:?}"),
+        }
+        let script_ref = inst.children().first().copied().expect("script child must exist");
+        let script = decoded.get_by_ref(script_ref).unwrap();
+        match script.properties.get(&"Source".into()) {
+            Some(rbx_types::Variant::String(s)) => assert_eq!(s, "print(\"&#24;\")"),
+            other => panic!("unexpected Source property: {other:?}"),
+        }
+    }
+}
+
+/// Strips XML 1.0-invalid numeric character references (such as `&#24;` from
+/// Roblox's XML writer in `EmotesDataInternal` or `Text` properties) outside
+/// CDATA sections so `rbx_xml`'s strict XML 1.0 parser can decode `.rbxlx`
+/// files produced by Roblox Studio. Borrows without copying when none exist.
+fn strip_invalid_xml_char_refs(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let mut out: Option<Vec<u8>> = None;
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            if let Some(end_rel) = bytes[i + 9..].windows(3).position(|w| w == b"]]>") {
+                i = i + 9 + end_rel + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if bytes[i] == b'&' && bytes.get(i + 1) == Some(&b'#') {
+            if let Some((end, valid)) = parse_xml_char_ref(bytes, i) {
+                if !valid {
+                    let buf = out.get_or_insert_with(|| Vec::with_capacity(bytes.len()));
+                    buf.extend_from_slice(&bytes[copied..i]);
+                    copied = end;
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.extend_from_slice(&bytes[copied..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(bytes),
+    }
+}
+
+fn parse_xml_char_ref(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    let mut pos = start + 2;
+    let (radix, first_digit) = match bytes.get(pos) {
+        Some(b'x' | b'X') => {
+            pos += 1;
+            (16u32, pos)
+        }
+        _ => (10u32, pos),
+    };
+    let mut cp: u32 = 0;
+    let mut overflow = false;
+    while let Some(&b) = bytes.get(pos) {
+        if b == b';' {
+            if pos == first_digit {
+                return None;
+            }
+            let valid = !overflow
+                && matches!(
+                    cp,
+                    0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+                );
+            return Some((pos + 1, valid));
+        }
+        let digit = match (radix, b) {
+            (10, b'0'..=b'9') => (b - b'0') as u32,
+            (16, b'0'..=b'9') => (b - b'0') as u32,
+            (16, b'a'..=b'f') => (b - b'a' + 10) as u32,
+            (16, b'A'..=b'F') => (b - b'A' + 10) as u32,
+            _ => return None,
+        };
+        if !overflow {
+            match cp.checked_mul(radix).and_then(|v| v.checked_add(digit)) {
+                Some(v) => cp = v,
+                None => overflow = true,
+            }
+        }
+        pos += 1;
+    }
+    None
 }
 
 /// Strips Roblox `HASH` and `SIGN` chunks from a binary `.rbxm`/`.rbxl` buffer
@@ -3940,4 +5954,402 @@ pub fn new_script_guid() -> String {
     b[8] = (b[8] & 0x3f) | 0x80;
     let h: String = b.iter().map(|x| format!("{x:02X}")).collect();
     format!("{{{}-{}-{}-{}-{}}}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+/// Fallback normalizer for Roblox XML (`.rbxlx` / `.rbxmx`) files whose
+/// struct-typed properties (`<CoordinateFrame>`, `<CFrame>`, `<Vector3>`,
+/// `<Vector2>`, `<Color3>`, `<UDim>`, `<UDim2>`) omit zero/identity fields,
+/// use non-canonical field order, or vary tag casing. `rbx_xml` requires every
+/// component tag in exact order and otherwise fails with e.g.
+/// `Unexpected XML event StartElement(R11, ...)`.
+///
+/// Only runs when `rbx_xml::from_reader_default` fails, skips CDATA and XML
+/// comments verbatim so script source payloads are never altered, and returns
+/// `None` when nothing needed rewriting.
+fn normalize_xml_struct_properties(bytes: &[u8]) -> Option<Vec<u8>> {
+    const CFRAME_FIELDS: &[(&str, &str)] = &[
+        ("X", "0"), ("Y", "0"), ("Z", "0"),
+        ("R00", "1"), ("R01", "0"), ("R02", "0"),
+        ("R10", "0"), ("R11", "1"), ("R12", "0"),
+        ("R20", "0"), ("R21", "0"), ("R22", "1"),
+    ];
+    const VEC3_FIELDS: &[(&str, &str)] = &[("X", "0"), ("Y", "0"), ("Z", "0")];
+    const VEC2_FIELDS: &[(&str, &str)] = &[("X", "0"), ("Y", "0")];
+    const COLOR3_FIELDS: &[(&str, &str)] = &[("R", "0"), ("G", "0"), ("B", "0")];
+    const UDIM_FIELDS: &[(&str, &str)] = &[("S", "0"), ("O", "0")];
+    const UDIM2_FIELDS: &[(&str, &str)] = &[("XS", "0"), ("XO", "0"), ("YS", "0"), ("YO", "0")];
+
+    let text = std::str::from_utf8(bytes).ok()?;
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    let mut changed = false;
+
+    while pos < b.len() {
+        let Some(rel_lt) = text[pos..].find('<') else {
+            out.push_str(&text[pos..]);
+            break;
+        };
+        let lt = pos + rel_lt;
+        out.push_str(&text[pos..lt]);
+        let rest = &text[lt..];
+
+        // Preserve CDATA sections verbatim (e.g. Lua script Source).
+        if rest.starts_with("<![CDATA[") {
+            if let Some(end) = rest.find("]]>") {
+                let next = lt + end + 3;
+                out.push_str(&text[lt..next]);
+                pos = next;
+                continue;
+            }
+            out.push_str(rest);
+            break;
+        }
+        // Preserve XML comments verbatim.
+        if rest.starts_with("<!--") {
+            if let Some(end) = rest.find("-->") {
+                let next = lt + end + 3;
+                out.push_str(&text[lt..next]);
+                pos = next;
+                continue;
+            }
+            out.push_str(rest);
+            break;
+        }
+
+        // Check if this opening tag is one of the struct containers.
+        let Some(rel_gt) = rest.find('>') else {
+            out.push_str(rest);
+            break;
+        };
+        let open_end = lt + rel_gt + 1;
+        let open_tag = &text[lt..open_end];
+        let is_self_closing = open_tag.ends_with("/>");
+        let name_slice = open_tag[1..open_tag.len() - if is_self_closing { 2 } else { 1 }]
+            .split(|c: char| c.is_ascii_whitespace())
+            .next()
+            .unwrap_or("");
+        let spec: Option<(&str, &[(&str, &str)])> = if is_self_closing {
+            None
+        } else {
+            match name_slice {
+                "CoordinateFrame" => Some(("CoordinateFrame", CFRAME_FIELDS)),
+                "CFrame" => Some(("CFrame", CFRAME_FIELDS)),
+                "Vector3" => Some(("Vector3", VEC3_FIELDS)),
+                "Vector2" => Some(("Vector2", VEC2_FIELDS)),
+                "Color3" => Some(("Color3", COLOR3_FIELDS)),
+                "UDim" => Some(("UDim", UDIM_FIELDS)),
+                "UDim2" => Some(("UDim2", UDIM2_FIELDS)),
+                _ => None,
+            }
+        };
+
+        if let Some((tag_name, fields)) = spec {
+            let close_pat = format!("</{tag_name}>");
+            if let Some(rel_close) = text[open_end..].find(&close_pat) {
+                let inner = &text[open_end..open_end + rel_close];
+                let block_end = open_end + rel_close + close_pat.len();
+                if inner.trim_start().starts_with('<') {
+                    if let Some(rewritten) = canonicalize_xml_struct_inner(inner, fields) {
+                        out.push_str(open_tag);
+                        out.push_str(&rewritten);
+                        out.push_str(&close_pat);
+                        pos = block_end;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        out.push_str(open_tag);
+        pos = open_end;
+    }
+
+    changed.then(|| out.into_bytes())
+}
+
+/// Parses child `<Field>value</Field>` tags inside a Roblox XML struct element.
+/// Returns `Some(canonical)` only if the block had at least one recognized
+/// child field and was not already in exact canonical order/casing/completeness.
+fn canonicalize_xml_struct_inner(inner: &str, fields: &[(&str, &str)]) -> Option<String> {
+    let mut values: Vec<Option<&str>> = vec![None; fields.len()];
+    let mut seen_order: Vec<&str> = Vec::with_capacity(fields.len());
+    let mut recognized = 0usize;
+    let mut pos = 0usize;
+    let bytes = inner.as_bytes();
+
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let rest = &inner[pos..];
+        if rest.starts_with("<!--") {
+            let end = rest.find("-->")?;
+            pos += end + 3;
+            continue;
+        }
+        if !rest.starts_with('<') || rest.starts_with("</") {
+            return None;
+        }
+        let gt = rest.find('>')?;
+        let open = &rest[..gt + 1];
+        if open.ends_with("/>") {
+            // Empty self-closing child tag (e.g. `<R10/>`); skip and use default.
+            let name = open[1..open.len() - 2]
+                .split(|c: char| c.is_ascii_whitespace())
+                .next()
+                .unwrap_or("");
+            if fields.iter().any(|(f, _)| f.eq_ignore_ascii_case(name)) {
+                recognized += 1;
+            }
+            pos += gt + 1;
+            continue;
+        }
+        let name = open[1..open.len() - 1]
+            .split(|c: char| c.is_ascii_whitespace())
+            .next()
+            .unwrap_or("");
+        let after_open = pos + gt + 1;
+        let close_pat = format!("</{name}>");
+        let rel_close = inner[after_open..].find(&close_pat)?;
+        let val = inner[after_open..after_open + rel_close].trim();
+        if let Some(idx) = fields.iter().position(|(f, _)| f.eq_ignore_ascii_case(name)) {
+            if !val.is_empty() {
+                values[idx] = Some(val);
+            }
+            seen_order.push(name);
+            recognized += 1;
+        } else {
+            // Unknown subtag inside struct: skip it so rbx_xml does not reject it.
+            seen_order.push(name);
+        }
+        pos = after_open + rel_close + close_pat.len();
+    }
+
+    if recognized == 0 {
+        return None;
+    }
+
+    let already_canonical = seen_order.len() == fields.len()
+        && seen_order
+            .iter()
+            .zip(fields.iter())
+            .all(|(seen, (canon, _))| *seen == *canon)
+        && values.iter().all(|v| v.is_some());
+    if already_canonical {
+        return None;
+    }
+
+    let mut out = String::with_capacity(fields.len() * 14);
+    for (i, (canon, default_val)) in fields.iter().enumerate() {
+        let v = values[i].unwrap_or(default_val);
+        out.push('<');
+        out.push_str(canon);
+        out.push('>');
+        out.push_str(v);
+        out.push_str("</");
+        out.push_str(canon);
+        out.push('>');
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod xml_normalize_tests {
+    use super::*;
+
+    #[test]
+    fn decode_recovers_coordinate_frame_missing_r10() {
+        // Reproduces Place 139010541422978's `Unexpected XML event StartElement(R11, ...)`.
+        let xml = br#"<roblox version="4">
+  <Item class="Part" referent="RBX0">
+    <Properties>
+      <string name="Name">Markas</string>
+      <CoordinateFrame name="CFrame">
+        <X>10</X><Y>20</Y><Z>30</Z>
+        <R00>1</R00><R01>0</R01><R02>0</R02>
+        <R11>1</R11><R12>0</R12>
+        <R20>0</R20><R21>0</R21><R22>1</R22>
+      </CoordinateFrame>
+      <Color3 name="Color">4288914085</Color3>
+    </Properties>
+  </Item>
+</roblox>"#;
+        let dom = Document::decode(xml).expect("fallback normalizer should decode missing R10");
+        let part_ref = dom.root().children()[0];
+        let part = dom.get_by_ref(part_ref).unwrap();
+        assert_eq!(part.name, "Markas");
+        match part.properties.get(&"CFrame".into()) {
+            Some(Variant::CFrame(cf)) => {
+                assert_eq!(cf.position, Vector3::new(10.0, 20.0, 30.0));
+                assert_eq!(cf.orientation.y.x, 0.0);
+                assert_eq!(cf.orientation.y.y, 1.0);
+            }
+            other => panic!("expected CFrame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_recovers_reordered_sparse_cframe_and_preserves_cdata() {
+        let xml = br#"<roblox version="4">
+  <Item class="Part" referent="RBX0">
+    <Properties>
+      <CoordinateFrame name="CFrame">
+        <R11>1</R11><Z>5</Z><X>2</X><Y>3</Y>
+      </CoordinateFrame>
+    </Properties>
+  </Item>
+  <Item class="Script" referent="RBX1">
+    <Properties>
+      <ProtectedString name="Source"><![CDATA[local s = "<CoordinateFrame><R11>99</R11></CoordinateFrame>"]]></ProtectedString>
+    </Properties>
+  </Item>
+</roblox>"#;
+        let dom = Document::decode(xml).expect("should decode reordered sparse CFrame");
+        let part = dom.get_by_ref(dom.root().children()[0]).unwrap();
+        match part.properties.get(&"CFrame".into()) {
+            Some(Variant::CFrame(cf)) => {
+                assert_eq!(cf.position, Vector3::new(2.0, 3.0, 5.0));
+                assert_eq!(cf.orientation.x.x, 1.0);
+                assert_eq!(cf.orientation.y.y, 1.0);
+                assert_eq!(cf.orientation.z.z, 1.0);
+            }
+            other => panic!("expected CFrame, got {other:?}"),
+        }
+        let script = dom.get_by_ref(dom.root().children()[1]).unwrap();
+        match script.properties.get(&"Source".into()) {
+            Some(Variant::String(s)) => {
+                assert_eq!(s, r#"local s = "<CoordinateFrame><R11>99</R11></CoordinateFrame>""#);
+            }
+            other => panic!("expected Script Source string, got {other:?}"),
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod spill_tests {
+    use super::*;
+
+    #[test]
+    fn spill_heavy_blobs_preserves_refs_and_roundtrips() {
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        let big_bin: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+        let big_str = "x".repeat(6000);
+        let small_str = "tiny".to_string();
+        let target = doc.dom.insert(
+            root,
+            InstanceBuilder::new("Part")
+                .with_name("TargetPart")
+                .with_property("Anchored", true)
+                .with_property("Size", Vector3::new(4.0, 2.0, 8.0))
+                .with_property("Color", Color3uint8::new(10, 20, 30))
+                .with_property("CFrame", CFrame::new(Vector3::new(1.0, 2.0, 3.0), CFrame::identity().orientation)),
+        );
+        let mut attrs = rbx_dom_weak::types::Attributes::new();
+        attrs.insert("CustomKey".into(), Variant::Int32(42));
+        let uid = rbx_dom_weak::types::UniqueId::new(7, 12345, 987654321);
+        let caps = rbx_dom_weak::types::SecurityCapabilities::from_bits(0x15);
+        let content_uri = rbx_dom_weak::types::Content::from_uri("rbxassetid://123456");
+        let font = rbx_dom_weak::types::Font {
+            family: "rbxasset://fonts/families/SourceSansPro.json".into(),
+            weight: rbx_dom_weak::types::FontWeight::Bold,
+            style: rbx_dom_weak::types::FontStyle::Italic,
+            cached_face_id: Some("cached".into()),
+        };
+        let inst = doc.dom.insert(
+            root,
+            InstanceBuilder::new("Terrain")
+                .with_name("Terrain")
+                .with_property("SmoothGrid", rbx_dom_weak::types::BinaryString::from(big_bin.clone()))
+                .with_property("Source", big_str.clone())
+                .with_property("Small", small_str.clone())
+                .with_property("PrimaryPart", Variant::Ref(target))
+                .with_property("Attributes", Variant::Attributes(attrs.clone()))
+                .with_property("UniqueId", Variant::UniqueId(uid))
+                .with_property("Capabilities", Variant::SecurityCapabilities(caps))
+                .with_property("MeshContent", Variant::Content(content_uri.clone()))
+                .with_property("FontFace", Variant::Font(font.clone())),
+        );
+        // Also populate >1000 shared parts to verify share_properties() re-sharing on restore.
+        let mut parts = Vec::new();
+        for i in 0..1050 {
+            let p = doc.dom.insert(
+                root,
+                InstanceBuilder::new("Part")
+                    .with_name(format!("P{i}"))
+                    .with_property("Anchored", true)
+                    .with_property("CanCollide", true)
+                    .with_property("CastShadow", true)
+                    .with_property("Transparency", 0.5_f32)
+                    .with_property("UniqueId", Variant::UniqueId(rbx_dom_weak::types::UniqueId::new(i + 100, 99, i as i64 + 1)))
+                    .with_property("CFrame", CFrame::new(Vector3::new(i as f32, 0.0, 0.0), CFrame::identity().orientation)),
+            );
+            parts.push(p);
+        }
+        doc.dom.share_properties();
+
+        let path = std::env::temp_dir().join(format!("rustudio-spill-test-{}.bin", std::process::id()));
+        let spill = doc.spill_heavy_blobs(&path).expect("spill ok");
+        assert!(spill.total_bytes > big_bin.len() + big_str.len());
+        assert!(spill.spilled_props > 3000);
+        assert_eq!(spill.kept_props, 0, "all Variant types should spill cleanly");
+        // All properties cleared in RAM (zero PropMap heap allocations left).
+        assert!(doc.dom.get_by_ref(target).unwrap().properties.is_empty());
+        assert!(doc.dom.get_by_ref(inst).unwrap().properties.is_empty());
+        assert!(doc.dom.get_by_ref(parts[500]).unwrap().properties.is_empty());
+
+        doc.restore_heavy_blobs(spill);
+        assert!(!path.exists(), "spill file should be cleaned up on drop");
+        match doc.dom.get_by_ref(inst).unwrap().properties.get(&ustr("SmoothGrid")) {
+            Some(Variant::BinaryString(b)) => assert_eq!(AsRef::<[u8]>::as_ref(b), big_bin.as_slice()),
+            other => panic!("unexpected restored SmoothGrid: {other:?}"),
+        }
+        assert_eq!(
+            doc.dom.get_by_ref(inst).unwrap().properties.get(&ustr("Source")),
+            Some(&Variant::String(big_str))
+        );
+        assert_eq!(
+            doc.dom.get_by_ref(inst).unwrap().properties.get(&ustr("Small")),
+            Some(&Variant::String(small_str))
+        );
+        assert_eq!(
+            doc.dom.get_by_ref(inst).unwrap().properties.get(&ustr("PrimaryPart")),
+            Some(&Variant::Ref(target))
+        );
+        assert_eq!(
+            doc.dom.get_by_ref(inst).unwrap().properties.get(&ustr("Attributes")),
+            Some(&Variant::Attributes(attrs))
+        );
+        assert_eq!(
+            doc.dom.get_by_ref(inst).unwrap().properties.get(&ustr("UniqueId")),
+            Some(&Variant::UniqueId(uid))
+        );
+        assert_eq!(
+            doc.dom.get_by_ref(inst).unwrap().properties.get(&ustr("Capabilities")),
+            Some(&Variant::SecurityCapabilities(caps))
+        );
+        assert_eq!(
+            doc.dom.get_by_ref(inst).unwrap().properties.get(&ustr("MeshContent")),
+            Some(&Variant::Content(content_uri))
+        );
+        assert_eq!(
+            doc.dom.get_by_ref(inst).unwrap().properties.get(&ustr("FontFace")),
+            Some(&Variant::Font(font))
+        );
+        assert_eq!(
+            doc.dom.get_by_ref(target).unwrap().properties.get(&ustr("Size")),
+            Some(&Variant::Vector3(Vector3::new(4.0, 2.0, 8.0)))
+        );
+        assert_eq!(
+            doc.dom.get_by_ref(parts[500]).unwrap().properties.get(&ustr("Transparency")),
+            Some(&Variant::Float32(0.5))
+        );
+        assert!(doc.dom.get_by_ref(parts[500]).unwrap().properties.is_shared());
+    }
 }

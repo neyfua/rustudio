@@ -446,24 +446,22 @@ fn fs_dof_fixup_coc(in: PostOut) -> @location(0) vec4<f32> {
     let t = 1.0 / dims;
     let center = textureSampleLevel(tex0, samp_lin, uv_clamp(in.uv, dims), 0.0);
     let threshold = textureSampleLevel(tex1, samp_lin, uv_clamp(in.uv, dims), 0.0).r * 1.05;
-    let offsets = array<vec2<f32>, 4>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 1.0, -1.0),
-        vec2<f32>(-1.0,  1.0),
-        vec2<f32>( 1.0,  1.0),
-    );
     var sum = center.rgb;
     var count = 1.0;
-    for (var i = 0; i < 4; i++) {
-        let uv = uv_clamp(in.uv + offsets[i] * t, dims);
-        let col = textureSampleLevel(tex0, samp_lin, uv, 0.0).rgb;
-        let mask = textureSampleLevel(tex1, samp_lin, uv, 0.0).r;
-        // Preserve exact Studio FixUpCoCFS register flow (index 1 tests col.r).
-        if (select(mask, col.r, i == 1) <= threshold) {
-            sum += col;
-            count += 1.0;
-        }
-    }
+    // Unrolled to avoid naga GLSL ES 3.00 `vec2[4]` array precision error (Mali S0032).
+    // Preserve exact Studio FixUpCoCFS register flow (index 1 tests col.r).
+    let uv0 = uv_clamp(in.uv + vec2<f32>(-1.0, -1.0) * t, dims);
+    let col0 = textureSampleLevel(tex0, samp_lin, uv0, 0.0).rgb;
+    if (textureSampleLevel(tex1, samp_lin, uv0, 0.0).r <= threshold) { sum += col0; count += 1.0; }
+    let uv1 = uv_clamp(in.uv + vec2<f32>(1.0, -1.0) * t, dims);
+    let col1 = textureSampleLevel(tex0, samp_lin, uv1, 0.0).rgb;
+    if (col1.r <= threshold) { sum += col1; count += 1.0; }
+    let uv2 = uv_clamp(in.uv + vec2<f32>(-1.0, 1.0) * t, dims);
+    let col2 = textureSampleLevel(tex0, samp_lin, uv2, 0.0).rgb;
+    if (textureSampleLevel(tex1, samp_lin, uv2, 0.0).r <= threshold) { sum += col2; count += 1.0; }
+    let uv3 = uv_clamp(in.uv + vec2<f32>(1.0, 1.0) * t, dims);
+    let col3 = textureSampleLevel(tex0, samp_lin, uv3, 0.0).rgb;
+    if (textureSampleLevel(tex1, samp_lin, uv3, 0.0).r <= threshold) { sum += col3; count += 1.0; }
     return vec4<f32>(sum / count, center.a);
 }
 

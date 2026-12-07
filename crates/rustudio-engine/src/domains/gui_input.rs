@@ -787,6 +787,62 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    // prompts_in_reach(prompts, workspace, origin): step_prompts' first
+    // test of each tracked ProximityPrompt, in the table's order, as a flat
+    // list (prompt, order, position): Enabled, under `workspace`, and its
+    // position (its BasePart's Position, Attachment's WorldPosition or
+    // Model's pivot) within MaxActivationDistance of `origin`. Each member
+    // is read through the instance __index path, as the Lua test it
+    // replaces read them, without a Lua call per member (a lobby's prompts
+    // were most of the GUI input step).
+    g.set(
+        "prompts_in_reach",
+        lua.create_function(|lua, (set, ws, origin): (Table, Value, LVector3)| {
+            let ws = opt_inst(&ws);
+            let out = lua.create_table()?;
+            for pair in set.pairs::<Value, Value>() {
+                let (k, order) = pair?;
+                let Some(p) = opt_inst(&k) else { continue };
+                if matches!(index_entry(lua, p, "Enabled", -1)?, Value::Nil | Value::Boolean(false)) {
+                    continue;
+                }
+                let holder = {
+                    let w = world(lua)?;
+                    let d = w.d();
+                    if !ws.is_some_and(|o| d.is_ancestor(o, p)) {
+                        continue;
+                    }
+                    d.dom
+                        .get_by_ref(p)
+                        .map(|i| i.parent())
+                        .filter(|a| a.is_some())
+                        .and_then(|a| d.class_of(a).map(|c| (a, c)))
+                };
+                let pos = match holder {
+                    Some((a, c)) if rustudio_core::doc::is_a(&c, "BasePart") => {
+                        v3_opt(&index_entry(lua, a, "Position", -1)?).map(|v| v.0)
+                    }
+                    Some((a, c)) if rustudio_core::doc::is_a(&c, "Attachment") => {
+                        v3_opt(&index_entry(lua, a, "WorldPosition", -1)?).map(|v| v.0)
+                    }
+                    Some((a, c)) if rustudio_core::doc::is_a(&c, "Model") => Some(model_pivot(&*world(lua)?, a).pos),
+                    _ => None,
+                };
+                let Some(pos) = pos else { continue };
+                let reach = match index_entry(lua, p, "MaxActivationDistance", -1)? {
+                    Value::Number(n) => n,
+                    Value::Integer(n) => n as f64,
+                    v => return Err(rt_err(format!("attempt to compare number <= {}", crate::cmeta::type_name(&v)))),
+                };
+                if ((pos - origin.0).length() as f64) <= reach {
+                    out.raw_push(k)?;
+                    out.raw_push(order)?;
+                    out.raw_push(LVector3(pos).into_value())?;
+                }
+            }
+            Ok(out)
+        })?,
+    )?;
     // local_player(): Players.LocalPlayer, read here (step_tools asks every
     // frame; svc("Players").LocalPlayer under pcall was 1 ms of each frame in
     // a large place). The Players in the tree, not a destroyed copy
@@ -1105,119 +1161,42 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 1 => "input_prune",
                 2 => "input_styles",
                 3 => "input_styles_rules",
-                4 => "input_styles_index",
-                5 => "input_styles_match",
                 6 => "input_styles_apply",
-                7 => "input_styles_recheck",
                 8 => "input_styles_write",
                 9 => "input_styles_restore",
                 10 => "input_styles_pseudo",
                 11 => "input_styles_links",
+                12 => "input_fx",
+                13 => "input_inspect",
+                14 => "input_tracking",
+                15 => "input_topbar",
+                16 => "input_focus",
+                17 => "input_tools",
+                18 => "input_pages",
+                19 => "input_drags",
+                20 => "input_adorns",
+                21 => "input_mouse",
+                22 => "input_prompts",
+                23 => "input_ui_buttons",
+                24 => "input_refresh",
                 _ => return Err(rt_err("unknown GUI step phase")),
             };
             let _scope = rustudio_core::bench::scope(name);
             step.call::<()>(args)
         })?,
     )?;
-    // Fast native style target walk under a StyleLink root: returns only
-    // styleable UI nodes (GuiBase2d / UIBase), skipping CorePackages and script
-    // module subtrees (CoreGui.RobloxGui.Modules has thousands of ModuleScripts).
+    // Native StyleSheet selector matching, kept per StyleLink across
+    // restyles (`style_match::LinkMatch`): `style_match_new()` makes a
+    // link's state, `style_match_update` matches again only the subtrees
+    // that changed and returns only the nodes whose rules changed.
+    g.set("style_match_new", lua.create_function(|lua, ()| style_match::new_link_match(lua))?)?;
     g.set(
-        "style_targets",
-        lua.create_function(|lua, root: Value| {
-            let Some(root_r) = opt_inst(&root) else {
-                return lua.create_table();
-            };
-            let _scope = rustudio_core::bench::scope("input_style_targets");
-            let found = {
-                let w = world(lua)?;
-                let d = w.d();
-                let mut out = Vec::new();
-                let mut stack = vec![root_r];
-                while let Some(r) = stack.pop() {
-                    let Some(inst) = d.dom.get_by_ref(r) else { continue };
-                    let cls = inst.class.as_str();
-                    if matches!(cls, "CorePackages" | "ModuleScript" | "LocalScript" | "Script" | "LocalizationTable") {
-                        continue;
-                    }
-                    if rustudio_core::doc::is_a(cls, "GuiBase2d") || rustudio_core::doc::is_a(cls, "UIBase") {
-                        out.push(r);
-                    }
-                    for &child in inst.children().iter().rev() {
-                        stack.push(child);
-                    }
-                }
-                out
-            };
-            let t = lua.create_table_with_capacity(found.len(), 0)?;
-            for (i, r) in found.into_iter().enumerate() {
-                t.raw_set(i + 1, inst_value(lua, r)?)?;
-            }
-            Ok(t)
-        })?,
-    )?;
-    // style_targets plus each node's ClassName, Name and tag set, read in one
-    // native pass (the restyle index otherwise makes three Lua→Rust calls a
-    // node, which dominates restyling CoreGui).
-    g.set(
-        "style_index",
-        lua.create_function(|lua, root: Value| {
-            let Some(root_r) = opt_inst(&root) else {
-                return Ok((lua.create_table()?, lua.create_table()?, lua.create_table()?, lua.create_table()?));
-            };
-            let _scope = rustudio_core::bench::scope("input_style_index");
-            let found: Vec<(Ref, String, String, Vec<String>)> = {
-                let w = world(lua)?;
-                let d = w.d();
-                let mut out = Vec::new();
-                let mut stack = vec![root_r];
-                while let Some(r) = stack.pop() {
-                    let Some(inst) = d.dom.get_by_ref(r) else { continue };
-                    let cls = inst.class.as_str();
-                    if matches!(cls, "CorePackages" | "ModuleScript" | "LocalScript" | "Script" | "LocalizationTable") {
-                        continue;
-                    }
-                    if rustudio_core::doc::is_a(cls, "GuiBase2d") || rustudio_core::doc::is_a(cls, "UIBase") {
-                        let tags = match inst.properties.get(&rbx_dom_weak::ustr("Tags")) {
-                            Some(Variant::Tags(t)) => t.iter().map(|s| s.to_string()).collect(),
-                            Some(Variant::BinaryString(b)) => rbx_dom_weak::types::Tags::decode(b.as_ref())
-                                .map(|t| t.iter().map(|s| s.to_string()).collect())
-                                .unwrap_or_default(),
-                            _ => Vec::new(),
-                        };
-                        out.push((r, cls.to_string(), inst.name.to_string(), tags));
-                    }
-                    for &child in inst.children().iter().rev() {
-                        stack.push(child);
-                    }
-                }
-                out
-            };
-            let nodes = lua.create_table_with_capacity(found.len(), 0)?;
-            let classes = lua.create_table_with_capacity(found.len(), 0)?;
-            let names = lua.create_table_with_capacity(found.len(), 0)?;
-            let tag_sets = lua.create_table_with_capacity(found.len(), 0)?;
-            for (i, (r, cls, name, tags)) in found.into_iter().enumerate() {
-                nodes.raw_set(i + 1, inst_value(lua, r)?)?;
-                classes.raw_set(i + 1, cls)?;
-                names.raw_set(i + 1, name)?;
-                let set = lua.create_table_with_capacity(0, tags.len())?;
-                for t in tags {
-                    set.raw_set(t, true)?;
-                }
-                tag_sets.raw_set(i + 1, set)?;
-            }
-            Ok((nodes, classes, names, tag_sets))
-        })?,
-    )?;
-    // Native StyleSheet selector matcher: walks the root once in Rust and
-    // returns only matched Instances for rules that apply properties or
-    // create pseudo-children.
-    g.set(
-        "style_match_root",
-        lua.create_function(|lua, (root, rules, focused): (Value, Table, Vec<Value>)| {
-            style_match::match_root(lua, root, rules, focused)
-        })?,
+        "style_match_update",
+        lua.create_function(
+            |lua, (state, root, rules, focused, tops): (mlua::AnyUserData, Value, Table, Vec<Value>, Value)| {
+                style_match::match_update(lua, state, root, rules, focused, tops)
+            },
+        )?,
     )?;
     // The StyleLinks that apply this restyle, as `{ link, sheet, root, covered }`:
     // a link with a StyleSheet, a Parent and in the DataModel. `covered` when
@@ -1277,28 +1256,45 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(out)
         })?,
     )?;
-    // Property-write tracking for the StyleSheet apply loop: returns
-    // `(all, dirty_table)` of instances written since the last restyle, so
-    // untouched styled nodes skip `inst[k]` reads.
+    // Property writes since the last call (or the last style_props_discard),
+    // of the properties StyleRules set (`style_prop_names`): `(all, insts,
+    // props)`, one pair per instance and property; `all` when the journal
+    // lost track (the restyle then reads every styled property). step_styles
+    // calls it every pass, so a script's write to a styled property (an
+    // override, or a reset to the class default that hands it back to the
+    // sheet) is seen the frame it happens without reading the properties.
+    let style_names: std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashSet<rbx_dom_weak::Ustr>>> = Default::default();
+    let names = style_names.clone();
     g.set(
-        "style_dirty_props",
-        lua.create_function(|lua, ()| {
-            let mut dirty_refs: rustc_hash::FxHashSet<Ref> = Default::default();
+        "style_prop_names",
+        lua.create_function(move |_, list: Vec<String>| {
+            *names.borrow_mut() = list.iter().map(|s| rbx_dom_weak::ustr(s)).collect();
+            Ok(())
+        })?,
+    )?;
+    g.set(
+        "style_written",
+        lua.create_function(move |lua, ()| {
+            let names = style_names.borrow();
+            let mut seen: rustc_hash::FxHashSet<(Ref, rbx_dom_weak::Ustr)> = Default::default();
+            let mut pairs = Vec::new();
             let ok = {
                 let mut w = world(lua)?;
-                w.dm().visit_marks_for(rustudio_core::doc::Reader::StyleProps, |mark| match *mark {
-                    rustudio_core::doc::Mark::Prop(r, _) | rustudio_core::doc::Mark::Tree(r) => {
-                        dirty_refs.insert(r);
+                w.dm().visit_marks_for(rustudio_core::doc::Reader::StyleProps, |mark| {
+                    if let rustudio_core::doc::Mark::Prop(r, name) = *mark {
+                        if names.contains(&name) && seen.insert((r, name)) {
+                            pairs.push((r, name));
+                        }
                     }
                 })
             };
-            let tbl = lua.create_table_with_capacity(0, dirty_refs.len())?;
-            if ok {
-                for r in dirty_refs {
-                    tbl.raw_set(inst_value(lua, r)?, true)?;
-                }
+            let insts = lua.create_table_with_capacity(pairs.len(), 0)?;
+            let props = lua.create_table_with_capacity(pairs.len(), 0)?;
+            for (i, (r, name)) in pairs.into_iter().enumerate() {
+                insts.raw_set(i + 1, inst_value(lua, r)?)?;
+                props.raw_set(i + 1, name.as_str())?;
             }
-            Ok((!ok, tbl))
+            Ok((!ok, insts, props))
         })?,
     )?;
     g.set(
@@ -1334,8 +1330,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     let watch = std::rc::Rc::new(std::cell::RefCell::new(StyleWatch::default()));
     let reader = watch.clone();
     let read_roots = |roots: Vec<Value>| roots.iter().filter_map(opt_inst).collect::<rustc_hash::FxHashSet<_>>();
-    // Returns (any_changed, sheets_changed, dirty): `dirty` is a set of the
-    // tree roots whose matches may have changed, or `true` for all.
+    // Returns (any_changed, sheets_changed, dirty): `dirty` maps each tree
+    // root whose matches may have changed to the instances under it whose
+    // subtrees changed (built, moved, destroyed, renamed, retagged), or is
+    // `true` for all. Instances added under a watched root become members
+    // here, so a later move or Destroy finds the root they were under.
     g.set(
         "style_watch_changed",
         lua.create_function(move |lua, ()| {
@@ -1343,7 +1342,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let (any_changed, sheets_changed, dirty) = {
                 let mut w = world(lua)?;
                 let d = w.dm();
-                let watch = reader.borrow();
+                let mut watch = reader.borrow_mut();
                 if watch.document != d.id {
                     return Ok((true, true, Value::Boolean(true)));
                 }
@@ -1353,7 +1352,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 };
                 let mut any_changed = false;
                 let mut sheets_changed = false;
-                let mut dirty: rustc_hash::FxHashSet<Ref> = Default::default();
+                let mut dirty: rustc_hash::FxHashMap<Ref, Vec<Ref>> = Default::default();
+                let mut joined: Vec<(Ref, Ref)> = Vec::new();
                 // The tree roots at or above an instance, worked out once per
                 // instance: a React commit marks hundreds of siblings under
                 // the same parents.
@@ -1422,24 +1422,48 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     // invalidates the old root's match_cache too.
                     if live {
                         let roots = roots_above(r);
-                        if !roots.is_empty() {
+                        if let Some(&near) = roots.last() {
                             any_changed = true;
-                            dirty.extend(roots.iter().copied());
+                            for &root in roots.iter() {
+                                dirty.entry(root).or_default().push(r);
+                            }
+                            if matches!(mark, rustudio_core::doc::Mark::Tree(_)) {
+                                joined.push((r, near));
+                            }
                         }
                     }
                     if let Some(near) = member {
                         let roots = roots_above(near);
                         if !roots.is_empty() {
                             any_changed = true;
-                            dirty.extend(roots.iter().copied());
+                            for &root in roots.iter() {
+                                dirty.entry(root).or_default().push(r);
+                            }
                         }
+                    }
+                }
+                // (each joined subtree's members → the nearest root above
+                // them, as style_watch_reset records them)
+                let mut stack: Vec<(Ref, Ref)> = Vec::new();
+                for (r, near) in joined {
+                    stack.push((r, near));
+                    while let Some((x, near)) = stack.pop() {
+                        let Some(inst) = d.dom.get_by_ref(x) else { continue };
+                        if style_match::skip_non_ui_class(inst.class.as_str()) {
+                            continue;
+                        }
+                        if watch.tree_members.insert(x, near) == Some(near) && x != r {
+                            continue;
+                        }
+                        let carry = if watch.tree_roots.contains(&x) { x } else { near };
+                        stack.extend(inst.children().iter().map(|&c| (c, carry)));
                     }
                 }
                 (any_changed, sheets_changed, dirty)
             };
             let t = lua.create_table_with_capacity(0, dirty.len())?;
-            for r in dirty {
-                t.raw_set(inst_value(lua, r)?, true)?;
+            for (root, tops) in dirty {
+                t.raw_set(inst_value(lua, root)?, lua.create_sequence_from(tops.into_iter().map(|r| inst_value(lua, r)).collect::<mlua::Result<Vec<_>>>()?)?)?;
             }
             Ok((any_changed, sheets_changed, Value::Table(t)))
         })?,
@@ -1860,7 +1884,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             xs.extend(it.map(|v| export(&v, 0)));
             let mut w = world(lua)?;
             if w.side == Side::Client {
-                w.outbox.push(RemoteMsg { inst: r, kind: RemoteKind::Event, args: xs });
+                w.outbox.push(RemoteMsg { inst: r, target: None, kind: RemoteKind::Event, args: xs });
             }
             Ok(())
         })?,
@@ -2068,6 +2092,25 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         }
     }
     Ok(())
+}
+
+/// StyleSheets applied again after all of a client frame's scripts ran
+/// (its RenderStepped too), just before the frame is drawn: what scripts
+/// made or changed this frame draws styled from its first frame. Styled at
+/// the domain step only, a React list's new rows drew one frame in their
+/// class defaults (a light grey flash on a dark menu). Incremental: costs
+/// next to nothing when nothing styled changed.
+pub fn restyle(lua: &Lua) {
+    if !world(lua).is_ok_and(|w| w.side == Side::Client) {
+        return;
+    }
+    let Ok(m) = module(lua) else { return };
+    let Ok(f) = m.get::<Function>("restyle") else { return };
+    if let Err(e) = f.call::<()>(()) {
+        if let Ok(mut w) = world(lua) {
+            w.output.push((rustudio_core::log::Level::Error, format!("gui_input restyle: {}", error_message(&e))));
+        }
+    }
 }
 
 thread_local! {

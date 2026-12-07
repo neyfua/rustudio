@@ -55,7 +55,7 @@ and GUIs, without Wine.
 Download the latest build from the
 [releases page](https://github.com/rustudio-org/rustudio/releases):
 
-- **Linux (x86_64):** extract the archive and run `./install.sh`. It installs
+- **Linux (x86_64 & ARM64):** extract the archive for your architecture and run `./install.sh`. It installs
   into `~/.local` and adds rustudio to your app launcher. Run it again from a
   newer archive to upgrade; `./install.sh --uninstall` removes it.
 - **Windows (x64):** extract the ZIP and double-click `install.cmd` (no admin
@@ -64,6 +64,8 @@ Download the latest build from the
 - **macOS 11+ (Apple Silicon and Intel):** unzip, move `rustudio.app` to
   Applications, and the first time right-click it > **Open** (it isn't
   notarized).
+- **iOS / iPadOS (16+):** download the unsigned `.ipa` and sideload it with
+  AltStore, SideStore, or Sideloadly.
 - **Web (desktop & mobile browsers):** try it at
   [web.rustudio.org](https://web.rustudio.org), or download `rustudio-web.tar.gz`
   and run `./start.sh` to self-host ([docs/WEB.md](docs/WEB.md)).
@@ -109,13 +111,14 @@ export RUSTUDIO_STUDIO_DIR=~/.var/app/org.vinegarhq.Vinegar/data/vinegar/version
 | Platform | Status |
 |---|---|
 | Linux x86_64 (Wayland or X11) | Supported |
-| Linux ARM64 | Should build; untested |
+| Linux ARM64 (Wayland or X11) | Supported (CI-built & packaged) |
 | macOS 11+ (Apple Silicon and Intel) | Builds and runs (tested on Apple Silicon) |
+| iOS / iPadOS 16+ | Sideloadable `.ipa` (CI-built) |
 | Windows x86_64 (MSVC) | Builds and runs (tested on Windows 11) |
 | Web (WASM — WebGPU / WebGL2) | Supported ([web.rustudio.org](https://web.rustudio.org) & self-hosted; desktop + mobile browsers) |
 | Android | Recommended fork: [GoyDevv/Rustudio-Android](https://github.com/GoyDevv/Rustudio-Android) |
 
-CI builds and tests on Linux, Windows, macOS (ARM and Intel), and Web (`wasm32`).
+CI builds and tests on Linux (x86_64 and ARM64), Windows, macOS (ARM and Intel), iOS, and Web (`wasm32`).
 
 - **Windows:** data and caches live in `%LOCALAPPDATA%\rustudio`, settings
   in `%APPDATA%\rustudio`. Video playback is off, and native crashes don't

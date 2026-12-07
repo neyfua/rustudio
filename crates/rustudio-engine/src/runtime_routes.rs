@@ -20,7 +20,17 @@
 use super::*;
 use rustc_hash::FxHashMap;
 use std::cell::{Cell, RefCell};
-use std::sync::LazyLock;
+use std::rc::Rc;
+use std::sync::{LazyLock, Mutex, OnceLock};
+
+/// Process-global interner for `sim_access::Deny` entries (replaces per-thread
+/// `Box::leak` so repeated thread creation never leaks memory).
+fn intern_deny(d: super::sim_access::Deny) -> &'static super::sim_access::Deny {
+    static TABLE: OnceLock<Mutex<FxHashMap<(&'static str, &'static str), &'static super::sim_access::Deny>>> =
+        OnceLock::new();
+    let mut map = TABLE.get_or_init(|| Mutex::new(FxHashMap::default())).lock().unwrap();
+    *map.entry((d.class, d.member)).or_insert_with(|| Box::leak(Box::new(d)))
+}
 
 // ------------------------------------------------------------- atoms
 
@@ -114,6 +124,9 @@ pub(super) enum Special {
 pub(super) struct PropInfo {
     pub canon: rbx_dom_weak::Ustr,
     pub enum_name: Option<&'static str>,
+    /// `prop_hidden_from_scripts` for the instance's own class (a reflection
+    /// lookup by name, once per route instead of on every read).
+    pub hidden: bool,
 }
 
 /// Who answers a method call (`call_method`): the core runtime, the
@@ -179,6 +192,13 @@ pub(super) struct Route {
     /// The member writes Parent, runtime_ext doesn't take it and no gate
     /// applies (claiming domains are still asked first).
     pub plain_parent_write: bool,
+    /// Inside a simulation callback (sim_access.rs): a write of this
+    /// property, or a call of this method, is refused (Some: the member as
+    /// the message names it).
+    /// (A reference: Route is copied on every member access, so it stays
+    /// small.)
+    pub sim_write: Option<&'static super::sim_access::Deny>,
+    pub sim_call: Option<&'static super::sim_access::Deny>,
 }
 
 fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
@@ -187,6 +207,7 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
     // has IsA, FindFirstChild, … [Roblox docs: Instance].
     let known = rustudio_core::doc::db().classes.contains_key(class.as_str())
         || rustudio_core::api::get().is_some_and(|a| a.classes.contains_key(class.as_str()));
+    let hidden = prop_hidden_from_scripts(class.as_str(), key);
     let class = if known { class } else { ustr("Instance") };
     let c = class.as_str();
     let special = match key {
@@ -215,6 +236,7 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
             DataType::Enum(e) => Some(ustr(e).as_str()),
             _ => None,
         },
+        hidden,
     });
     let set = prop_desc(c, key).map(|(canon, dt, read_only)| SetInfo {
         canon: ustr(canon),
@@ -251,6 +273,17 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
         Disp::Method(m, _) => m,
         _ => key,
     };
+    let sim_write = match special {
+        Special::Name => super::sim_access::deny_write(c, "Name"),
+        Special::Parent => super::sim_access::deny_write(c, "Parent"),
+        _ => super::sim_access::deny_write(c, key),
+    }
+    .map(intern_deny);
+    let sim_call = match d {
+        Disp::Method(m, _) | Disp::LuaMethod(m, _) => super::sim_access::deny_call(c, m),
+        _ => None,
+    }
+    .map(intern_deny);
     Route {
         special,
         disp: d,
@@ -286,6 +319,8 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
             && !capitalized(key).is_some_and(|k| real_member(c, &k)),
         quiet: quiet && !restricted,
         plain_parent_write: special == Special::Parent && !ni_ext && !restricted,
+        sim_write,
+        sim_call,
     }
 }
 
@@ -301,10 +336,13 @@ pub(super) fn method_route(class: rbx_dom_weak::Ustr, name: &str) -> MethodRoute
 
 const ROUTE_SLOTS: usize = 64;
 
+// (Routes are shared, one per class and member: a Route is a few hundred
+// bytes, and copying it out of each cache level was a measurable part of
+// every property read.)
 thread_local! {
-    static RECENT: [Cell<Option<(usize, i32, Route)>>; ROUTE_SLOTS] = const { [const { Cell::new(None) }; ROUTE_SLOTS] };
-    static BY_ATOM: RefCell<FxHashMap<(usize, i32), Route>> = RefCell::new(FxHashMap::default());
-    static BY_NAME: RefCell<FxHashMap<usize, FxHashMap<Box<str>, Route>>> = RefCell::new(FxHashMap::default());
+    static RECENT: [Cell<Option<(usize, i32, Rc<Route>)>>; ROUTE_SLOTS] = const { [const { Cell::new(None) }; ROUTE_SLOTS] };
+    static BY_ATOM: RefCell<FxHashMap<(usize, i32), Rc<Route>>> = RefCell::new(FxHashMap::default());
+    static BY_NAME: RefCell<FxHashMap<usize, FxHashMap<Box<str>, Rc<Route>>>> = RefCell::new(FxHashMap::default());
     static ISA: RefCell<FxHashMap<(usize, i32), bool>> = RefCell::new(FxHashMap::default());
     static LAST_ISA: Cell<Option<(rbx_dom_weak::Ustr, i32, bool)>> = const { Cell::new(None) };
     static TRAVERSAL_ROUTES: RefCell<FxHashMap<rbx_dom_weak::Ustr, TraversalRoutes>> =
@@ -337,6 +375,7 @@ pub(super) fn is_a(class: rbx_dom_weak::Ustr, base: &str, base_atom: i32) -> boo
 struct TraversalRoutes {
     is_a: bool,
     get_children: bool,
+    find_first_child: bool,
 }
 
 /// Cache the two core route decisions together. Recursive walks ask both
@@ -359,7 +398,7 @@ fn traversal_routes(class: rbx_dom_weak::Ustr) -> TraversalRoutes {
                         && !rt.restricted
                         && !rt.overridable
                 };
-                TraversalRoutes { is_a: core("IsA"), get_children: core("GetChildren") }
+                TraversalRoutes { is_a: core("IsA"), get_children: core("GetChildren"), find_first_child: core("FindFirstChild") }
             })
         });
         last.set(Some((class, flags)));
@@ -367,9 +406,15 @@ fn traversal_routes(class: rbx_dom_weak::Ustr) -> TraversalRoutes {
     })
 }
 
+/// Whether `class`'s FindFirstChild is the core one (no domain, override
+/// or gate): what the Lua WaitForChild's first lookup reaches.
+pub(super) fn find_first_child_core(class: rbx_dom_weak::Ustr) -> bool {
+    traversal_routes(class).find_first_child
+}
+
 /// The route for `class.key`; `atom` is the key's Luau atom (or negative:
 /// none, looked up by its text).
-pub(super) fn route(class: rbx_dom_weak::Ustr, key: &str, atom: i32) -> Route {
+pub(super) fn route(class: rbx_dom_weak::Ustr, key: &str, atom: i32) -> Rc<Route> {
     let cid = class.as_str().as_ptr() as usize;
     if atom >= 0 {
         // A direct-mapped cache in front of the map: a script's loop reads
@@ -377,28 +422,33 @@ pub(super) fn route(class: rbx_dom_weak::Ustr, key: &str, atom: i32) -> Route {
         // Transform of Bone and Motor6D), each lookup otherwise a RefCell
         // borrow and a hash probe.
         let slot = ((cid >> 4) ^ (atom as usize).wrapping_mul(0x9E37)) & (ROUTE_SLOTS - 1);
-        if let Some(r) = RECENT.with(|c| match c[slot].get() {
-            Some((k, a, r)) if k == cid && a == atom => Some(r),
-            _ => None,
+        if let Some(r) = RECENT.with(|c| {
+            let e = c[slot].take();
+            let hit = match &e {
+                Some((k, a, r)) if *k == cid && *a == atom => Some(r.clone()),
+                _ => None,
+            };
+            c[slot].set(e);
+            hit
         }) {
             return r;
         }
-        let r = match BY_ATOM.with(|m| m.borrow().get(&(cid, atom)).copied()) {
+        let r = match BY_ATOM.with(|m| m.borrow().get(&(cid, atom)).cloned()) {
             Some(r) => r,
             None => {
-                let r = compute(class, key);
-                BY_ATOM.with(|m| m.borrow_mut().insert((cid, atom), r));
+                let r = Rc::new(compute(class, key));
+                BY_ATOM.with(|m| m.borrow_mut().insert((cid, atom), r.clone()));
                 r
             }
         };
-        RECENT.with(|c| c[slot].set(Some((cid, atom, r))));
+        RECENT.with(|c| c[slot].set(Some((cid, atom, r.clone()))));
         return r;
     }
-    if let Some(r) = BY_NAME.with(|m| m.borrow().get(&cid).and_then(|t| t.get(key).copied())) {
+    if let Some(r) = BY_NAME.with(|m| m.borrow().get(&cid).and_then(|t| t.get(key).cloned())) {
         return r;
     }
-    let r = compute(class, key);
-    BY_NAME.with(|m| m.borrow_mut().entry(cid).or_default().insert(key.into(), r));
+    let r = Rc::new(compute(class, key));
+    BY_NAME.with(|m| m.borrow_mut().entry(cid).or_default().insert(key.into(), r.clone()));
     r
 }
 
@@ -858,6 +908,13 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                 let val = match ffi::lua_type(l, 3) {
                     ffi::LUA_TNUMBER => Some(FastVal::Num(ffi::lua_tonumber(l, 3))),
                     ffi::LUA_TBOOLEAN => Some(FastVal::Bool(ffi::lua_toboolean(l, 3) != 0)),
+                    // (the string stays on the stack for the whole write;
+                    // Name is newindex_routed's own)
+                    ffi::LUA_TSTRING if key != "Name" => {
+                        let mut len = 0usize;
+                        let p = ffi::lua_tolstring(l, 3, &mut len);
+                        Some(FastVal::Str(std::slice::from_raw_parts(p as *const u8, len)))
+                    }
                     ffi::LUA_TVECTOR => {
                         let v = ffi::lua_tovector(l, 3);
                         Some(FastVal::Vec3(glam::Vec3::new(*v, *v.add(1), *v.add(2))))
@@ -926,6 +983,49 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                 }
             }
         })
+    }
+}
+
+/// The member write and method call fast paths, turned off while
+/// simulation callbacks run (`Runtime::sim_binds`) so every write and call
+/// takes the full path, which checks simulation access (sim_access.rs).
+/// Switching them off and on is a few upvalue writes per call of
+/// `sim_binds`; the fast paths themselves never test for it, so classic
+/// places pay nothing (a test of the flag in them cost ~4 % of a
+/// write-and-call loop).
+pub(super) struct FastPaths {
+    newindex: Value,
+    namecall: Value,
+}
+
+impl FastPaths {
+    /// Upvalue of the `__newindex` trampoline holding its `Fast`
+    /// (cmeta::set_fast) and of `__namecall` holding its `FastCall`
+    /// (cmeta::set_fast_call).
+    const NEWINDEX_SLOT: std::ffi::c_int = 6;
+    const NAMECALL_SLOT: std::ffi::c_int = 3;
+
+    pub(super) fn off(lua: &Lua) -> Option<FastPaths> {
+        let ni: Function = lua.named_registry_value("rs_inst_newindex").ok()?;
+        let nc: Function = lua.named_registry_value("rs_inst_namecall").ok()?;
+        let newindex = crate::cmeta::swap_upvalue(lua, &ni, Self::NEWINDEX_SLOT, Value::Nil).ok()?;
+        let namecall = match crate::cmeta::swap_upvalue(lua, &nc, Self::NAMECALL_SLOT, Value::Nil) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = crate::cmeta::swap_upvalue(lua, &ni, Self::NEWINDEX_SLOT, newindex);
+                return None;
+            }
+        };
+        Some(FastPaths { newindex, namecall })
+    }
+
+    pub(super) fn on(self, lua: &Lua) {
+        if let Ok(ni) = lua.named_registry_value::<Function>("rs_inst_newindex") {
+            let _ = crate::cmeta::swap_upvalue(lua, &ni, Self::NEWINDEX_SLOT, self.newindex);
+        }
+        if let Ok(nc) = lua.named_registry_value::<Function>("rs_inst_namecall") {
+            let _ = crate::cmeta::swap_upvalue(lua, &nc, Self::NAMECALL_SLOT, self.namecall);
+        }
     }
 }
 

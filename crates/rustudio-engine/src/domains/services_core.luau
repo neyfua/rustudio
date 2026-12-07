@@ -164,6 +164,7 @@ end
 
 ------------------------------------------------------------ StarterGui SetCore/GetCore registry
 local set_core_handlers = {}
+local set_core_idents = {}
 local get_core_handlers = {}
 local get_core_idents = {}
 
@@ -173,6 +174,7 @@ M["StarterGui.RegisterSetCore"] = function(self, name, fn)
 		fail("RegisterSetCore: Argument 2 must be a function or BindableEvent")
 	end
 	set_core_handlers[k] = fn
+	set_core_idents[k] = rs.identity()
 end
 M["StarterGui.RegisterGetCore"] = function(self, name, fn)
 	local k = str_arg(name, 1)
@@ -183,11 +185,27 @@ M["StarterGui.RegisterGetCore"] = function(self, name, fn)
 	get_core_idents[k] = rs.identity()
 end
 
+-- StarterGui:SetCore for a registered name. A function handler runs at once
+-- on a new thread at its registrant's identity, as GetCore's does: a game
+-- script's SetCore("CoreGuiChatConnections") reaches the chat CoreScript's
+-- handler, which calls RobloxScript / LocalUser members (GetEngineFeature)
+-- and connects the game's BindableEvents at the CoreScript's identity; run
+-- on the caller's thread it failed "The current thread cannot call
+-- 'GetEngineFeature'". SetCore doesn't yield (no Yields tag in the API
+-- dump), so the caller doesn't wait for a handler that does. A handler's
+-- error reaches the caller as Roblox words it [verified: RobloxPlayer 0.747
+-- string "SetCore: Unexpected error while invoking callback: %s"].
 function __rs_core_set_core(name, val)
 	local h = set_core_handlers[name]
 	if h == nil then return false end
 	if type(h) == "function" then
-		h(val)
+		local ok, err = true, nil
+		rs.spawn_as(set_core_idents[name], function()
+			ok, err = pcall(h, val)
+		end)
+		if not ok then
+			error("SetCore: Unexpected error while invoking callback: " .. tostring(err), 0)
+		end
 	elseif typeof(h) == "Instance" and h:IsA("BindableEvent") then
 		h:Fire(val)
 	end
@@ -920,6 +938,64 @@ M["ScriptProfilerService.DeserializeJSON"] = function(_, json)
 		node.Duration = self_time
 	end
 	return data
+end
+
+------------------------------------------------------------ LinkingService
+local linking_urls = {} -- url -> true
+local linking_last_url = nil
+local linking_pending_url = nil
+local linking_delivering = false
+
+M["LinkingService.RegisterLuaUrl"] = function(_, url)
+	linking_urls[str_arg(url, 1)] = true
+end
+M["LinkingService.IsUrlRegistered"] = function(_, url)
+	return linking_urls[str_arg(url, 1)] == true
+end
+M["LinkingService.DetectUrl"] = function(self, url)
+	local u = str_arg(url, 1)
+	linking_last_url = u
+	if linking_delivering then
+		rs.fire(self, "OnLuaUrl", u)
+	else
+		linking_pending_url = u
+	end
+end
+M["LinkingService.GetLastLuaUrl"] = function()
+	return linking_last_url
+end
+M["LinkingService.GetAndClearLastPendingUrl"] = function()
+	local u = linking_pending_url
+	linking_pending_url = nil
+	if u ~= nil then
+		return { url = u }
+	end
+	return {}
+end
+M["LinkingService.StartLuaUrlDelivery"] = function(self)
+	linking_delivering = true
+	if linking_pending_url ~= nil then
+		local u = linking_pending_url
+		linking_pending_url = nil
+		rs.fire(self, "OnLuaUrl", u)
+	end
+end
+M["LinkingService.StopLuaUrlDelivery"] = function()
+	linking_delivering = false
+end
+M["LinkingService.OpenUrl"] = function(_, url)
+	str_arg(url, 1)
+	return false
+end
+M["LinkingService.SupportsSwitchToSettingsApp"] = function()
+	return false
+end
+M["LinkingService.SwitchToSettingsApp"] = function() end
+M["LinkingService.CreateInternalDlic"] = function()
+	return nil
+end
+M["LinkingService.DetectDlic"] = function()
+	return nil
 end
 
 return M

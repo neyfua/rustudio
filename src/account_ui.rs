@@ -76,7 +76,7 @@ impl Editor {
 
     /// The account dropdown under the top-right account button.
     fn account_popover(&mut self, ctx: &egui::Context) {
-        let touch = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let touch = cfg!(any(target_os = "android", target_os = "ios")) || rustudio_core::rustudio_settings::mobile_ui();
         let screen = ctx.content_rect();
         let w: f32 = 300.0_f32.min((screen.width() - 16.0).max(220.0));
         let button = self.ui_rects.get("account").copied();
@@ -142,7 +142,7 @@ impl Editor {
             Retry,
             BrowserSignIn,
         }
-        let touch = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let touch = cfg!(any(target_os = "android", target_os = "ios")) || rustudio_core::rustudio_settings::mobile_ui();
         let web_or_touch = touch || cfg!(target_arch = "wasm32");
         let auth_mode = auth_host_mode();
         let mut todo: Option<Do> = None;
@@ -196,9 +196,16 @@ impl Editor {
                 });
             });
             if let SessionState::SignedOut(why) = &a.state {
-                if why != "signed out" && !why.starts_with("signed out (") {
+                if why != "signed out"
+                    && !why.starts_with("signed out (no session:")
+                    && why != "signed out (session closed for this run)"
+                {
+                    let detail = why
+                        .strip_prefix("signed out (")
+                        .and_then(|s| s.strip_suffix(')'))
+                        .unwrap_or(why);
                     ui.add_space(10.0);
-                    ui.label(RichText::new(why).size(12.0).color(theme::warn()));
+                    ui.label(RichText::new(detail).size(12.0).color(theme::warn()));
                 }
             }
         });

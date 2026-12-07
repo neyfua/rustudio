@@ -21,6 +21,7 @@ pub mod addons;
 pub mod android_bridge;
 pub mod anim_editor;
 pub mod mobile_ui;
+pub mod setup_screen;
 pub mod command_bar;
 pub mod asset_manager;
 pub mod plugin_store;
@@ -74,11 +75,13 @@ pub mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file_sync;
 pub mod layout_store;
+pub mod camera_store;
 mod panel_cache;
 pub mod panels;
 pub mod part_drag;
 pub mod output_panel;
 pub mod os_clipboard;
+pub mod wayland_dnd;
 pub mod props_layout;
 pub mod prop_slider;
 pub mod color_editors;
@@ -118,6 +121,7 @@ pub mod service_visibility;
 pub mod studio_panels;
 pub mod start_page;
 pub mod group_icons;
+pub mod touch_scroll;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ui_shots;
 pub mod viewport;
@@ -196,6 +200,9 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        assets arrive, table/function addresses in tostring,
                        GUIDs. tick / os.time / os.date / DateTime.now start at
                        2026-01-01 00:00 UTC (RUSTUDIO_EPOCH=SECONDS to change)
+  --rtt MS             simulate round-trip network latency in milliseconds
+                       (one-way lag = MS/2 on replication and remotes; also
+                       RUSTUDIO_RTT_MS)
   --screenshot FILE    draw ~120 frames, save the window as PNG, exit
   --self-test FILE     drive the editor with scripted input, write results, exit
   --shot-after S       with --screenshot: take it S seconds after start
@@ -224,7 +231,11 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --log FILE           with --screenshot: write the Output lines to FILE
   --key NAME@S[:HOLD]  press a key at S seconds (held HOLD seconds)
   --shift S:HOLD       hold Shift from S seconds for HOLD seconds
-  --luau server|client FILE@S  run the Luau in FILE on that side of Play at S
+  --clients N          number of simulated clients in Play (1..=8, default 1;
+                       also RUSTUDIO_CLIENTS). Target clients with
+                       --luau client:2 FILE@S
+  --play-multi N       start Server & Clients with N players (0..=8)
+  --luau server|client[:N] FILE@S  run the Luau in FILE on that side of Play at S
                        seconds (with --play; see --from-play)
   --action NAME@S      run a Studio menu action by id at S seconds (e.g. panel_output)
   --move X,Y@S         move the pointer to view position X,Y (hover)
@@ -501,6 +512,23 @@ fn window_arg(argv: &[String]) -> Option<(u32, u32)> {
     Some((w.parse().ok()?, h.parse().ok()?))
 }
 
+#[cfg(target_os = "android")]
+static PENDING_ANDROID_APP: std::sync::Mutex<Option<android_activity::AndroidApp>> =
+    std::sync::Mutex::new(None);
+
+/// Android `NativeActivity` entry point called from `crates/rustudio-android`.
+#[cfg(target_os = "android")]
+pub fn run_android(android_app: android_activity::AndroidApp) -> eframe::Result<()> {
+    if let Ok(mut slot) = PENDING_ANDROID_APP.lock() {
+        *slot = Some(android_app);
+    }
+    let r = run();
+    if rustudio_core::android_ffi::is_test_loop() {
+        rustudio_core::android_ffi::finish_activity();
+    }
+    r
+}
+
 /// The whole program: parse the command line and run the editor, a tool
 /// command or a harness run (`src/main.rs` calls this).
 #[cfg(not(target_arch = "wasm32"))]
@@ -601,7 +629,18 @@ pub fn run() -> eframe::Result<()> {
         }
     }
     // `--write-corpus DIR`: the fidelity corpus's place files, then exit.
-    let argv: Vec<String> = std::env::args().collect();
+    #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
+    let mut argv: Vec<String> = std::env::args().collect();
+    #[cfg(target_os = "android")]
+    if rustudio_core::android_ffi::is_test_loop() {
+        if argv.is_empty() {
+            argv.push("rustudio".into());
+        }
+        let out = rustudio_core::paths::home().join("test_loop_result.json");
+        argv.push("--demo".into());
+        argv.push("--self-test".into());
+        argv.push(out.to_string_lossy().into_owned());
+    }
     if let Some(i) = argv.iter().position(|a| a == "--write-corpus") {
         let dir = argv.get(i + 1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
         match fidelity::write_corpus(&dir) {
@@ -735,6 +774,7 @@ pub fn run() -> eframe::Result<()> {
     let mut ui_shots: Option<PathBuf> = None;
     let mut demo = false;
     let mut start_play = false;
+    let mut start_play_multi: Option<usize> = None;
     let mut bench: Option<PathBuf> = None;
     let mut profile_capture: Option<PathBuf> = None;
     let mut profile_instr = false;
@@ -900,16 +940,30 @@ pub fn run() -> eframe::Result<()> {
                     None => eprintln!("--rdrag: can't read {v:?} (DX,DY@SECONDS)"),
                 }
             }
+            "--clients" => {
+                let v = args.next().unwrap_or_default();
+                match v.parse::<usize>() {
+                    Ok(n) if n >= 1 => rustudio_core::rustudio_settings::set_clients(n),
+                    _ => {
+                        eprintln!("--clients: expected integer >= 1, got {v:?}");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--luau" => {
-                // --luau server|client FILE@S
+                // --luau server|client[:N] FILE@S
                 let side = args.next().unwrap_or_default();
                 let v = args.next().unwrap_or_default();
                 match v.rsplit_once('@').and_then(|(f, at)| {
                     Some((std::fs::read_to_string(f).ok()?, at.parse::<f32>().ok()?))
                 }) {
-                    Some((code, at)) => {
-                        actions.push((at, app::HarnessAction::Luau(side != "client", code)))
-                    }
+                    Some((code, at)) => match app::HarnessAction::parse_luau(&side, code) {
+                        Ok(act) => actions.push((at, act)),
+                        Err(e) => {
+                            eprintln!("{e}");
+                            std::process::exit(2);
+                        }
+                    },
                     None => eprintln!("--luau: can't read {v:?} (FILE@SECONDS)"),
                 }
             }
@@ -938,6 +992,18 @@ pub fn run() -> eframe::Result<()> {
                     Some(dt) => fixed_dt = Some(dt),
                     None => {
                         eprintln!("--fixed-dt: can't read {v:?} (1/60, 0.0166 or 60hz)");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--rtt" => {
+                let v = args.next().unwrap_or_default();
+                match v.parse::<f64>() {
+                    Ok(ms) if ms.is_finite() && ms >= 0.0 => {
+                        rustudio_core::rustudio_settings::set_rtt_ms(ms);
+                    }
+                    _ => {
+                        eprintln!("--rtt: expected non-negative milliseconds, got {v:?}");
                         std::process::exit(2);
                     }
                 }
@@ -1145,6 +1211,17 @@ pub fn run() -> eframe::Result<()> {
             }
             "--demo" => demo = true,
             "--play" => start_play = true,
+            "--play-multi" => {
+                let n: usize = args
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| {
+                        eprintln!("--play-multi requires a client count (0..=8)");
+                        std::process::exit(2);
+                    });
+                start_play = true;
+                start_play_multi = Some(n.min(8));
+            }
             "--no-ui" => no_ui = true,
             "--play-only" => {
                 no_ui = true;
@@ -1250,6 +1327,7 @@ pub fn run() -> eframe::Result<()> {
         with_addons,
         no_addons,
         device: device.map(|id| (id, portrait)),
+        start_play_multi,
     };
     // No vsync when measuring, so frame times show the real cost.
     // (--fixed-dt: as fast as the machine allows)
@@ -1285,8 +1363,12 @@ pub fn run() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("rustudio")
         .with_app_id("rustudio")
-        .with_inner_size(size)
         .with_icon(icon);
+    // On iOS/Android, leave inner_size unset so winit uses the full native screen
+    // bounds instead of a fixed desktop window size (which letterboxes the app).
+    if !cfg!(any(target_os = "ios", target_os = "android")) {
+        viewport = viewport.with_inner_size(size);
+    }
     // (--no-ui: any size, the view is the whole window; mobile screens are smaller)
     if !harness.run.no_ui && !cfg!(any(target_os = "android", target_os = "ios")) {
         viewport = viewport.with_min_inner_size([900.0, 560.0]);
@@ -1298,8 +1380,10 @@ pub fn run() -> eframe::Result<()> {
     if cfg!(windows) && is_test_run(&argv) {
         viewport = viewport.with_clamp_size_to_monitor_size(false);
     }
-    if let Some(l) = &saved_layout {
-        viewport = l.window_builder(viewport);
+    if !cfg!(any(target_os = "ios", target_os = "android")) {
+        if let Some(l) = &saved_layout {
+            viewport = l.window_builder(viewport);
+        }
     }
     // Driven for comparison captures (src/control.rs): open without taking
     // focus and stay below other windows, so it never covers the person's
@@ -1331,6 +1415,14 @@ pub fn run() -> eframe::Result<()> {
         event_loop_builder: Some(Box::new(|b| {
             use winit::platform::macos::EventLoopBuilderExtMacOS;
             b.with_default_menu(false);
+        })),
+        // Android: hand the NativeActivity AndroidApp to winit's event loop.
+        #[cfg(target_os = "android")]
+        event_loop_builder: Some(Box::new(|b| {
+            use winit::platform::android::EventLoopBuilderExtAndroid;
+            if let Some(app) = PENDING_ANDROID_APP.lock().ok().and_then(|mut s| s.take()) {
+                b.with_android_app(app);
+            }
         })),
         ..Default::default()
     };

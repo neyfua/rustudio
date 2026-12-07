@@ -60,17 +60,57 @@ fn main() {
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         prev_hook(info);
-        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-            let overlay = doc.get_element_by_id("loading_overlay").or_else(|| {
-                let div = doc.create_element("div").ok()?;
-                div.set_id("loading_overlay");
-                doc.body()?.append_child(&div).ok()?;
-                Some(div)
-            });
-            if let Some(overlay) = overlay {
-                overlay.set_inner_html("<div class=\"error-box\"><h2>Rustudio Web encountered an error</h2><pre></pre></div>");
-                if let Some(pre) = overlay.query_selector("pre").ok().flatten() {
-                    pre.set_text_content(Some(&info.to_string()));
+        let msg = info.to_string();
+        if let Some(win) = web_sys::window() {
+            if let Some(doc) = win.document() {
+                let overlay = doc.get_element_by_id("loading_overlay").or_else(|| {
+                    let div = doc.create_element("div").ok()?;
+                    div.set_id("loading_overlay");
+                    doc.body()?.append_child(&div).ok()?;
+                    Some(div)
+                });
+                if let Some(overlay) = overlay {
+                    let is_gpu_loss = msg.contains("GPU device lost") || msg.contains("WebGPU");
+                    let actions_html = if is_gpu_loss {
+                        "<div class=\"error-actions\">\
+                           <a class=\"error-btn\" id=\"rsw_reload_webgl\">Reload with WebGL2</a>\
+                           <a class=\"error-btn secondary\" id=\"rsw_reload_page\">Reload</a>\
+                         </div>"
+                    } else {
+                        ""
+                    };
+                    overlay.set_inner_html(&format!(
+                        "<div class=\"error-box\"><h2>Rustudio Web encountered an error</h2><pre></pre>{actions_html}</div>"
+                    ));
+                    if let Some(pre) = overlay.query_selector("pre").ok().flatten() {
+                        pre.set_text_content(Some(&msg));
+                    }
+                    if is_gpu_loss {
+                        let loc = win.location();
+                        let path = loc.pathname().unwrap_or_default();
+                        let raw_search = loc.search().unwrap_or_default();
+                        let hash = loc.hash().unwrap_or_default();
+                        let mut params: Vec<&str> = raw_search
+                            .trim_start_matches('?')
+                            .split('&')
+                            .filter(|p| {
+                                !p.is_empty()
+                                    && *p != "webgpu=1"
+                                    && *p != "backend=webgpu"
+                                    && *p != "webgl=1"
+                                    && *p != "backend=webgl"
+                            })
+                            .collect();
+                        params.push("webgl=1");
+                        let webgl_url = format!("{path}?{}{hash}", params.join("&"));
+                        if let Some(btn) = overlay.query_selector("#rsw_reload_webgl").ok().flatten() {
+                            let _ = btn.set_attribute("href", &webgl_url);
+                        }
+                        if let Some(btn) = overlay.query_selector("#rsw_reload_page").ok().flatten() {
+                            let href = loc.href().unwrap_or_else(|_| format!("{path}{raw_search}{hash}"));
+                            let _ = btn.set_attribute("href", &href);
+                        }
+                    }
                 }
             }
         }
@@ -96,6 +136,32 @@ fn main() {
         .and_then(|f| f.call0(&wasm_bindgen::JsValue::NULL).ok())
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let is_xbox_boot = web_sys::window()
+        .and_then(|w| js_sys::Reflect::get(&w, &"__rswIsXbox".into()).ok())
+        .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+        .and_then(|f| f.call0(&wasm_bindgen::JsValue::NULL).ok())
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let ua = web_sys::window()
+        .and_then(|w| js_sys::Reflect::get(&w.navigator(), &"userAgent".into()).ok())
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    let webgl_renderer = web_sys::window()
+        .and_then(|w| js_sys::Reflect::get(&w, &"__rswWebGlRenderer".into()).ok())
+        .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+        .and_then(|f| f.call0(&wasm_bindgen::JsValue::NULL).ok())
+        .and_then(|v| v.as_string());
+    let is_mobile_gpu_boot = web_sys::window()
+        .and_then(|w| js_sys::Reflect::get(&w, &"__rswIsMobileGpu".into()).ok())
+        .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+        .and_then(|f| f.call0(&wasm_bindgen::JsValue::NULL).ok())
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| {
+            webgl_renderer
+                .as_deref()
+                .is_some_and(|r| rustudio_render::gpu_caps::is_mobile_gpu_renderer(r, &ua))
+        });
+    rustudio_render::gpu_caps::set_web_constrained_gpu(is_mobile_gpu_boot || is_xbox_boot);
     let max_tex_override: Option<u32> = search_str
         .trim_start_matches('?')
         .split('&')
@@ -103,35 +169,45 @@ fn main() {
             let (k, v) = pair.split_once('=')?;
             (k == "max_tex").then(|| v.parse::<u32>().ok()).flatten()
         })
-        .or_else(|| Some(if is_mobile_boot { 2048 } else { 4096 }));
+        .or_else(|| Some(if is_mobile_boot || is_xbox_boot || is_mobile_gpu_boot { 2048 } else { 4096 }));
     if let egui_wgpu::WgpuSetup::CreateNew(ref mut create_new) = web_options.wgpu_options.wgpu_setup {
         let query_params: Vec<&str> = search_str.trim_start_matches('?').split('&').collect();
         let force_webgl = query_params.iter().any(|p| *p == "webgl=1" || *p == "backend=webgl");
         let force_webgpu = query_params.iter().any(|p| *p == "webgpu=1" || *p == "backend=webgpu");
-        let ua = web_sys::window()
-            .and_then(|w| js_sys::Reflect::get(&w.navigator(), &"userAgent".into()).ok())
-            .and_then(|v| v.as_string())
-            .unwrap_or_default();
         // Default to WebGL2 (when available, unless `?webgpu=1` is passed) on:
         // - Firefox/LibreWolf Linux: Gecko's experimental Wayland/dmabuf WebGPU
         //   swapchain currently renders a blank transparent canvas on RADV/Mesa.
-        // - Android Chrome: uncached Dawn->Vulkan shader compilation of the 30+
-        //   viewport pipelines stalls Adreno/Mali GPUs for 30-40s and triggers
-        //   Chrome's GPU watchdog (`GPU device lost`), whereas WebGL2 loads in ~5s.
+        // - Android Chrome (including Android tablets sending a Desktop
+        //   `X11; Linux` UA with an Adreno/Mali/PowerVR OpenGL ES GPU):
+        //   uncached Dawn->Vulkan shader compilation of the 30+ viewport
+        //   pipelines stalls Adreno/Mali GPUs for 30-40s and triggers Chrome's
+        //   GPU watchdog (`GPU device lost`), whereas WebGL2 loads in ~5s.
         // - ChromeOS (CrOS): low-power Chromebook Intel/ARM GPUs stutter on Dawn
         //   WebGPU after playtests, while ANGLE WebGL2 stays smooth.
+        // - Xbox Edge (`SraKmd_*`): Dawn's D3D12 backend fails `CreateHeap` with
+        //   `DXGI_ERROR_DEVICE_REMOVED` / `DXGI_ERROR_DRIVER_INTERNAL_ERROR` in
+        //   the Xbox System OS (SRA) UWP sandbox, while ANGLE D3D11 WebGL2 runs.
         let firefox_linux = ua.contains("Firefox") && ua.contains("Linux");
         let android = ua.contains("Android");
         let chromeos = ua.contains("CrOS");
-        let webgl2_available = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.create_element("canvas").ok())
-            .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok())
-            .and_then(|c| c.get_context("webgl2").ok().flatten())
-            .is_some();
-        if force_webgl || ((firefox_linux || android || chromeos) && !force_webgpu && webgl2_available) {
+        let webgl2_available = webgl_renderer
+            .as_deref()
+            .map(|s| !s.is_empty() && s != "none")
+            .unwrap_or_else(|| {
+                web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.create_element("canvas").ok())
+                    .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok())
+                    .and_then(|c| c.get_context("webgl2").ok().flatten())
+                    .is_some()
+            });
+        if force_webgl
+            || ((firefox_linux || android || is_mobile_gpu_boot || chromeos || is_xbox_boot)
+                && !force_webgpu
+                && webgl2_available)
+        {
             log::info!(
-                "Selecting WebGL2 backend (firefox_linux={firefox_linux}, android={android}, chromeos={chromeos}, force_webgl={force_webgl})"
+                "Selecting WebGL2 backend (firefox_linux={firefox_linux}, android={android}, mobile_gpu={is_mobile_gpu_boot}, chromeos={chromeos}, xbox={is_xbox_boot}, force_webgl={force_webgl})"
             );
             create_new.instance_descriptor.backends = egui_wgpu::wgpu::Backends::GL;
         }
@@ -163,7 +239,7 @@ fn main() {
         });
     }
 
-    wasm_bindgen_futures::spawn_local(async {
+    wasm_bindgen_futures::spawn_local(async move {
         let document = web_sys::window()
             .expect("no browser window")
             .document()
@@ -207,18 +283,21 @@ fn main() {
             .unwrap_or_default();
         let open_demo = search.contains("place=castle") || search.contains("place=demo");
         // On mobile browsers (e.g. iPhone Safari with a strict ~1 GB
-        // WebContent Jetsam memory limit), skip auto-loading the
-        // 41 MB uncompressed extra pack unless `?extra=1` is passed.
+        // WebContent Jetsam memory limit) and Xbox Edge (SRA UWP sandbox),
+        // skip auto-loading the 41 MB extra pack and 17 MB CoreGui patch
+        // unless `?extra=1` / `?core=1` is passed.
         let is_mobile = web_sys::window()
             .and_then(|w| js_sys::Reflect::get(&w, &"__rswIsMobile".into()).ok())
             .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
             .and_then(|f| f.call0(&wasm_bindgen::JsValue::NULL).ok())
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let is_constrained = is_mobile || is_xbox_boot || is_mobile_gpu_boot;
         let force_extra = search.contains("extra=1");
+        let skip_extra = search.contains("noextra=1") || search.contains("extra=0");
         let force_core = search.contains("core=1");
-        let will_load_extra = !is_mobile || force_extra;
-        let will_load_core = (!is_mobile || force_core) && !search.contains("nocore=1");
+        let will_load_extra = (!is_constrained || force_extra) && !skip_extra;
+        let will_load_core = (!is_constrained || force_core) && !search.contains("nocore=1");
         // Mark background packs as in-flight BEFORE starting eframe so frame 1
         // treats not-yet-loaded `rbxasset://` textures/sounds as Pending instead
         // of permanently caching them as failed.
@@ -275,6 +354,10 @@ fn main() {
                         }
                         rustudio_core::studio_vfs::end_bg_load();
                     });
+                } else if is_xbox_boot {
+                    log::info!("xbox_ctx: skipped 41MB studio-extra preload to stay responsive in Xbox Edge SRA sandbox (pass ?extra=1 to opt in)");
+                } else if is_mobile_gpu_boot && !is_mobile {
+                    log::info!("mobile_gpu: skipped 41MB studio-extra preload on constrained mobile GPU (pass ?extra=1 to opt in)");
                 } else {
                     log::info!("mobile_ctx: skipped 41MB studio-extra preload to stay under iOS Safari memory limit");
                 }
@@ -355,6 +438,10 @@ fn main() {
                             Err(e) => log::warn!("DataModelPatch.rbxm fetch failed: {e}"),
                         }
                     });
+                } else if is_xbox_boot {
+                    log::info!("xbox_ctx: skipped CoreGui DataModelPatch.rbxm on Xbox Edge (using lightweight built-in CoreGui; pass ?core=1 to opt in)");
+                } else if is_mobile_gpu_boot && !is_mobile {
+                    log::info!("mobile_gpu: skipped CoreGui DataModelPatch.rbxm on constrained mobile GPU (using lightweight built-in CoreGui; pass ?core=1 to opt in)");
                 } else if is_mobile {
                     log::info!("mobile_ctx: skipped CoreGui DataModelPatch.rbxm on mobile (using lightweight built-in CoreGui; pass ?core=1 to opt in)");
                 }

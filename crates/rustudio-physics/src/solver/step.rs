@@ -33,6 +33,10 @@ pub struct StudioSolver {
     /// throttle.rs): only the bodies in `throttle_exempt` (Humanoid assemblies) step.
     pub throttled: bool,
     pub throttle_exempt: rustc_hash::FxHashSet<rp::RigidBodyHandle>,
+    /// Bodies held still on every tick while the client's streaming integrity
+    /// pauses them (physics.rs `set_stream_pause`): frozen like a throttled tick's
+    /// environment, their velocity kept for when they go on.
+    pub paused: rustc_hash::FxHashSet<rp::RigidBodyHandle>,
     /// An environment catch-up tick at this phase (physics.rs `catch_up_environment`): the
     /// reverse of a throttled tick. The bodies in `throttle_exempt` (Humanoid assemblies,
     /// the client's stand-ins) are held still and everything else steps the tick a
@@ -85,6 +89,7 @@ impl StudioSolver {
             path,
             throttled: false,
             throttle_exempt: Default::default(),
+            paused: Default::default(),
             env_phase: None,
             cfg: Default::default(),
             bodies: Default::default(),
@@ -402,12 +407,16 @@ impl StudioSolver {
             b.flags[s] &= !flag::FROZEN;
         }
         let env_only = self.env_phase.is_some();
-        if !self.throttled && !env_only {
+        let throttled = self.throttled || env_only;
+        if !throttled && self.paused.is_empty() {
             return;
         }
         for s in 0..b.len() {
             let f = b.flags[s];
-            if f & (flag::DYNAMIC | flag::AWAKE) == (flag::DYNAMIC | flag::AWAKE) && self.throttle_exempt.contains(&b.handle[s]) == env_only {
+            let h = &b.handle[s];
+            if f & (flag::DYNAMIC | flag::AWAKE) == (flag::DYNAMIC | flag::AWAKE)
+                && (self.paused.contains(h) || (throttled && self.throttle_exempt.contains(h) == env_only))
+            {
                 b.flags[s] = (f & !flag::AWAKE) | flag::FROZEN;
             }
         }

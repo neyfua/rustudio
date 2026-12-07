@@ -22,7 +22,7 @@ rbx_reflection = "7"
 rbx_types = "3"
 glam = { version = "0.30", features = ["bytemuck"] }
 bytemuck = { version = "1", features = ["derive"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga"] }
 flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -44,6 +44,10 @@ windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_Foundatio
 [target.'cfg(target_os = "macos")'.dependencies]
 # The Finder trash (platform.rs).
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSString", "NSError"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni-sys = "0.3"
+android_log-sys = "0.3"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 web-time = "1"

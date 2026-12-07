@@ -1317,7 +1317,7 @@ impl Editor {
         }
     }
 
-    fn finish_inline_text(&mut self, commit: bool) {
+    pub(crate) fn finish_inline_text(&mut self, commit: bool) {
         let Some(ed) = self.gui_gizmo.inline_text.take() else { return };
         self.game.gui.blur_inline_edit(ed.r);
         if !commit {

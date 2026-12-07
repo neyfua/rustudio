@@ -63,8 +63,9 @@ impl SavedTab {
             Tab::Assistant => SavedTab::Assistant,
             Tab::Profiler => SavedTab::Profiler,
             Tab::Addon(id) => SavedTab::Addon((*id).to_string()),
-            // (the Controller Emulator starts closed: the controller is off)
-            Tab::Script(_) | Tab::Plugin(_) | Tab::ControllerEmulator => return None,
+            // (the Controller Emulator starts closed: the controller is off;
+            // PlayClient tabs are ephemeral to an active Server & Clients session)
+            Tab::Script(_) | Tab::PlayClient(_) | Tab::Plugin(_) | Tab::ControllerEmulator => return None,
         })
     }
     /// Converts a saved tab back to a live `Tab`, dropping legacy variants
@@ -129,6 +130,12 @@ pub struct Layout {
     pub zoom: Option<f32>,
     pub ribbon_tab: Option<String>,
     pub run_type: Option<String>,
+    #[serde(default)]
+    pub server_client_count: Option<u8>,
+    #[serde(default)]
+    pub play_client_open_mode: Option<crate::studio_ui::PlayClientOpenMode>,
+    #[serde(default)]
+    pub play_clients_default_hq: Option<bool>,
     pub show_grid: Option<bool>,
     pub grid_size: Option<f32>,
     pub show_gui: Option<bool>,
@@ -282,6 +289,15 @@ impl Layout {
             if let Some(t) = RunType::ALL.into_iter().find(|r| format!("{r:?}") == *t) {
                 ed.ui.run_type = t;
             }
+        }
+        if let Some(n) = self.server_client_count {
+            ed.ui.server_client_count = n.min(8);
+        }
+        if let Some(m) = self.play_client_open_mode {
+            ed.ui.play_client_open_mode = m;
+        }
+        if let Some(hq) = self.play_clients_default_hq {
+            ed.ui.play_clients_default_hq = hq;
         }
         if let Some(v) = self.show_grid { ed.show_grid = v; }
         if let Some(v) = self.grid_size.and_then(finite).filter(|v| *v > 0.0) { ed.ui.grid_size = v; }
@@ -456,6 +472,9 @@ impl Saver {
             zoom: Some(ed.ui.zoom),
             ribbon_tab: Some(format!("{:?}", ed.ui.tab)),
             run_type: Some(format!("{:?}", ed.ui.run_type)),
+            server_client_count: Some(ed.ui.server_client_count),
+            play_client_open_mode: Some(ed.ui.play_client_open_mode),
+            play_clients_default_hq: Some(ed.ui.play_clients_default_hq),
             show_grid: Some(ed.show_grid),
             grid_size: Some(ed.ui.grid_size),
             show_gui: Some(ed.ui.show_gui),
@@ -661,6 +680,47 @@ mod tests {
             }
             other => panic!("expected leaf node, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn saved_dock_clamps_focused_surface_when_floating_play_client_dropped() {
+        let mut dock = default_dock();
+        let surface = dock.add_window(vec![Tab::PlayClient(1)]);
+        let pc_loc = dock.find_tab(&Tab::PlayClient(1)).expect("play client tab");
+        assert_eq!(pc_loc.surface, surface);
+        dock.set_focused_node_and_surface(pc_loc.node_path());
+        assert_eq!(dock.focused_leaf().map(|p| p.surface), Some(surface));
+
+        // Saving drops ephemeral PlayClient floating surface; focused_surface must clamp to Main.
+        let saved = saved_dock(&dock);
+        assert_eq!(saved.surfaces_count(), 1);
+        assert!(saved.focused_leaf().is_none_or(|p| p.surface.is_main()));
+
+        let restored = Layout {
+            version: VERSION,
+            dock: Some(saved),
+            ..Default::default()
+        }
+        .dock()
+        .expect("restored dock");
+        assert_eq!(restored.surfaces_count(), 1);
+        assert!(restored.focused_leaf().is_none_or(|p| p.surface.is_main()));
+
+        // Already-corrupted layout.json (focused_surface=1 with only 1 surface) also repairs on load.
+        let mut json_val = serde_json::to_value(saved_dock(&default_dock())).unwrap();
+        json_val["focused_surface"] = serde_json::json!(1);
+        let corrupt_saved: DockState<SavedTab> = serde_json::from_value(json_val).unwrap();
+        // Calling focused_leaf directly on corrupt state must not panic.
+        assert_eq!(corrupt_saved.focused_leaf(), None);
+        let repaired = Layout {
+            version: VERSION,
+            dock: Some(corrupt_saved),
+            ..Default::default()
+        }
+        .dock()
+        .expect("repaired dock");
+        assert_eq!(repaired.surfaces_count(), 1);
+        assert!(repaired.focused_leaf().is_none_or(|p| p.surface.is_main()));
     }
 
     #[test]

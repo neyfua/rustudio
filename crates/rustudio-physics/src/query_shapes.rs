@@ -246,6 +246,205 @@ pub fn part_part(a: &Xform, a_size: Vec3, a_kind: u8, b: &Xform, b_size: Vec3, b
         .unwrap_or_else(|_| obb_obb(a, a_size, b, b_size))
 }
 
+/// Whether a probe shape overlaps any collision piece of a part (GetPartsInPart).
+/// Traverses the part's `hull_bvh` and `tri_bvh` in `InitialSize` space so
+/// high-piece meshes only test the handful of pieces near the probe.
+pub fn part_pieces(
+    probe: &Xform,
+    probe_size: Vec3,
+    probe_kind: u8,
+    part: &Xform,
+    scale: Vec3,
+    pieces: &crate::physics_mesh::Pieces,
+    hull_shapes: &[Option<rp::SharedShape>],
+) -> bool {
+    let s = scale.abs().max(Vec3::splat(1e-6));
+    let inv = part.rot.transpose();
+    let rel_pos = inv * (probe.pos - part.pos);
+    let rel_rot = inv * probe.rot;
+    let h = probe_size * 0.5;
+    let ex = rel_rot.x_axis.abs() * h.x + rel_rot.y_axis.abs() * h.y + rel_rot.z_axis.abs() * h.z;
+    // Probe AABB in the part's unscaled InitialSize space (the BVH's space).
+    let plo = (rel_pos - ex) / s;
+    let phi = (rel_pos + ex) / s;
+
+    let mut sp_pose: Option<(rp::SharedShape, rp::Pose)> = None;
+    let make_probe = || {
+        let (sp, op) = parry_shape(probe_kind, probe_size);
+        let rel_xf = Xform { pos: rel_pos, rot: rel_rot };
+        (sp, parry_pose(&rel_xf, op))
+    };
+
+    // 1. Convex hulls (BVH-culled).
+    let mut hit = false;
+    pieces.hull_bvh.walk_aabb(plo, phi, |idx| {
+        let hull = &pieces.hulls[idx];
+        if hull.hi.x < plo.x || hull.lo.x > phi.x
+            || hull.hi.y < plo.y || hull.lo.y > phi.y
+            || hull.hi.z < plo.z || hull.lo.z > phi.z
+        {
+            return false;
+        }
+        let (sp, pose) = sp_pose.get_or_insert_with(make_probe);
+        if let Some(sh) = hull_shapes.get(idx).and_then(|o| o.as_ref()) {
+            if matches!(
+                parry::query::intersection_test(pose, &**sp, &rp::Pose::IDENTITY, &**sh),
+                Ok(i) if i.intersecting
+            ) {
+                hit = true;
+                return true;
+            }
+        } else if hull.points.len() >= 3 {
+            let p0 = rv(hull.points[0] * s);
+            for w in hull.points[1..].windows(2) {
+                let tri = parry::shape::Triangle::new(p0, rv(w[0] * s), rv(w[1] * s));
+                if matches!(
+                    parry::query::intersection_test(pose, &**sp, &rp::Pose::IDENTITY, &tri),
+                    Ok(i) if i.intersecting
+                ) {
+                    hit = true;
+                    return true;
+                }
+            }
+        }
+        false
+    });
+    if hit {
+        return true;
+    }
+
+    // 2. Explicit / thin triangles (BVH-culled, zero allocations).
+    if probe_kind == BOX {
+        // Transform part-space scaled vertices straight into the probe's box frame
+        // and run pure SAT (`aabb_triangle`) with zero parry overhead.
+        let to_probe_rot = probe.rot.transpose() * part.rot;
+        let to_probe_pos = probe.rot.transpose() * (part.pos - probe.pos);
+        pieces.tri_bvh.walk_aabb(plo, phi, |idx| {
+            let t = &pieces.tris[idx];
+            let tlo = t[0].min(t[1]).min(t[2]);
+            let thi = t[0].max(t[1]).max(t[2]);
+            if thi.x < plo.x || tlo.x > phi.x
+                || thi.y < plo.y || tlo.y > phi.y
+                || thi.z < plo.z || tlo.z > phi.z
+            {
+                return false;
+            }
+            let tri = [
+                to_probe_pos + to_probe_rot * (t[0] * s),
+                to_probe_pos + to_probe_rot * (t[1] * s),
+                to_probe_pos + to_probe_rot * (t[2] * s),
+            ];
+            if aabb_triangle(h, tri) {
+                hit = true;
+                true
+            } else {
+                false
+            }
+        });
+    } else {
+        pieces.tri_bvh.walk_aabb(plo, phi, |idx| {
+            let t = &pieces.tris[idx];
+            let tlo = t[0].min(t[1]).min(t[2]);
+            let thi = t[0].max(t[1]).max(t[2]);
+            if thi.x < plo.x || tlo.x > phi.x
+                || thi.y < plo.y || tlo.y > phi.y
+                || thi.z < plo.z || tlo.z > phi.z
+            {
+                return false;
+            }
+            let (sp, pose) = sp_pose.get_or_insert_with(make_probe);
+            let tri = parry::shape::Triangle::new(rv(t[0] * s), rv(t[1] * s), rv(t[2] * s));
+            if matches!(
+                parry::query::intersection_test(pose, &**sp, &rp::Pose::IDENTITY, &tri),
+                Ok(i) if i.intersecting
+            ) {
+                hit = true;
+                true
+            } else {
+                false
+            }
+        });
+    }
+    hit
+}
+
+/// Whether two parts' collision pieces overlap (GetPartsInPart when both parts
+/// carry PhysicalConfigData pieces).
+#[allow(clippy::too_many_arguments)]
+pub fn pieces_pieces(
+    a: &Xform,
+    a_scale: Vec3,
+    a_pieces: &crate::physics_mesh::Pieces,
+    a_hulls: &[Option<rp::SharedShape>],
+    b: &Xform,
+    b_scale: Vec3,
+    b_pieces: &crate::physics_mesh::Pieces,
+    b_hulls: &[Option<rp::SharedShape>],
+) -> bool {
+    let sa = a_scale.abs().max(Vec3::splat(1e-6));
+    let sb = b_scale.abs().max(Vec3::splat(1e-6));
+    let inv_b = b.rot.transpose();
+    let rel_rot = inv_b * a.rot;
+    let rel_pos = inv_b * (a.pos - b.pos);
+    let a_in_b = parry_pose(&Xform { pos: rel_pos, rot: rel_rot }, Mat3::IDENTITY);
+
+    let test_shape_vs_b = |alo_s: Vec3, ahi_s: Vec3, ash: &dyn parry::shape::Shape| -> bool {
+        let ac = (alo_s + ahi_s) * 0.5;
+        let ah = (ahi_s - alo_s) * 0.5;
+        let ac_b = rel_pos + rel_rot * ac;
+        let ex = rel_rot.x_axis.abs() * ah.x + rel_rot.y_axis.abs() * ah.y + rel_rot.z_axis.abs() * ah.z;
+        let plo = (ac_b - ex) / sb;
+        let phi = (ac_b + ex) / sb;
+        let mut hit = false;
+        b_pieces.hull_bvh.walk_aabb(plo, phi, |bi| {
+            if let Some(bsh) = b_hulls.get(bi).and_then(|o| o.as_ref()) {
+                if matches!(
+                    parry::query::intersection_test(&a_in_b, ash, &rp::Pose::IDENTITY, &**bsh),
+                    Ok(i) if i.intersecting
+                ) {
+                    hit = true;
+                    return true;
+                }
+            }
+            false
+        });
+        if hit {
+            return true;
+        }
+        b_pieces.tri_bvh.walk_aabb(plo, phi, |bi| {
+            let t = &b_pieces.tris[bi];
+            let tri = parry::shape::Triangle::new(rv(t[0] * sb), rv(t[1] * sb), rv(t[2] * sb));
+            if matches!(
+                parry::query::intersection_test(&a_in_b, ash, &rp::Pose::IDENTITY, &tri),
+                Ok(i) if i.intersecting
+            ) {
+                hit = true;
+                return true;
+            }
+            false
+        });
+        hit
+    };
+
+    for (ai, hull) in a_pieces.hulls.iter().enumerate() {
+        if let Some(ash) = a_hulls.get(ai).and_then(|o| o.as_ref()) {
+            if test_shape_vs_b(hull.lo * sa, hull.hi * sa, &**ash) {
+                return true;
+            }
+        }
+    }
+    for t in &a_pieces.tris {
+        let a0 = t[0] * sa;
+        let a1 = t[1] * sa;
+        let a2 = t[2] * sa;
+        let tri = parry::shape::Triangle::new(rv(a0), rv(a1), rv(a2));
+        if test_shape_vs_b(a0.min(a1).min(a2), a0.max(a1).max(a2), &tri) {
+            return true;
+        }
+    }
+    false
+}
+
 /// A shape (`probe_kind` / `probe_size`, turned by `probe.rot`, starting at
 /// `probe.pos`) swept along unit `dir` for `len` studs against a part's true
 /// shape: (distance, the touching point on the part, the part's normal there).

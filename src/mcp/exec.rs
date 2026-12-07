@@ -12,7 +12,7 @@ use serde_json::{json, Value as J};
 use super::server::ToolResult;
 #[cfg(not(target_arch = "wasm32"))]
 use super::{project_apply, sessions, BatchUploadEntry, BatchUploadOutcome, UploadMeta};
-use super::{tree, Op, ProfileGuard, Step};
+use super::{clip_text, tree, Op, ProfileGuard, Step};
 use crate::app::Editor;
 
 type R<T> = Result<T, String>;
@@ -178,7 +178,15 @@ impl Editor {
         let project: Option<String> = None;
         ToolResult::json(&json!({
             "pid": me,
-            "platform": if cfg!(target_arch = "wasm32") { "web" } else { "desktop" },
+            "platform": if cfg!(target_arch = "wasm32") {
+                "web"
+            } else if cfg!(target_os = "ios") {
+                "ios"
+            } else if cfg!(target_os = "android") {
+                "android"
+            } else {
+                "desktop"
+            },
             "title": doc.title,
             "file": doc.path.as_ref().map(|p| p.display().to_string()),
             "roblox_place": doc.cloud.as_ref().map(|o| {
@@ -537,10 +545,7 @@ impl Editor {
                     total += 1;
                     if hits.len() < limit {
                         let mut t = l.trim().to_string();
-                        if t.len() > 200 {
-                            t.truncate(200);
-                            t.push('…');
-                        }
+                        clip_text(&mut t, 200);
                         hits.push(format!("{p}:{}: {t}", n + 1));
                     }
                 }
@@ -940,7 +945,13 @@ impl Editor {
         let t = match s(a, "mode").unwrap_or("play") {
             "play" => RunType::Test,
             "run" => RunType::Run,
-            m => return Err(format!("mode must be play or run (not {m:?})")),
+            "server_clients" => {
+                if let Some(n) = a.get("clients").and_then(|v| v.as_u64()) {
+                    self.ui.server_client_count = n.min(8) as u8;
+                }
+                RunType::ServerClients
+            }
+            m => return Err(format!("mode must be play, run, or server_clients (not {m:?})")),
         };
         self.start_run(t);
         Ok(Step::Wait(Op::Play { want: true }, Duration::from_secs(120)))

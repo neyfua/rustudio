@@ -45,7 +45,7 @@ unsafe extern "C" {
         dump_flags: u32,
         out: *mut LuauBytecodeDumpResult,
     );
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     fn luau_dump_annotate(
         annotator: *mut c_void,
         fid: c_int,
@@ -55,11 +55,11 @@ unsafe extern "C" {
     fn luau_free_dump(res: *mut LuauBytecodeDumpResult);
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 type CodegenAnnotatorFn =
     unsafe extern "C" fn(*mut c_void, c_int, c_int, *mut usize) -> *const c_char;
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[allow(improper_ctypes)]
 unsafe extern "C" {
     fn luau_codegen_get_assembly(
@@ -332,11 +332,11 @@ pub fn compile_source_remarks(
 
 /// Whether native CodeGen (IR / ASM) disassembly is supported on this platform.
 pub const fn native_disasm_supported() -> bool {
-    !cfg!(any(target_arch = "wasm32", target_os = "ios"))
+    !cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
 }
 
 /// Generates Luau CodeGen IR and/or native assembly text from compiled bytecode.
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 fn compile_native_disasm_inner(
     bytecode: &[u8],
     chunk_name: &str,
@@ -409,7 +409,7 @@ fn compile_native_disasm_inner(
     out
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub fn compile_native_disasm(
     bytecode: &[u8],
     chunk_name: &str,
@@ -431,7 +431,7 @@ pub fn compile_native_disasm(
 
 /// Compiles `source` and produces Luau CodeGen IR and/or native assembly annotated
 /// with the originating Luau source lines and bytecode instructions.
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub fn compile_native_disasm_annotated(
     source: &str,
     opts: &BytecodeDumpOptions,
@@ -543,7 +543,7 @@ pub fn compile_native_disasm_annotated(
     Ok((dump_out, native_res))
 }
 
-#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub fn compile_native_disasm(
     _bytecode: &[u8],
     _chunk_name: &str,
@@ -555,7 +555,7 @@ pub fn compile_native_disasm(
     Err("Native CodeGen disassembly is unavailable on this platform.".to_string())
 }
 
-#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub fn compile_native_disasm_annotated(
     source: &str,
     opts: &BytecodeDumpOptions,

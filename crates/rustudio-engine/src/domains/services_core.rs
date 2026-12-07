@@ -79,6 +79,40 @@ pub(super) fn install(lua: &Lua, rs: &Table) -> mlua::Result<()> {
 /// when the fetch failed).
 static GUAC: std::sync::Mutex<Option<HashMap<String, Option<String>>>> = std::sync::Mutex::new(None);
 
+/// Held while a GUAC bundle is fetched (by a script's read or by
+/// [`prefetch_guac`]): a read that misses the cache waits for a fetch
+/// already under way instead of starting its own.
+static GUAC_FETCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn guac_cached(bundle: &str) -> Option<Option<String>> {
+    GUAC.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(bundle).cloned()
+}
+
+/// Fetches `bundle` into the cache unless it is there; the caller holds GUAC_FETCH.
+fn guac_fill(bundle: &str) -> Option<String> {
+    if let Some(v) = guac_cached(bundle) {
+        return v;
+    }
+    let fetched = fetch_guac(bundle);
+    GUAC.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(bundle.to_string(), fetched.clone());
+    fetched
+}
+
+/// Fetches `bundle` on a thread of its own, so the CoreScripts' first read
+/// (AppChatMain reads `app-policy` as StarterScript starts it: a frame
+/// waited 145 ms on that request, measured) finds it in the cache. The
+/// answer is the one the read would have fetched.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn prefetch_guac(bundle: &'static str) {
+    if cfg!(test) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("guac-prefetch".into()).spawn(move || {
+        let _held = GUAC_FETCH.lock().unwrap_or_else(|e| e.into_inner());
+        guac_fill(bundle);
+    });
+}
+
 /// Persistent `AppStorageService` key-value store across Play sessions so
 /// dismissed CoreScript educational tooltips and preferences stay saved.
 static APP_STORAGE: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
@@ -142,13 +176,19 @@ fn app_storage_flush() {
 /// anonymously (272 keys for app-policy). None when it can't be read; the
 /// caller falls back to its offline default.
 fn guac_policy(lua: &Lua, bundle: &str) -> Option<String> {
-    if let Some(v) = GUAC.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(bundle) {
-        return v.clone();
+    if let Some(v) = guac_cached(bundle) {
+        return v;
     }
     // Tests stay off the network: a bundle not set with set_guac_for_test is unreadable.
-    let fetched = if cfg!(test) { None } else { crate::runtime::outside_budget(lua, || fetch_guac(bundle)) };
-    GUAC.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(bundle.to_string(), fetched.clone());
-    fetched
+    if cfg!(test) {
+        GUAC.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(bundle.to_string(), None);
+        return None;
+    }
+    // (a prefetch under way: its answer)
+    crate::runtime::outside_budget(lua, || {
+        let _held = GUAC_FETCH.lock().unwrap_or_else(|e| e.into_inner());
+        guac_fill(bundle)
+    })
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -425,6 +465,7 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
         "MessageBusService"
             | "MessageBusConnection"
             | "LocalStorageService"
+            | "LinkingService"
             | "StarterGui"
             | "RunService"
             | "IXPService"

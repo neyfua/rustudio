@@ -75,11 +75,12 @@ struct Light {
 
 /// The lights a surface walks: its cell's listing (`listed`), or every
 /// light (the reduced bindings, no grid, or outside the box).
-struct LightSpan { start: u32, end: u32, listed: bool };
+struct LightSpan { start: u32, end: u32, listed: bool, cull: u32 };
 fn light_span(world: vec3<f32>) -> LightSpan {
     var s: LightSpan;
     s.start = 0u;
     s.listed = false;
+    s.cull = 0u;
 //#if STORAGE_LIGHTS
     s.end = u32(g.params.x);
 //#else
@@ -96,6 +97,8 @@ fn light_span(world: vec3<f32>) -> LightSpan {
             s.start = light_cells[at];
             s.end = light_cells[at + 1u];
             s.listed = true;
+            let first = 9u + u32(dims.x * dims.y * dims.z);
+            s.cull = light_cells[7] + 8u * (s.start - first);
         }
     }
 //#endif
@@ -107,6 +110,30 @@ fn light_index(s: LightSpan, j: u32) -> u32 {
 //#endif
     return j;
 }
+/// Whether listing `j` of a listed span gives `world` (facing `n`) no light
+/// at all, from its cull record alone (light_cells.rs), without reading the
+/// light: past its reach, or (point and spot lights: local_light's N·L and
+/// cone) behind the surface or outside the cone, each with a margin so only
+/// exact zeros are skipped; false when not listed.
+fn light_culled(s: LightSpan, j: u32, world: vec3<f32>, n: vec3<f32>) -> bool {
+//#if FULL_BINDINGS
+    if (s.listed) {
+        let o = s.cull + 8u * (j - s.start);
+        let dv = vec3<f32>(bitcast<f32>(light_cells[o]), bitcast<f32>(light_cells[o + 1u]), bitcast<f32>(light_cells[o + 2u])) - world;
+        let r = bitcast<f32>(light_cells[o + 3u]);
+        let d2 = dot(dv, dv);
+        if (d2 >= r * r) { return true; }
+        // (a SurfaceLight, negative reach: lit from its face, wrapped N·L)
+        if (r < 0.0) { return false; }
+        let d = sqrt(d2);
+        if (dot(n, dv) < -1e-4 * d) { return true; }
+        let axis = vec3<f32>(bitcast<f32>(light_cells[o + 4u]), bitcast<f32>(light_cells[o + 5u]), bitcast<f32>(light_cells[o + 6u]));
+        let cosine = bitcast<f32>(light_cells[o + 7u]);
+        return dot(-dv, axis) < (cosine - 1e-4) * d;
+    }
+//#endif
+    return false;
+}
 @group(0) @binding(2) var sky_tex: texture_cube<f32>;
 @group(0) @binding(3) var sky_sampler: sampler;
 // The sun's shadow cascades (sun_shadow.rs): EVSM moments, four tiles.
@@ -117,6 +144,7 @@ fn light_index(s: LightSpan, j: u32) -> u32 {
 struct ShadowSlot {
     vp: array<mat4x4<f32>, 6>, // per face (+X, −X, +Y, −Y, +Z, −Z): view-projection
     pos: vec4<f32>,            // light position, w 1 / Range
+    tile: vec4<f32>,           // x fade-in, yz the light's face block in the atlas (uv), w a face's side (lshadow.rs)
 };
 // (Bindings 14, 15, 17 and 21 are left out of the reduced binding set for
 // OpenGL's 16 texture units / WebGL2 & OpenGL 4.0 without storage buffers: render.rs REDUCED_BINDINGS.)
@@ -128,15 +156,18 @@ struct ShadowSlot {
 @group(0) @binding(17) var<storage, read> lshadow_slots: array<ShadowSlot>;
 //#endif
 @group(0) @binding(20) var localgrid_tex: texture_3d<f32>;
+//#if STANDARD_BINDINGS
 @group(0) @binding(12) var lightocc_tex: texture_3d<f32>;
 // The scene environment probe (env_probe.rs): PrefilteredEnvIndoorTexture
 // and PrefilteredEnvBlendTargetTexture, linear RGB, 128 px, 8 levels.
 @group(0) @binding(13) var indoor_tex: texture_cube<f32>;
+//#endif
 //#if FULL_BINDINGS
 @group(0) @binding(21) var indoor_next: texture_cube<f32>;
 @group(0) @binding(14) var brdf_lut: texture_2d<f32>;
 //#endif
 
+//#if STANDARD_BINDINGS
 @group(2) @binding(0) var glass_scene: texture_2d<f32>;
 @group(2) @binding(1) var glass_depth: texture_2d<f32>;
 
@@ -165,6 +196,7 @@ fn glass_scene_at(world: vec3<f32>, normal: vec3<f32>, alpha: f32) -> vec4<f32> 
     let s = textureSampleLevel(glass_scene, sky_sampler, uv + offset * clamp(behind - projected.w, 0.0, 1.0), 0.0);
     return vec4<f32>(scene_dec(s.rgb), s.a);
 }
+//#endif
 
 fn sq(c: vec3<f32>) -> vec3<f32> {
     return c * c;
@@ -184,6 +216,7 @@ const NEON_GLOW: f32 = 13.286025; // 4 * 1.35^4
 // opaque snapshot (glass_scene) and returned premultiplied: exact over the
 // opaque scene, see-through layers between keep their (1 − alpha) share.
 fn neon_over_scene(glow: vec3<f32>, a: f32, frag: vec2<f32>) -> vec4<f32> {
+//#if STANDARD_BINDINGS
     let k = 0.25 * max(g.params.y, 1e-4);
     let size = vec2<i32>(textureDimensions(glass_scene));
     let behind = max(textureLoad(glass_scene, clamp(vec2<i32>(frag), vec2<i32>(0), size - vec2<i32>(1)), 0).rgb, vec3<f32>(0.0));
@@ -191,6 +224,9 @@ fn neon_over_scene(glow: vec3<f32>, a: f32, frag: vec2<f32>) -> vec4<f32> {
         + (1.0 - a) * sqrt(clamp(behind * k, vec3<f32>(0.0), vec3<f32>(1.0)));
     let blended = e * e / k;
     return vec4<f32>(max(blended - (1.0 - a) * behind, vec3<f32>(0.0)), a);
+//#else
+    return vec4<f32>(glow * a, a);
+//#endif
 }
 // Terrain water: the share of the sun its colour takes (all of it, shadowed,
 // as Studio's LQ water: CB0[15] × skylight shadow), and
@@ -596,7 +632,9 @@ fn unpack3u8_f(p: f32) -> vec3<f32> {
 // passed as plain floats rather than 24-bit bit-packed `flat` varyings (which
 // Qualcomm Adreno 6xx GLES drivers can truncate to 16 bits, zeroing blue).
 struct PartOut {
-    @builtin(position) clip: vec4<f32>,
+    // (invariant: the depth prepass computes the same position from vs_part
+    // in another pipeline)
+    @builtin(position) @invariant clip: vec4<f32>,
     @location(0) p0: vec4<f32>, // xyz = world, w = uv.x
     @location(1) p1: vec4<f32>, // xyz = normal, w = uv.y
     @location(2) p2: vec4<f32>, // xyz = local + half, w = vcol_a
@@ -989,13 +1027,18 @@ fn brdf_ab(rough: f32, nv: f32) -> vec2<f32> {
 /// the skylight (HQ part FS).
 fn env_reflect(r: vec3<f32>, rough: f32, sky: f32, sharp: bool) -> vec3<f32> {
     let m = select(rough * ENV_SPEC_MIP_PER_ROUGHNESS, 0.0, sharp);
-    let top_i = f32(textureNumLevels(indoor_tex)) - 1.0;
-    let lod_i = min(max(top_i - (ATMOS_ENV_CUBE_LEVELS - 1.0), 0.0) + m, top_i);
     let tint = mix(g.sky_grad[1].rgb, g.sky_grad[0].rgb, clamp(r.y * ENV_REFLECT_UP_GAIN, 0.0, 1.0));
     let outside = env_sky_lod(r, m) * tint;
+//#if STANDARD_BINDINGS
+    let top_i = f32(textureNumLevels(indoor_tex)) - 1.0;
+    let lod_i = min(max(top_i - (ATMOS_ENV_CUBE_LEVELS - 1.0), 0.0) + m, top_i);
     // Captured Future FS (Laser Tag door view, event 562): t14 at the
     // reflection's lod, mixed toward t2 by CB0[32].w when that's non-zero.
     var inside = textureSampleLevel(indoor_tex, sky_sampler, r, lod_i).rgb;
+//#else
+    let lod_i = 0.0;
+    var inside = outside;
+//#endif
 //#if FULL_BINDINGS
     if (g.env_spec.w != 0.0) {
         inside = mix(inside, textureSampleLevel(indoor_next, sky_sampler, r, lod_i).rgb, g.env_spec.w);
@@ -1056,11 +1099,15 @@ fn local_light(l: Light, world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
 /// outside it. Nearest, not trilinear: a blurred wall would also block the
 /// way along it.
 fn occ_at(p: vec3<f32>) -> f32 {
+//#if STANDARD_BINDINGS
     let v = vec3<i32>(floor(p / g.lightocc.w - g.lightocc.xyz));
     if (any(v < vec3<i32>(0)) || any(v >= vec3<i32>(textureDimensions(lightocc_tex)))) {
         return 0.0;
     }
     return textureLoad(lightocc_tex, v, 0).r;
+//#else
+    return 0.0;
+//#endif
 }
 
 /// The share of light let through on the way from a to b: one sample per
@@ -1116,6 +1163,9 @@ fn local_lights(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     let span = light_span(world);
     for (var j = span.start; j < span.end; j++) {
+        if (light_culled(span, j, world, n)) {
+            continue;
+        }
         let i = light_index(span, j);
         let l = lights[i];
         var c = local_light(l, world, n);
@@ -1159,7 +1209,9 @@ fn local_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rough: f32,
     }
     let span = light_span(world);
     for (var j = span.start; j < span.end; j++) {
-        let light = lights[light_index(span, j)];
+        if (light_culled(span, j, world, n)) { continue; }
+        let li = light_index(span, j);
+        let light = lights[li];
         var radiance = local_light(light, world, n);
         if (!any(radiance > vec3<f32>(0.0))) { continue; }
         if (light.extra.w >= 0.0) { radiance *= light_shadow(i32(light.extra.w), world); }
@@ -1203,11 +1255,13 @@ fn light_shadow(slot: i32, world: vec3<f32>) -> f32 {
     let clip = lshadow_slots[slot].vp[f] * vec4<f32>(world, 1.0);
     let w = max(clip.w, 1e-4);
     let ndc = clamp(clip.xy / w, vec2<f32>(-1.0), vec2<f32>(1.0));
-    let k = u32(slot) * 6u + f;
-    let cell = vec2<f32>(f32(k % LSHADOW_COLS), f32(k / LSHADOW_COLS));
-    let uv = (cell + ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5)) * LSHADOW_CELL;
+    // (tile: x the shadow's fade-in, 0 while nothing of this light is drawn;
+    // yz its block of 3 × 2 faces in the atlas, w a face's side: lshadow.rs)
+    let t = lshadow_slots[slot].tile;
+    let cell = vec2<f32>(f32(f % 3u), f32(f / 3u));
+    let uv = t.yz + (cell + ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5)) * t.w;
     let m = textureSampleLevel(lshadow_tex, lshadow_sampler, uv, 0.0);
-    return evsm_visibility(m, 2.0 * (w * abs(pos.w)) - 1.0);
+    return mix(1.0, evsm_visibility(m, 2.0 * (w * abs(pos.w)) - 1.0), t.x);
 //#else
     // Reduced bindings: no light shadow atlas (render.rs skips its pass).
     return 1.0;
@@ -1356,6 +1410,12 @@ fn face_studs(objn: vec3<f32>, c: vec3<f32>, size_y: f32, oblique: u32, oblique_
         return c.xz;
     }
     return vec2<f32>(c.x, size_y - c.y);
+}
+
+// The opaque depth prepass (render.rs): depth only, no colour written.
+@fragment
+fn fs_depth_prepass() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
 }
 
 // Scene depth coverage for decals on any host (opaque texels), and for
@@ -2074,6 +2134,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         let sv = lg.x;
         let shadow = select(1.0, sun_visibility_with_voxel(in_world, in_world, lg.y) * sun_cover(), ndl > 0.0);
         c = base * (g.ambient.rgb + g.outdoor.rgb * sv * sky_gain()
+            + select(vec3<f32>(0.0), env_cube(n, sv), spec_pred(32u, g.env_spec.z > 0.5))
             + g.sun_color.rgb * g.sun_dir.w * ndl * shadow * sun_cover());
         if (spec_pred(4u, g.perf.w > 0.5)) {
             c += base * local_grid_light(in_world, geo_n);
@@ -2182,6 +2243,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             let reflection = env_reflect(reflect(-v, n), rough, sv, false)
                 * mix(vec3<f32>(1.0), base, 0.5);
             let grazing = 0.8 * (1.0 - nv) * (1.0 - nv) * clamp(2.0 * alpha, 0.0, 1.0);
+//#if STANDARD_BINDINGS
             var scene = vec4<f32>(0.0);
             if (alpha < 0.999) { scene = glass_scene_at(in_world, n, alpha); }
             let tinted = scene.rgb * mix(vec3<f32>(1.0), sqrt(max(pd.color.rgb, vec3<f32>(0.0))), clamp(2.0 * alpha, 0.0, 1.0));
@@ -2196,6 +2258,12 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             glass_scene_alpha = mix(mix(mix(1.0, scene.a, energy), 1.0, a), 1.0, grazing);
             // Scene is already composited; replace the pixel before applying fog.
             alpha = 1.0;
+//#else
+            let lit = mix(light * base, reflection, refl);
+            let spec = env_reflect(reflect(-v, n), rough, sv, false) * fe * sS + sun_spec;
+            c = mix(lit, reflection, grazing) + spec;
+            alpha = clamp(a + grazing * (1.0 - a), 0.0, 1.0);
+//#endif
         }
     }
     c += material_emission * base;
@@ -3748,19 +3816,16 @@ fn fs_ssao_apply(in: PostOut) -> @location(0) vec4<f32> {
     let d = ssao_lin(raw);
     let o = 2.0 / full;
     let c = ssao_load(in.uv);
-    let n = array<vec4<f32>, 4>(
-        ssao_load(in.uv + vec2<f32>(o.x, 0.0)),
-        ssao_load(in.uv - vec2<f32>(o.x, 0.0)),
-        ssao_load(in.uv + vec2<f32>(0.0, o.y)),
-        ssao_load(in.uv - vec2<f32>(0.0, o.y)),
-    );
-    var m = 0.0;
-    var s = 0.0;
-    for (var i = 0; i < 4; i++) {
-        let k = select(0.0, 1.0, abs(n[i].y - d) < SSAO_UPSAMPLE_DEPTH);
-        m += k;
-        s += n[i].x * k;
-    }
+    let n0 = ssao_load(in.uv + vec2<f32>(o.x, 0.0));
+    let n1 = ssao_load(in.uv - vec2<f32>(o.x, 0.0));
+    let n2 = ssao_load(in.uv + vec2<f32>(0.0, o.y));
+    let n3 = ssao_load(in.uv - vec2<f32>(0.0, o.y));
+    let k0 = select(0.0, 1.0, abs(n0.y - d) < SSAO_UPSAMPLE_DEPTH);
+    let k1 = select(0.0, 1.0, abs(n1.y - d) < SSAO_UPSAMPLE_DEPTH);
+    let k2 = select(0.0, 1.0, abs(n2.y - d) < SSAO_UPSAMPLE_DEPTH);
+    let k3 = select(0.0, 1.0, abs(n3.y - d) < SSAO_UPSAMPLE_DEPTH);
+    let m = k0 + k1 + k2 + k3;
+    let s = n0.x * k0 + n1.x * k1 + n2.x * k2 + n3.x * k3;
     var ao = c.x;
     if (any(textureDimensions(ssao_in) != vec2<u32>(full)) && abs(c.y - d) * m > 0.00004) {
         ao = s / m;

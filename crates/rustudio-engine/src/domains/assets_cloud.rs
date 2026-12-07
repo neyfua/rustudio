@@ -346,19 +346,20 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "__rs_preload_deadline",
         lua.create_function(|_, ()| Ok(rustudio_core::assets::preload_deadline()))?,
     )?;
-    #[cfg(target_arch = "wasm32")]
     {
+        fn mesh_uri_arg(content: &Value) -> Option<String> {
+            match content {
+                Value::String(s) => s.to_str().ok().map(|s| s.to_string()),
+                Value::Number(n) if n.is_finite() && *n > 0.0 => Some(format!("rbxassetid://{}", *n as u64)),
+                Value::Integer(n) if *n > 0 => Some(format!("rbxassetid://{}", *n as u64)),
+                v => opt_ud::<crate::runtime::editable::LContent>(v)
+                    .and_then(|c| c.0.as_uri().map(str::to_string)),
+            }
+        }
         lua.globals().set(
             "__rs_mesh_prefetch_pending",
             lua.create_function(|_, content: Value| {
-                let uri = match &content {
-                    Value::String(s) => s.to_str().ok().map(|s| s.to_string()),
-                    Value::Number(n) if n.is_finite() && *n > 0.0 => Some(format!("rbxassetid://{}", *n as u64)),
-                    Value::Integer(n) if *n > 0 => Some(format!("rbxassetid://{}", *n as u64)),
-                    v => opt_ud::<crate::runtime::editable::LContent>(v)
-                        .and_then(|c| c.0.as_uri().map(str::to_string)),
-                };
-                let Some(uri) = uri else {
+                let Some(uri) = mesh_uri_arg(&content) else {
                     return Ok(false);
                 };
                 if rustudio_core::assets::generated(&uri).is_some()
@@ -369,10 +370,57 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 let Some(a) = rustudio_core::assets::asset_ref(&uri) else {
                     return Ok(false);
                 };
+                if rustudio_core::assets::local_asset_path(a.id).is_some() {
+                    return Ok(false);
+                }
                 Ok(matches!(
                     rustudio_core::assets::public_prefetch(a.id),
                     rustudio_core::assets::Fetch::Pending
                 ))
+            })?,
+        )?;
+        lua.globals().set(
+            "__rs_mesh_collision_pending",
+            lua.create_function(|_, args: mlua::MultiValue| {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = args;
+                    return Ok(false);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let Some(content) = args.front() else {
+                        return Ok(false);
+                    };
+                    let Some(uri) = mesh_uri_arg(content) else {
+                        return Ok(false);
+                    };
+                    // Extract CollisionFidelity from either an EnumItem arg (InsertService)
+                    // or an options table (AssetService). Default is FIDELITY_DEFAULT (0).
+                    let coll_fid = match args.get(1) {
+                        Some(v) => match opt_ud::<crate::ltypes::LEnumItem>(v) {
+                            Some(e) => e.value,
+                            None => match v {
+                                Value::Table(t) => t
+                                    .get::<Value>("CollisionFidelity")
+                                    .ok()
+                                    .and_then(|ev| opt_ud::<crate::ltypes::LEnumItem>(&ev).map(|e| e.value))
+                                    .unwrap_or(rustudio_physics::physics_mesh::FIDELITY_DEFAULT),
+                                _ => rustudio_physics::physics_mesh::FIDELITY_DEFAULT,
+                            },
+                        },
+                        None => rustudio_physics::physics_mesh::FIDELITY_DEFAULT,
+                    };
+                    if coll_fid == rustudio_physics::physics_mesh::FIDELITY_BOX
+                        || coll_fid == rustudio_physics::physics_mesh::FIDELITY_HULL
+                    {
+                        return Ok(false);
+                    }
+                    Ok(matches!(
+                        rustudio_physics::collision::hulls(&uri, coll_fid),
+                        rustudio_physics::collision::Lookup::Pending
+                    ))
+                }
             })?,
         )?;
         lua.globals().set(
@@ -389,9 +437,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             r#"
 local M = __rs_lua_methods
 function M.CreateMeshPartAsync(self, content, ...)
-    local deadline = os.clock() + 30
-    while __rs_mesh_prefetch_pending(content) and os.clock() < deadline do
-        task.wait()
+    if coroutine.isyieldable() then
+        local deadline = os.clock() + 30
+        while __rs_mesh_prefetch_pending(content) and os.clock() < deadline do
+            task.wait()
+        end
+        local coll_deadline = os.clock() + 120
+        while __rs_mesh_collision_pending(content, ...) and os.clock() < coll_deadline do
+            task.wait()
+        end
     end
     return __rs_create_mesh_part_sync(self, content, ...)
 end

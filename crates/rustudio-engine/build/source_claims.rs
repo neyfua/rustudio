@@ -34,6 +34,7 @@ enum Tok {
     EqEq,
     Bang,
     Dot,
+    FatArrow,
     Other,
 }
 
@@ -136,6 +137,10 @@ fn lex(src: &str) -> Vec<Tok> {
                     Tok::OrOr
                 }
                 b'|' => Tok::Pipe,
+                b'=' if b.get(i + 1) == Some(&b'>') => {
+                    i += 1;
+                    Tok::FatArrow
+                }
                 b'=' if b.get(i + 1) == Some(&b'=') => {
                     i += 1;
                     Tok::EqEq
@@ -425,6 +430,15 @@ fn items(toks: &[Tok]) -> Vec<(String, BTreeSet<String>, BTreeSet<String>, Vec<(
         prs.extend(cprs);
         used.extend(cused);
         let args = call_args(body);
+        let mut gated = gated_blocks(body);
+        let arms = match_arms(body);
+        gated.extend(arms.iter().filter(|(_, _, c)| !matches!(c, Some(c) if !c.is_empty())).map(|(a, b, _)| (*a, *b)));
+        // The innermost arm around token `n` that constrains its literals.
+        let arm_at = |n: usize| {
+            arms.iter()
+                .filter(|(a, b, c)| (*a..*b).contains(&n) && !matches!(c, Some(c) if c.is_empty()))
+                .min_by_key(|(a, b, _)| b - a)
+        };
         // (A fn's references start at its body: its signature only names types.)
         let refs_from = if kw == "fn" { body.iter().position(|t| *t == Tok::Open(b'{')).unwrap_or(0) } else { 0 };
         for (n, t) in body.iter().enumerate() {
@@ -438,9 +452,14 @@ fn items(toks: &[Tok]) -> Vec<(String, BTreeSet<String>, BTreeSet<String>, Vec<(
                 // linked.)
                 Tok::Ident(i)
                     if n >= refs_from
+                        && !(matches!(body.get(n + 1), Some(Tok::Open(b'(')))
+                            && gated.iter().any(|(a, b)| (*a..*b).contains(&n))
+                            && !passes_member(body, n + 1))
                         && !(matches!(i.as_str(), "call" | "prop_get" | "newindex")
                             && matches!(n.checked_sub(1).and_then(|p| body.get(p)), Some(Tok::Dot)))
-                        && (matches!(body.get(n + 1), Some(Tok::Open(b'(')) | Some(Tok::Comma) | Some(Tok::Close(b')')))
+                        && ((matches!(body.get(n + 1), Some(Tok::Open(b'(')))
+                            && (!matches!(n.checked_sub(1).and_then(|p| body.get(p)), Some(Tok::Dot)) || passes_member(body, n + 1)))
+                            || matches!(body.get(n + 1), Some(Tok::Comma) | Some(Tok::Close(b')')))
                             || (i.len() > 1 && i.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit()))) =>
                 {
                     ids.insert(i.clone());
@@ -455,7 +474,20 @@ fn items(toks: &[Tok]) -> Vec<(String, BTreeSet<String>, BTreeSet<String>, Vec<(
                         && !args.contains(&n)
                         && !s.chars().any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '"' | '\'')) =>
                 {
-                    words(s, &mut strs)
+                    match arm_at(n) {
+                        // (an arm only the member's own literals reach)
+                        Some((_, _, None)) => {}
+                        // (an arm only these classes reach: the words are
+                        // claimed for them)
+                        Some((_, _, Some(classes))) => {
+                            let mut ws = BTreeSet::new();
+                            words(s, &mut ws);
+                            for c in classes {
+                                prs.extend(ws.iter().map(|w| (c.clone(), w.clone())));
+                            }
+                        }
+                        None => words(s, &mut strs),
+                    }
                 }
                 _ => {}
             }
@@ -512,6 +544,209 @@ fn pair_row(prs: &BTreeSet<(String, String)>) -> String {
     let mut out = String::new();
     for (k, a) in by_key {
         out += &format!("({k:?},{a:?}),");
+    }
+    out
+}
+
+/// Whether the call whose `(` is at `open` passes the member being answered
+/// (`key` / `name`) among its arguments.
+fn passes_member(toks: &[Tok], open: usize) -> bool {
+    let mut depth = 0i32;
+    for t in &toks[open..] {
+        match t {
+            Tok::Open(_) => depth += 1,
+            Tok::Close(_) => {
+                depth -= 1;
+                if depth == 0 {
+                    return false;
+                }
+            }
+            Tok::Ident(x) if x == "key" || x == "name" => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Token ranges of `if` blocks entered only for listed members: the
+/// condition tests `key` / `name` against literals (`key == "A"`,
+/// `matches!(key, "A" | "B")`) with nothing but `&&`. Whatever a call in
+/// such a block answers, it answers for those members, which the condition
+/// already claims; the literals of a callee not handed the member add
+/// nothing.
+fn gated_blocks(toks: &[Tok]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for i in 0..toks.len() {
+        if toks[i] != Tok::Ident("if".into()) {
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut open = None;
+        for (j, t) in toks.iter().enumerate().skip(i + 1) {
+            match t {
+                Tok::Open(b'{') if depth == 0 => {
+                    open = Some(j);
+                    break;
+                }
+                Tok::Open(_) => depth += 1,
+                Tok::Close(_) => depth -= 1,
+                Tok::Semi => break,
+                _ => {}
+            }
+            if depth < 0 {
+                break;
+            }
+        }
+        let Some(open) = open else { continue };
+        let cond = &toks[i + 1..open];
+        let negated = cond
+            .iter()
+            .enumerate()
+            .any(|(j, t)| *t == Tok::Bang && (j == 0 || cond[j - 1] != Tok::Ident("matches".into())));
+        if negated || cond.contains(&Tok::OrOr) || cond.contains(&Tok::Ident("let".into())) {
+            continue;
+        }
+        let member = |j: usize| matches!(&cond[j], Tok::Ident(v) if v == "key" || v == "name");
+        let tested = (0..cond.len()).any(|j| {
+            member(j)
+                && ((cond.get(j + 1) == Some(&Tok::EqEq) && cond.get(j + 2).and_then(word_lit).is_some())
+                    || (j >= 3
+                        && cond[j - 1] == Tok::Open(b'(')
+                        && cond[j - 2] == Tok::Bang
+                        && cond[j - 3] == Tok::Ident("matches".into())
+                        && cond.get(j + 1) == Some(&Tok::Comma)
+                        && cond.get(j + 2).and_then(word_lit).is_some()))
+        });
+        if !tested {
+            continue;
+        }
+        let mut depth = 0i32;
+        for (j, t) in toks.iter().enumerate().skip(open) {
+            match t {
+                Tok::Open(_) => depth += 1,
+                Tok::Close(_) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        out.push((open, j));
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Arms of `match` expressions on the member or the class (`match key`,
+/// `match class`, `match (class, key)`): (body start, body end, classes).
+/// An arm whose pattern lists the member's literals (`"A" | "B" =>`,
+/// `("C", "A") =>`) has no classes: only those members, which its pattern
+/// claims, reach its body, so the body's own literals and the callees it
+/// doesn't hand the member add nothing. An arm whose pattern lists classes
+/// (`"C" =>`, `("C", _) =>`) gives its body's literals to those classes.
+fn match_arms(toks: &[Tok]) -> Vec<(usize, usize, Option<Vec<String>>)> {
+    let ident = |t: Option<&Tok>, names: &[&str]| matches!(t, Some(Tok::Ident(x)) if names.contains(&x.as_str()));
+    let member = ["key", "name"];
+    let mut out = Vec::new();
+    for i in 0..toks.len() {
+        if toks[i] != Tok::Ident("match".into()) {
+            continue;
+        }
+        // The scrutinee: `key`, `class` or `(class, key)`, maybe `.as_str()`.
+        let Some(open) = toks[i + 1..].iter().position(|t| *t == Tok::Open(b'{')).map(|p| p + i + 1) else { continue };
+        let mut scr = &toks[i + 1..open];
+        if scr.len() == 5 && scr[1] == Tok::Dot && ident(scr.get(2), &["as_str", "as_ref"]) {
+            scr = &scr[..1];
+        }
+        // 0 member, 1 class, 2 (class, member)
+        // (`key` is always the member answered; `name` may be another
+        // thing's name, so its arms keep their literals)
+        let by_key = matches!(scr.iter().find(|t| ident(Some(*t), &member)), Some(Tok::Ident(x)) if x == "key");
+        let kind = match scr {
+            [a] if ident(Some(a), &member) => 0,
+            [a] if ident(Some(a), &["class"]) => 1,
+            [Tok::Open(b'('), a, Tok::Comma, b, Tok::Close(b')')] if ident(Some(a), &["class"]) && ident(Some(b), &member) => 2,
+            _ => continue,
+        };
+        // The arms: pattern `=>` body, up to the match's closing brace.
+        let mut j = open + 1;
+        while j < toks.len() && toks[j] != Tok::Close(b'}') {
+            let start = j;
+            let mut depth = 0i32;
+            while j < toks.len() && !(depth == 0 && toks[j] == Tok::FatArrow) {
+                match toks[j] {
+                    Tok::Open(_) => depth += 1,
+                    Tok::Close(_) => depth -= 1,
+                    _ => {}
+                }
+                if depth < 0 {
+                    break;
+                }
+                j += 1;
+            }
+            if j >= toks.len() || toks[j] != Tok::FatArrow {
+                break;
+            }
+            let pat = &toks[start..j];
+            let lits = |p: &[Tok]| -> Option<Vec<String>> {
+                let (v, k) = alts(p, 0)?;
+                (k == p.len()).then_some(v)
+            };
+            let constraint: Option<Vec<String>> = match kind {
+                0 => lits(pat).map(|_| Vec::new()),
+                1 => lits(pat),
+                _ => match pat {
+                    [Tok::Open(b'('), inner @ .., Tok::Close(b')')] => {
+                        let comma = inner.iter().position(|t| *t == Tok::Comma);
+                        comma.and_then(|c| {
+                            let (a, b) = (&inner[..c], &inner[c + 1..]);
+                            let classes = lits(a)?;
+                            if lits(b).is_some() {
+                                Some(Vec::new())
+                            } else if matches!(b, [Tok::Ident(u)] if u == "_") {
+                                Some(classes)
+                            } else {
+                                None
+                            }
+                        })
+                    }
+                    _ => None,
+                },
+            };
+            // The body: a block, or an expression up to `,` at its depth.
+            let body_start = j + 1;
+            let mut depth = 0i32;
+            let mut k = body_start;
+            let block = toks.get(body_start) == Some(&Tok::Open(b'{'));
+            while k < toks.len() {
+                match toks[k] {
+                    Tok::Open(_) => depth += 1,
+                    Tok::Close(_) => {
+                        depth -= 1;
+                        if depth < 0 {
+                            break;
+                        }
+                        if block && depth == 0 {
+                            k += 1;
+                            break;
+                        }
+                    }
+                    Tok::Comma if depth == 0 => break,
+                    _ => {}
+                }
+                k += 1;
+            }
+            match constraint {
+                Some(c) if c.is_empty() && by_key => out.push((body_start, k, None)),
+                Some(c) => out.push((body_start, k, Some(c))),
+                None => {}
+            }
+            j = k;
+            if toks.get(j) == Some(&Tok::Comma) {
+                j += 1;
+            }
+        }
     }
     out
 }

@@ -62,7 +62,7 @@ Folder… (round 15's project folders).
 
 | Item | Studio | rustudio | Status |
 |---|---|---|---|
-| Run-type drop-down | Test, Test Here, Run, Server & Clients | the same; Server & Clients disabled (needs several clients) | done |
+| Run-type drop-down | Test, Test Here, Run, Server & Clients | the same; Server & Clients launches 1 Server + 1–8 in-process Clients (`Player1`..`PlayerN`) with view switcher | done |
 | Play button | starts the selected type | starts the selected type (self-test `run-type-dropdown`) | done |
 | Test Here | the character starts at the camera | first spawn at the camera's position | done |
 | Pause | pauses the session | shown disabled | open |

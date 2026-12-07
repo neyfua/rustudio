@@ -4914,6 +4914,32 @@ pub fn enum_value(lua: &Lua, item: LEnumItem) -> LResult<Value> {
     Ok(Value::UserData(u))
 }
 
+/// The EnumItem userdata `enum_value` hands out, by enum type and value,
+/// so a property read of an enum (Material, …) finds it without making the
+/// item's names or the registry table's text key first.
+#[derive(Default)]
+struct EnumItems(rustc_hash::FxHashMap<(rbx_dom_weak::Ustr, u32), mlua::AnyUserData>);
+
+/// `enum_value(LEnumItem::from_value(enum_type, value))`, the same userdata
+/// (None: no such item).
+pub fn enum_value_of(lua: &Lua, enum_type: &str, value: u32) -> LResult<Option<Value>> {
+    let k = (rustudio_core::doc::key(enum_type), value);
+    if let Some(u) = lua.app_data_ref::<EnumItems>().and_then(|c| c.0.get(&k).cloned()) {
+        return Ok(Some(Value::UserData(u)));
+    }
+    let Some(item) = LEnumItem::from_value(enum_type, value) else { return Ok(None) };
+    let v = enum_value(lua, item)?;
+    if let Value::UserData(u) = &v {
+        if lua.app_data_ref::<EnumItems>().is_none() {
+            lua.set_app_data(EnumItems::default());
+        }
+        if let Some(mut c) = lua.app_data_mut::<EnumItems>() {
+            c.0.insert(k, u.clone());
+        }
+    }
+    Ok(Some(v))
+}
+
 #[cfg(test)]
 mod direct_call_tests {
     /// tools/parity_probe/datatypes/crash.txt: a script that captures the

@@ -124,18 +124,34 @@ pub fn surface_maps(doc: &Document, r: Ref) -> Option<[Option<String>; 3]> {
     maps.iter().any(Option::is_some).then_some(maps)
 }
 
-/// The saved texture-pack asset, when this part has a SurfaceAppearance.
-pub fn surface_appearance_pack(doc: &Document, part: Ref) -> Option<u64> {
+fn sa_pack_id(doc: &Document, sa: Ref) -> Option<u64> {
     if !crate::matpack::enabled() {
         return None;
     }
-    let sa = doc.dom.get_by_ref(part)?.children().iter().copied()
-        .find(|c| doc.class_of(*c).is_some_and(|k| k == "SurfaceAppearance"))?;
     let uri = content_string(doc.prop(sa, "TexturePack"))
         .or_else(|| content_string(doc.prop(sa, "TexturePackContent")))?;
     rustudio_core::assets::asset_ref(&uri)
         .filter(|asset| asset.id != 0 && asset.version.is_none())
         .map(|asset| asset.id)
+}
+
+/// The saved texture-pack asset, when this part has a SurfaceAppearance.
+pub fn surface_appearance_pack(doc: &Document, part: Ref) -> Option<u64> {
+    if !crate::matpack::enabled() {
+        return None;
+    }
+    let mut pack = None;
+    for c in doc.dom.get_by_ref(part)?.children() {
+        if doc.class_of(*c).is_some_and(|k| k == "SurfaceAppearance") {
+            let has_color = content_string(doc.prop(*c, "ColorMap")).is_some()
+                || content_string(doc.prop(*c, "ColorMapContent")).is_some();
+            let p = sa_pack_id(doc, *c);
+            if has_color || p.is_some() {
+                pack = p;
+            }
+        }
+    }
+    pack
 }
 
 /// A SurfaceAppearance's emission: EmissiveMaskContent with
@@ -186,9 +202,7 @@ fn part_surface_tint(doc: &Document, part: Ref) -> Option<[f32; 3]> {
         if doc.class_of(*c).is_some_and(|k| k == "SurfaceAppearance") && !sa_unloaded(doc, *c) {
             let has_color = content_string(doc.prop(*c, "ColorMap")).is_some()
                 || content_string(doc.prop(*c, "ColorMapContent")).is_some();
-            let has_pack = crate::matpack::enabled()
-                && (content_string(doc.prop(*c, "TexturePack")).is_some()
-                    || content_string(doc.prop(*c, "TexturePackContent")).is_some());
+            let has_pack = sa_pack_id(doc, *c).is_some();
             tint = (has_color || has_pack).then(|| surface_tint(doc, *c));
         }
     }
@@ -223,9 +237,7 @@ fn surface_details(
                 // part (Studio).
                 let color_map = content_string(doc.prop(*c, "ColorMap"))
                     .or_else(|| content_string(doc.prop(*c, "ColorMapContent")));
-                let has_pack = crate::matpack::enabled()
-                    && (content_string(doc.prop(*c, "TexturePack")).is_some()
-                        || content_string(doc.prop(*c, "TexturePackContent")).is_some());
+                let has_pack = sa_pack_id(doc, *c).is_some();
                 texture = (color_map.is_some() || has_pack)
                     .then(|| (color_map, kind, surface_tint(doc, *c)));
             }
@@ -1204,7 +1216,19 @@ fn affects_parent_draw(class: &str) -> bool {
                             rig = self.rig_relevant(doc, r, &mut rigged);
                         }
                     }
-                    if inert_prop(ns) {
+                    // A rigid joint's Transform (the Animator's pose, every
+                    // frame of an animated character) moves only the parts it
+                    // joins, and their CFrame marks move and re-pose what
+                    // follows them; the skinned body parts that list the joint
+                    // (skin.rs `lookup`) need it for its C0 / C1 alone. Read as a
+                    // dependency's change, each animated skinned R15 character
+                    // re-read all of its body parts every frame, and those the
+                    // draw budget left for later were drawn where they were
+                    // [measured: a walking R15 avatar, 15 joints re-reading its
+                    // 14 skinned body parts each frame; with a streamed region
+                    // arriving its limbs were drawn up to 1.25 studs off their
+                    // CFrames, none after].
+                    if inert_prop(ns) || (ns == "Transform" && doc.class_of(r).is_some_and(|c| rustudio_core::body::is_rigid_joint(&c))) {
                         continue;
                     }
                     if let Some(&idx) = self.index.get(&r) {
@@ -2415,6 +2439,28 @@ mod tests {
         assert!(c.changed.is_empty() && c.moved.is_empty() && c.restyled.is_empty() && c.removed.is_empty());
     }
 
+    /// The light grid keeps each mesh part's CollisionFidelity until the
+    /// scene re-reads the part (game_view `lightgrid_fids`): a change of it
+    /// must re-read the part.
+    #[test]
+    fn a_collision_fidelity_change_rereads_the_part() {
+        use rbx_dom_weak::types::{CFrame, Enum, Matrix3, Vector3};
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let part = doc.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("MeshId", Variant::String("rbxassetid://2".into()))
+                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, 1.0, 0.0), Matrix3::identity()))),
+        );
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.take_changes();
+        doc.set_prop_live(part, rbx_dom_weak::ustr("CollisionFidelity"), Variant::Enum(Enum::from_u32(1)));
+        scene.sync(&mut doc);
+        assert_eq!(scene.take_changes().changed, vec![part]);
+    }
+
     #[test]
     fn what_a_mesh_is_skinned_to_moving_reposes_it() {
         use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
@@ -2464,6 +2510,90 @@ mod tests {
         let c = scene.take_changes();
         assert_eq!(c.changed, vec![head]);
         assert!(c.reposed.is_empty());
+    }
+
+    /// A skinned R15 body animating: the Animator's Transform on its Waist
+    /// and the CFrame it gives UpperTorso move and re-pose the body parts
+    /// the joint is listed by; none is re-read. Re-read every frame, the
+    /// ones the viewport's draw budget left for later were drawn where they
+    /// had been (a walking avatar's limbs left behind its body).
+    #[test]
+    fn an_animated_joint_reposes_skinned_body_parts_without_rereading_them() {
+        use crate::skin::{cache_base, Base};
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        use rustudio_core::mesh::{Skin, SkinBone};
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let at = |y: f32| Variant::CFrame(CFrame::new(Vector3::new(0.0, y, 0.0), Matrix3::identity()));
+        let model = doc.insert(ws, InstanceBuilder::new("Model").with_name("Avatar"));
+        let part = |doc: &mut Document, name: &str, mesh: &str, y: f32| {
+            doc.insert(
+                model,
+                InstanceBuilder::new("MeshPart")
+                    .with_name(name)
+                    .with_property("MeshId", Variant::String(mesh.into()))
+                    .with_property("Size", Vector3::new(1.0, 1.0, 1.0))
+                    .with_property("InitialSize", Vector3::new(1.0, 1.0, 1.0))
+                    .with_property("CFrame", at(y)),
+            )
+        };
+        let lower = part(&mut doc, "LowerTorso", "rbxassetid://9000001", 2.0);
+        let upper = part(&mut doc, "UpperTorso", "rbxassetid://9000002", 3.0);
+        let waist = doc.insert(
+            upper,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Waist")
+                .with_property("Part0", Variant::Ref(lower))
+                .with_property("Part1", Variant::Ref(upper))
+                .with_property("C0", at(0.5))
+                .with_property("C1", at(-0.5)),
+        );
+        // Each mesh skinned to both body parts across the Waist (S15 / R15).
+        for id in ["rbxassetid://9000001", "rbxassetid://9000002"] {
+            cache_base(id, Base {
+                positions: vec![Vec3::ZERO],
+                normals: vec![Vec3::Z],
+                uvs: vec![glam::Vec2::ZERO],
+                colors: Vec::new(),
+                extent: Vec3::ONE,
+                center: Vec3::ZERO,
+                facs: None,
+                whole: true,
+                firsts: vec![0],
+                corner_unique: vec![0],
+                skin: Skin {
+                    bones: vec![
+                        SkinBone { name: "Root".into(), parent: None, rot: Mat3::IDENTITY, pos: Vec3::ZERO },
+                        SkinBone { name: "LowerTorso".into(), parent: Some(0), rot: Mat3::IDENTITY, pos: Vec3::new(0.0, 2.0, 0.0) },
+                        SkinBone { name: "UpperTorso".into(), parent: Some(1), rot: Mat3::IDENTITY, pos: Vec3::new(0.0, 1.0, 0.0) },
+                    ],
+                    corner_bones: vec![[1, 2, 0, 0]],
+                    corner_weights: vec![[0.5, 0.5, 0.0, 0.0]],
+                    corner_vertex: vec![0],
+                    vertex_bones: Vec::new(),
+                    vertex_weights: Vec::new(),
+                },
+            });
+        }
+        crate::skin::rig_changed();
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.take_changes();
+        assert!(
+            scene.get(upper).is_some_and(|p| p.skinned && p.deps.contains(&waist)),
+            "the Waist is one of UpperTorso's skinning dependencies"
+        );
+
+        // One animation frame: the Waist turns and UpperTorso follows.
+        let turned = Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_x(0.3) }.to_cframe();
+        doc.set_prop_live(waist, rbx_dom_weak::ustr("Transform"), Variant::CFrame(turned));
+        doc.set_prop_live(upper, rbx_dom_weak::ustr("CFrame"), at(3.1));
+        scene.sync(&mut doc);
+        let c = scene.take_changes();
+        assert!(c.changed.is_empty(), "re-read {:?}", c.changed);
+        assert_eq!(c.moved, vec![upper]);
+        let reposed: std::collections::HashSet<Ref> = c.reposed.iter().copied().collect();
+        assert_eq!(reposed, [lower, upper].into_iter().collect());
     }
 
     /// A weld of a map breaking (removed, disabled) is no rig change for

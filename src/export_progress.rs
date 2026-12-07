@@ -107,7 +107,7 @@ fn roblox(doc: &Document, roots: &[Ref], path: &Path) -> Result<Report, String> 
         if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rbxmx")) {
             rbx_xml::to_writer_default(&mut out, &doc.dom, &roots).map_err(|e| e.to_string())?;
         } else {
-            rbx_binary::to_writer(&mut out, &doc.dom, &roots).map_err(|e| e.to_string())?;
+            rustudio_core::doc::binary_to_writer(&mut out, &doc.dom, &roots).map_err(|e| e.to_string())?;
         }
         out.flush().map_err(|e| e.to_string())?;
     }

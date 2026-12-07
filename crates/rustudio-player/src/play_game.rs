@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use egui::{Color32, Rect, Stroke};
+use egui::{Color32, Rect};
 
 use super::*;
 use rustudio_engine::audio::Audio;
@@ -49,12 +49,12 @@ pub struct PlayInput {
 /// Mouse presses accepted by the 3D world. Their matching releases belong
 /// to it even if the pointer moves over a GUI or outside the viewport.
 #[derive(Default)]
-struct WorldMouseButtons {
+pub(crate) struct WorldMouseButtons {
     held: [bool; 2],
 }
 
 impl WorldMouseButtons {
-    fn event(&mut self, button: u8, pressed: bool, accepts_press: bool) -> bool {
+    pub(crate) fn event(&mut self, button: u8, pressed: bool, accepts_press: bool) -> bool {
         let Some(held) = button.checked_sub(1).and_then(|index| self.held.get_mut(usize::from(index))) else {
             return false;
         };
@@ -69,7 +69,7 @@ impl WorldMouseButtons {
         }
     }
 
-    fn is_held(&self, button: u8) -> bool {
+    pub(crate) fn is_held(&self, button: u8) -> bool {
         button.checked_sub(1).and_then(|index| self.held.get(usize::from(index))).copied().unwrap_or(false)
     }
 }
@@ -148,6 +148,8 @@ pub struct GameState {
     /// SoundService:PlayLocalSound calls so far (keys their copies).
     local_plays: u64,
     pub flashes: Vec<Flash>,
+    /// Scheduled `Explosion.Parent = nil` cleanups (`(side, ref, remove_at_time)`).
+    pub explosion_cleanups: Vec<(Side, Ref, f64)>,
     pub chat_open: bool,
     /// True once Roblox's real CoreScripts started in this Play session
     /// (suppresses rustudio's native fallback HUD / Escape menu / hotbar).
@@ -212,6 +214,16 @@ impl GameState {
         if let Some(a) = self.audio.as_mut() {
             a.set_muted(on);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn init_silent_audio(&mut self) {
+        self.audio = Some(Audio::silent());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_audio_local_muted(&self) -> Option<bool> {
+        self.audio.as_ref().map(|a| a.is_local_muted())
     }
 
     /// Whether a Sound with this SoundId is still being played (self-test).
@@ -893,6 +905,10 @@ impl Game {
         let player = s.player;
         let now = s.time;
         let me = self.player_name();
+        // Sync current frame's pointer hit/ray into the client Mouse before
+        // Tool.Activated and Mouse.Button1Down fire so click handlers read
+        // this frame's Mouse.Target / Mouse.Hit instead of the previous frame's.
+        self.sync_client_pointer();
 
         for msg in input.chat {
             // TextChatService chat: the line goes out through the target
@@ -1065,6 +1081,10 @@ impl Game {
     pub(super) fn game_client_inputs(&mut self) {
         self.sync_view_size();
         self.tell_client_equipped();
+        self.sync_client_pointer();
+    }
+
+    fn sync_client_pointer(&mut self) {
         let Some(p) = self.play.as_ref().and_then(|s| s.game.last_pointer) else {
             return;
         };
@@ -1125,41 +1145,76 @@ impl Game {
                 None => return,
             }
         };
-        let mine_server = self
-            .play
-            .as_ref()
-            .and_then(|s| s.character.as_ref().map(|c| c.humanoid));
-        let mine = |h: Ref, ed: &Game| -> bool {
+        let prev_active = self.play.as_ref().map_or(0, |s| s.active_client);
+        let target_client_for = |h: Ref, ed: &Game| -> Option<usize> {
+            let s = ed.play.as_ref()?;
             match side {
-                Side::Server => Some(h) == mine_server,
-                Side::Client => mine_server.and_then(|m| ed.client_of(m)) == Some(h),
+                Side::Server => s.client_of_humanoid(h),
+                Side::Client => {
+                    let mine = s.character.as_ref().map(|c| c.humanoid)?;
+                    (ed.client_of(mine) == Some(h)).then_some(s.active_client)
+                }
             }
         };
+        let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
         for (r, cmd) in reqs.sounds {
-            let (server, client) = match side {
-                Side::Server => (Some(r), self.client_of(r)),
-                Side::Client => (self.server_of(r), Some(r)),
-            };
             if cmd == SoundCmd::PlayLocal {
                 // The client's own instance only (its copy of a server Sound
                 // plays the same asset there).
                 self.sound_command(None, Some(r), cmd);
                 continue;
             }
-            self.sound_command(server, client, cmd);
+            if side == Side::Server && client_count > 1 {
+                for idx in 0..client_count {
+                    self.swap_client(idx);
+                    let client = self.client_of(r);
+                    self.sound_command_inner(Some(r), client, cmd, idx == 0);
+                }
+                self.swap_client(prev_active);
+            } else {
+                let (server, client) = match side {
+                    Side::Server => (Some(r), self.client_of(r)),
+                    Side::Client => (self.server_of(r), Some(r)),
+                };
+                self.sound_command_inner(server, client, cmd, side == Side::Server || client_count <= 1);
+            }
         }
-        if let Some(s) = self.play.as_mut() {
-            s.game.removed_sounds.extend(reqs.removed_sounds);
+        if !reqs.removed_sounds.is_empty() {
+            if side == Side::Server && client_count > 1 {
+                for idx in 0..client_count {
+                    self.swap_client(idx);
+                    if let Some(s) = self.play.as_mut() {
+                        s.game.removed_sounds.extend(reqs.removed_sounds.iter().cloned());
+                    }
+                }
+                self.swap_client(prev_active);
+            } else if let Some(s) = self.play.as_mut() {
+                s.game.removed_sounds.extend(reqs.removed_sounds);
+            }
         }
         for (r, t) in reqs.sound_seeks {
-            let (server, client) = match side {
-                Side::Server => (Some(r), self.client_of(r)),
-                Side::Client => (self.server_of(r), Some(r)),
-            };
-            self.seek_sound(server, client, t);
+            if side == Side::Server && client_count > 1 {
+                for idx in 0..client_count {
+                    self.swap_client(idx);
+                    let client = self.client_of(r);
+                    self.seek_sound(if idx == 0 { Some(r) } else { None }, client, t);
+                }
+                self.swap_client(prev_active);
+            } else {
+                let (server, client) = match side {
+                    Side::Server => (Some(r), self.client_of(r)),
+                    Side::Client => (self.server_of(r), Some(r)),
+                };
+                self.seek_sound(server, client, t);
+            }
         }
+        let server_authority = self.server_authority();
         for (h, target) in reqs.move_to {
-            if mine(h, self) {
+            if let Some(idx) = target_client_for(h, self) {
+                if side == Side::Client && server_authority {
+                    continue;
+                }
+                self.swap_client(idx);
                 if let Some(s) = self.play.as_mut() {
                     s.game.move_target = Some(target);
                 }
@@ -1170,8 +1225,14 @@ impl Game {
                 }
             }
         }
+        // (Server Authority: the client's Humanoid.Jump moves nothing; the
+        // server's Jump comes from the player's ControlState.)
         for h in reqs.jumps {
-            if mine(h, self) {
+            if let Some(idx) = target_client_for(h, self) {
+                if side == Side::Client && server_authority {
+                    continue;
+                }
+                self.swap_client(idx);
                 if let Some(s) = self.play.as_mut() {
                     s.game.jump = true;
                 }
@@ -1197,9 +1258,10 @@ impl Game {
             }
         }
         for (h, tool) in reqs.equip {
-            if !mine(h, self) {
+            let Some(idx) = target_client_for(h, self) else {
                 continue;
-            }
+            };
+            self.swap_client(idx);
             if side == Side::Client {
                 match tool {
                     Some(t) if self.server_of(t).is_none() => {
@@ -1229,38 +1291,50 @@ impl Game {
         }
         for e in reqs.explosions {
             if side == Side::Server {
-                self.explode(e);
+                self.explode(Side::Server, e);
+            } else if self.server_of(e).is_none() {
+                self.explode(Side::Client, e);
             }
         }
         for (h, state) in reqs.change_state {
-            if mine(h, self) {
-                if let Some(s) = self.play.as_mut() {
-                    s.game.forced_state = Some(state);
-                }
-            }
-        }
-        for (seat, h) in reqs.sits {
-            if mine(h, self) {
-                let seat = match side {
-                    Side::Client => self.server_of(seat),
-                    Side::Server => Some(seat),
-                };
-                if let Some(s) = self.play.as_mut() {
-                    s.game.sit_on = seat;
-                }
-            }
-        }
-        for (h, state, on) in reqs.state_enabled {
-            if mine(h, self) {
-                if let Some(s) = self.play.as_mut() {
-                    if on {
-                        s.game.states_off.remove(&state);
-                    } else {
-                        s.game.states_off.insert(state);
+            if let Some(idx) = target_client_for(h, self) {
+                if !(side == Side::Client && server_authority) {
+                    self.swap_client(idx);
+                    if let Some(s) = self.play.as_mut() {
+                        s.game.forced_state = Some(state);
                     }
                 }
             }
         }
+        for (seat, h) in reqs.sits {
+            if let Some(idx) = target_client_for(h, self) {
+                if !(side == Side::Client && server_authority) {
+                    self.swap_client(idx);
+                    let seat = match side {
+                        Side::Client => self.server_of(seat),
+                        Side::Server => Some(seat),
+                    };
+                    if let Some(s) = self.play.as_mut() {
+                        s.game.sit_on = seat;
+                    }
+                }
+            }
+        }
+        for (h, state, on) in reqs.state_enabled {
+            if let Some(idx) = target_client_for(h, self) {
+                if !(side == Side::Client && server_authority) {
+                    self.swap_client(idx);
+                    if let Some(s) = self.play.as_mut() {
+                        if on {
+                            s.game.states_off.remove(&state);
+                        } else {
+                            s.game.states_off.insert(state);
+                        }
+                    }
+                }
+            }
+        }
+        self.swap_client(prev_active);
     }
 
     /// The part an NPC Humanoid moves with.
@@ -1541,7 +1615,7 @@ impl Game {
             s.physics.refresh(parts);
         }
         if let Some(bp) = self.backpack() {
-            if self.doc.exists(e.tool) {
+            if self.doc.dom.get_by_ref(e.tool).is_some_and(|i| !i.parent().is_none()) {
                 self.with_side(Side::Server, |rt, _, _| rt.apply_parent(e.tool, bp));
             }
         }
@@ -1564,26 +1638,50 @@ impl Game {
         let Some(hand_xf) = pose.iter().find(|(r, _)| *r == hand).map(|(_, x)| *x) else {
             return Vec::new();
         };
-        // RightGrip: hand * grip attachment (turned to point forward) * Tool.Grip⁻¹.
-        let att =
-            d.find_named(hand, "RightGripAttachment")
+        // Prefer the live RightGrip Weld's C0/C1 when present so scripts that
+        // edit Tool.Grip* or RightGrip directly drive the visual pose immediately.
+        let right_grip = d.find_named(hand, "RightGrip").filter(|g| {
+            d.class_of(*g).as_deref() == Some("Weld")
+                && matches!(d.prop(*g, "Part1"), Some(Variant::Ref(p1)) if e.offsets.iter().any(|(r, _)| *r == p1))
+        });
+        let (c0, grip) = if let Some(rg) = right_grip {
+            let c0 = match d.prop(rg, "C0") {
+                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                _ => Xform {
+                    pos: Vec3::new(0.0, -1.0, 0.0),
+                    rot: Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                },
+            };
+            let c1 = match d.prop(rg, "C1") {
+                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                _ => Xform {
+                    pos: Vec3::ZERO,
+                    rot: Mat3::IDENTITY,
+                },
+            };
+            (c0, c1)
+        } else {
+            let att = d
+                .find_named(hand, "RightGripAttachment")
                 .and_then(|a| match d.prop(a, "CFrame") {
                     Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
                     _ => None,
                 });
-        let mut c0 = att.unwrap_or(Xform {
-            pos: Vec3::new(0.0, -1.0, 0.0),
-            rot: Mat3::IDENTITY,
-        });
-        if c0.rot.abs_diff_eq(Mat3::IDENTITY, 1e-4) {
-            c0.rot = Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2);
-        }
-        let grip = match d.prop(e.tool, "Grip") {
-            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
-            _ => Xform {
-                pos: Vec3::ZERO,
+            let mut c0 = att.unwrap_or(Xform {
+                pos: Vec3::new(0.0, -1.0, 0.0),
                 rot: Mat3::IDENTITY,
-            },
+            });
+            if c0.rot.abs_diff_eq(Mat3::IDENTITY, 1e-4) {
+                c0.rot = Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+            }
+            let grip = match d.prop(e.tool, "Grip") {
+                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                _ => Xform {
+                    pos: Vec3::ZERO,
+                    rot: Mat3::IDENTITY,
+                },
+            };
+            (c0, grip)
         };
         use rustudio_engine::ltypes::{cf_inv, cf_mul};
         let handle_xf = cf_mul(&cf_mul(&hand_xf, &c0), &cf_inv(&grip));
@@ -1621,92 +1719,283 @@ impl Game {
 
     // --------------------------------------------------------- explosions
 
-    fn explode(&mut self, e: Ref) {
-        let d = &self.doc;
-        let pos = vec3_of(d.prop(e, "Position")).unwrap_or(Vec3::ZERO);
-        let radius = f32_prop(d, e, "BlastRadius", 4.0).max(0.0);
-        let pressure = f32_prop(d, e, "BlastPressure", 500_000.0).max(0.0);
-        let joint_radius =
-            radius * f32_prop(d, e, "DestroyJointRadiusPercent", 1.0).clamp(0.0, 1.0);
-        let Some(ws) = d.workspace() else { return };
-        let mut hits: Vec<(Ref, f32, Vec3)> = Vec::new();
-        for i in d.dom.descendants_of(ws) {
-            if i.class == "Terrain" || !doc::is_a(&i.class, "BasePart") {
-                continue;
-            }
-            let r = i.referent();
-            let Some(xf) = rustudio_render::scene::xform_of(d, r) else {
-                continue;
-            };
-            let size = vec3_of(d.prop(r, "Size")).unwrap_or(Vec3::ONE);
-            let dist = ((xf.pos - pos).length() - size.length() * 0.5).max(0.0);
-            if dist <= radius {
-                hits.push((r, dist, xf.pos));
+    /// Detonates `e` with Studio's Explosion query, Hit, BreakJoints, ForceField,
+    /// impulse, terrain crater, and auto-cleanup rules.
+    fn explode(&mut self, side: Side, e: Ref) {
+        /// Bounding sphere radius with per-axis minimum size `0.05`.
+        fn part_prim_radius(d: &Document, r: Ref, size: Vec3) -> f32 {
+            let s = size.max(Vec3::splat(0.05));
+            let is_ball = d.class_of(r).as_deref() == Some("Part")
+                && matches!(d.prop(r, "Shape"), Some(Variant::Enum(v)) if v.to_u32() == 0);
+            if is_ball {
+                s.min_element() * 0.5
+            } else {
+                s.length() * 0.5
             }
         }
-        let now = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
-        if let Some(s) = self.play.as_mut() {
-            s.game.flashes.push(Flash {
-                pos,
-                radius,
-                born: now,
-            });
+
+        /// Sphere-vs-OBB overlap test.
+        fn sphere_intersects_obb(center: Vec3, radius: f32, xf: &rustudio_core::math::Xform, size: Vec3) -> bool {
+            let half = size.max(Vec3::splat(0.05)) * 0.5;
+            let local = xf.rot.transpose() * (center - xf.pos);
+            let closest = local.clamp(-half, half);
+            (local - closest).length_squared() <= radius * radius
         }
-        // Hit events, a push outward, broken joints and dead humanoids.
-        let mut humanoids: HashSet<Ref> = HashSet::new();
-        let mut break_parts: HashSet<Ref> = HashSet::new();
-        for (r, dist, at) in &hits {
-            let (r, dist, at) = (*r, *dist, *at);
-            self.with_side(Side::Server, |rt, _, _| {
-                rt.fire(e, "Hit", vec![rt.inst(r), Value::Number(dist as f64)])
-            });
-            let anchored = matches!(self.doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
-            if !anchored {
-                let size = vec3_of(self.doc.prop(r, "Size")).unwrap_or(Vec3::ONE);
-                let mass = (size.x * size.y * size.z * mech::PART_DENSITY).max(0.1);
-                let dir = (at - pos).normalize_or(Vec3::Y);
-                let dv = (pressure * mech::EXPLOSION_PUSH / mass).min(mech::EXPLOSION_MAX_SPEED);
-                if let Some(s) = self.play.as_mut() {
-                    let v = s
-                        .physics
-                        .velocities()
-                        .get(&r)
-                        .copied()
-                        .unwrap_or(Vec3::ZERO);
-                    s.physics.set_velocity(r, v + dir * dv);
+
+        /// Walks `r` and its ancestors up to (stopping before) `ws`; returns
+        /// `true` if any node in that chain has a direct `ForceField` child.
+        fn has_forcefield(d: &Document, mut cur: Ref, ws: Ref) -> bool {
+            while !cur.is_none() && cur != ws {
+                if let Some(inst) = d.dom.get_by_ref(cur) {
+                    if inst.children().iter().any(|c| d.class_of(*c).as_deref() == Some("ForceField")) {
+                        return true;
+                    }
+                    cur = inst.parent();
+                } else {
+                    break;
                 }
             }
-            if dist <= joint_radius {
-                break_parts.insert(r);
-                if let Some(model) = self.doc.dom.get_by_ref(r).map(|i| i.parent()) {
-                    if let Some(h) = self.doc.find_child(model, "Humanoid") {
-                        humanoids.insert(h);
+            false
+        }
+
+        let groups = self.play.as_ref().and_then(|s| match side {
+            Side::Server => s.server.as_ref().and_then(|sv| sv.world.as_ref()).map(|w| w.groups.clone()),
+            Side::Client => s.client.as_ref().and_then(|cl| cl.world.as_ref()).map(|w| w.groups.clone()),
+        });
+
+        let query_doc = |d: &Document| {
+            let ws = d.workspace()?;
+            if d.dom.get_by_ref(e).is_none() || !d.is_ancestor(ws, e) {
+                return None;
+            }
+            let pos = vec3_of(d.prop(e, "Position")).unwrap_or(Vec3::ZERO);
+            let radius = f32_prop(d, e, "BlastRadius", 4.0).clamp(0.0, mech::EXPLOSION_BLAST_RADIUS_MAX);
+            let pressure = f32_prop(d, e, "BlastPressure", 500_000.0);
+            let joint_pct = f32_prop(d, e, "DestroyJointRadiusPercent", 1.0).clamp(0.0, 1.0);
+            let explosion_type = match d.prop(e, "ExplosionType") {
+                Some(Variant::Enum(v)) => v.to_u32(),
+                _ => 1, // Enum.ExplosionType.Craters
+            };
+            let time_scale = f32_prop(d, e, "TimeScale", 1.0);
+
+            let mut hits: Vec<(Ref, f32, rustudio_core::math::Xform, Vec3, f32)> = Vec::new();
+            if radius > 0.0 {
+                let max_prim_r = mech::EXPLOSION_MAX_PART_RADIUS_RATIO * radius;
+                let cg_guard = groups.as_ref().and_then(|g| g.lock().ok());
+                for i in d.dom.descendants_of(ws) {
+                    if i.class == "Terrain" || !doc::is_a(&i.class, "BasePart") {
+                        continue;
+                    }
+                    let r = i.referent();
+                    // Skip parts with both CanCollide == false and CanQuery == false.
+                    let can_collide = !matches!(d.prop(r, "CanCollide"), Some(Variant::Bool(false)));
+                    let can_query = !matches!(d.prop(r, "CanQuery"), Some(Variant::Bool(false)));
+                    if !can_collide && !can_query {
+                        continue;
+                    }
+                    // Must collide with Default collision group.
+                    if let Some(ref cg) = cg_guard {
+                        let cg_prop = d.prop(r, "CollisionGroup");
+                        let part_group = match cg_prop.as_ref() {
+                            Some(Variant::String(s)) => s.as_str(),
+                            _ => rustudio_core::collision_groups::DEFAULT,
+                        };
+                        if !cg.collidable(rustudio_core::collision_groups::DEFAULT, part_group) {
+                            continue;
+                        }
+                    }
+                    let Some(xf) = rustudio_render::scene::xform_of(d, r) else {
+                        continue;
+                    };
+                    let size = vec3_of(d.prop(r, "Size")).unwrap_or(Vec3::ONE);
+                    let prim_r = part_prim_radius(d, r, size);
+                    // Ignore parts with primRadius >= 2 * BlastRadius.
+                    if prim_r >= max_prim_r {
+                        continue;
+                    }
+                    if sphere_intersects_obb(pos, radius, &xf, size) {
+                        let center_dist = (xf.pos - pos).length();
+                        hits.push((r, center_dist, xf, size, prim_r));
+                    }
+                }
+            }
+            Some((ws, pos, radius, pressure, joint_pct, explosion_type, time_scale, hits))
+        };
+
+        let Some((ws, pos, radius, pressure, joint_pct, explosion_type, time_scale, hits)) = (match side {
+            Side::Server => query_doc(&self.doc),
+            Side::Client => self.play.as_ref().and_then(|s| s.other_doc.as_ref()).and_then(query_doc),
+        }) else {
+            return;
+        };
+
+        // 1. Fire Explosion.Hit(part, centerDistance) for every qualifying hit part
+        //    (fires even when BlastPressure <= 0).
+        for &(r, center_dist, _, _, _) in &hits {
+            self.with_side(side, |rt, _, _| {
+                rt.fire(e, "Hit", vec![rt.inst(r), Value::Number(center_dist as f64)])
+            });
+        }
+
+        // 2. Blast effects (skipped if BlastPressure <= 0 or BlastRadius <= 0).
+        if pressure > 0.0 && radius > 0.0 {
+            // 2a. BreakJoints within DestroyJointRadiusPercent * BlastRadius
+            //     (skipping parts protected by a ForceField on the part or any ancestor).
+            if joint_pct > 0.0 {
+                let joint_radius = joint_pct * radius;
+                let collect_breaks = |d: &Document| {
+                    let mut break_parts: HashSet<Ref> = HashSet::new();
+                    let mut humanoids: HashSet<Ref> = HashSet::new();
+                    for &(r, _, ref xf, size, _) in &hits {
+                        let in_joint_sphere = if joint_pct >= 1.0 {
+                            true
+                        } else {
+                            sphere_intersects_obb(pos, joint_radius, xf, size)
+                        };
+                        if !in_joint_sphere || has_forcefield(d, r, ws) {
+                            continue;
+                        }
+                        break_parts.insert(r);
+                        if let Some(m) = d.dom.get_by_ref(r).map(|i| i.parent()) {
+                            if let Some(h) = d.find_child(m, "Humanoid") {
+                                // Breaking joints on a character's core rig parts severs Neck/RootJoint and kills it.
+                                let name = d.dom.get_by_ref(r).map(|i| i.name.as_str()).unwrap_or("");
+                                if matches!(name, "Head" | "Torso" | "UpperTorso" | "LowerTorso" | "HumanoidRootPart") {
+                                    humanoids.insert(h);
+                                }
+                            }
+                        }
+                    }
+                    let joints: Vec<Ref> = if break_parts.is_empty() {
+                        Vec::new()
+                    } else {
+                        d.dom
+                            .descendants_of(ws)
+                            .filter(|i| {
+                                matches!(
+                                    i.class.as_str(),
+                                    "Weld" | "ManualWeld" | "Snap" | "Glue" | "WeldConstraint" | "Motor6D" | "Motor"
+                                )
+                            })
+                            .filter(|i| {
+                                ["Part0", "Part1"].iter().any(|p| {
+                                    matches!(i.properties.get(&ustr(p)), Some(Variant::Ref(x)) if break_parts.contains(x))
+                                })
+                            })
+                            .map(|i| i.referent())
+                            .collect()
+                    };
+                    (joints, humanoids)
+                };
+                let (joints, humanoids) = match side {
+                    Side::Server => collect_breaks(&self.doc),
+                    Side::Client => self
+                        .play
+                        .as_ref()
+                        .and_then(|s| s.other_doc.as_ref())
+                        .map(collect_breaks)
+                        .unwrap_or_default(),
+                };
+                let mine = if side == Side::Server {
+                    self.play.as_ref().and_then(|s| s.character.as_ref().map(|c| c.humanoid))
+                } else {
+                    None
+                };
+                self.with_side(side, |rt, _, _| {
+                    for j in &joints {
+                        rt.apply_parent(*j, Ref::none());
+                    }
+                    for h in &humanoids {
+                        rt.set(*h, "Health", Value::Number(0.0));
+                    }
+                });
+                if mine.is_some_and(|m| humanoids.contains(&m)) {
+                    self.kill_character();
+                }
+            }
+
+            // 2b. Blast linear & angular impulses:
+            //     J = dir * primRadius² * BlastPressure * (1 / 4560), applied at part.Position,
+            //     plus T = J * 0.5 * primRadius direct angular impulse.
+            //     Queued on Physics so it applies right after sync/apply_joints split broken joints.
+            if side == Side::Server {
+                let mut impulses: Vec<(Ref, Vec3, Vec3, Vec3)> = Vec::new();
+                for &(r, _, ref xf, _, prim_r) in &hits {
+                    if matches!(self.doc.prop(r, "Anchored"), Some(Variant::Bool(true))) {
+                        continue;
+                    }
+                    let delta = xf.pos - pos;
+                    let dir = if delta.length_squared() > 1e-12 {
+                        delta.normalize()
+                    } else {
+                        Vec3::Y
+                    };
+                    let j_mag = prim_r * prim_r * pressure * mech::EXPLOSION_IMPULSE_SCALE;
+                    let lin_imp = dir * j_mag;
+                    let ang_imp = lin_imp * (mech::EXPLOSION_ANGULAR_IMPULSE_FACTOR * prim_r);
+                    impulses.push((r, lin_imp, xf.pos, ang_imp));
+                }
+                if let Some(s) = self.play.as_mut() {
+                    for (r, lin_imp, at, ang_imp) in impulses {
+                        s.physics.queue_explosion_impulse(r, lin_imp, at, ang_imp);
+                    }
+                }
+            }
+
+            // 2c. Terrain crater carve:
+            //     ExplosionType != NoCraters (0), within [-128000, +128004], skips Water.
+            if explosion_type != 0 {
+                let in_bounds = pos.x - radius < mech::EXPLOSION_CRATER_BOUND_MAX
+                    && pos.y - radius < mech::EXPLOSION_CRATER_BOUND_MAX
+                    && pos.z - radius < mech::EXPLOSION_CRATER_BOUND_MAX
+                    && pos.x + radius > mech::EXPLOSION_CRATER_BOUND_MIN
+                    && pos.y + radius > mech::EXPLOSION_CRATER_BOUND_MIN
+                    && pos.z + radius > mech::EXPLOSION_CRATER_BOUND_MIN;
+                if in_bounds {
+                    let carve_on = |d: &mut Document| -> Option<Ref> {
+                        let terrain_ref = d.find_child(ws, "Terrain")?;
+                        let mut voxels = match rustudio_core::terrain::Voxels::from_dom(&d.dom) {
+                            Some(Ok(v)) => v,
+                            _ => return None,
+                        };
+                        if !voxels.carve_ball_preserve_water(pos.to_array(), radius) {
+                            return None;
+                        }
+                        let blob = voxels.encode();
+                        if let Some(inst) = d.dom.get_by_ref_mut(terrain_ref) {
+                            inst.properties
+                                .insert(ustr("SmoothGrid"), Variant::BinaryString(blob.into()));
+                        }
+                        d.mark_prop(terrain_ref, ustr("SmoothGrid"));
+                        Some(terrain_ref)
+                    };
+                    match side {
+                        Side::Server => {
+                            if let Some(terrain_ref) = carve_on(&mut self.doc) {
+                                self.record(RepOp::Prop(terrain_ref, "SmoothGrid".into()));
+                            }
+                        }
+                        Side::Client => {
+                            if let Some(cd) = self.play.as_mut().and_then(|s| s.other_doc.as_mut()) {
+                                carve_on(cd);
+                            }
+                        }
                     }
                 }
             }
         }
-        let joints: Vec<Ref> = self
-            .doc
-            .dom
-            .descendants_of(ws)
-            .filter(|i| matches!(i.class.as_str(), "Weld" | "ManualWeld" | "Snap" | "Glue" | "WeldConstraint" | "Motor6D" | "Motor"))
-            .filter(|i| ["Part0", "Part1"].iter().any(|p| matches!(i.properties.get(&ustr(p)), Some(Variant::Ref(x)) if break_parts.contains(x))))
-            .map(|i| i.referent())
-            .collect();
-        let mine = self
-            .play
-            .as_ref()
-            .and_then(|s| s.character.as_ref().map(|c| c.humanoid));
-        self.with_side(Side::Server, |rt, _, _| {
-            for j in &joints {
-                rt.apply_parent(*j, Ref::none());
-            }
-            for h in &humanoids {
-                rt.set(*h, "Health", Value::Number(0.0));
-            }
-        });
-        if mine.is_some_and(|m| humanoids.contains(&m)) {
-            self.kill_character();
+
+        // 3. Schedule auto-cleanup: sets Explosion.Parent = nil after
+        //    `(r >= 1 ? 3 - 1/r : 3) / max(TimeScale, 0.01)` s.
+        let duration = if radius >= 1.0 {
+            mech::EXPLOSION_LIFETIME_BASE_S - 1.0 / radius
+        } else {
+            mech::EXPLOSION_LIFETIME_BASE_S
+        };
+        let delay_s = (duration / time_scale.max(mech::EXPLOSION_MIN_TIMESCALE)) as f64;
+        if let Some(s) = self.play.as_mut() {
+            let remove_at = s.time + delay_s;
+            s.game.explosion_cleanups.push((side, e, remove_at));
         }
     }
 
@@ -1763,7 +2052,83 @@ impl Game {
             .map(|r| (&self.doc, r))
     }
 
+    /// Whether the currently active client slot should output audible audio.
+    /// In single-client Play Solo / Run mode this is always true; in multi-client
+    /// only the currently focused/viewed client is audible so N clients never
+    /// layer N copies of the game's audio simultaneously.
+    pub(super) fn active_client_audible(&self) -> bool {
+        let Some(s) = self.play.as_ref() else { return true };
+        if s.client_count <= 1 {
+            true
+        } else if s.multi_window {
+            s.focused_client == Some(s.active_client)
+        } else {
+            s.showing == Side::Client && s.active_client == s.viewed_client
+        }
+    }
+
+    /// Updates per-client local mute across all client slots so only the focused
+    /// / viewed client outputs audio (and Server view in multi-client is silent).
+    pub(crate) fn sync_audio_mutes(&mut self) {
+        let Some(s) = self.play.as_mut() else { return };
+        let multi = s.multi_client || s.client_count > 1;
+        let multi_window = s.multi_window;
+        let focused = s.focused_client;
+        let showing_client = s.showing == Side::Client;
+        let active_idx = s.active_client;
+        let viewed_idx = s.viewed_client;
+        let is_audible = |idx: usize| -> bool {
+            if !multi {
+                true
+            } else if multi_window {
+                focused == Some(idx)
+            } else {
+                showing_client && idx == viewed_idx
+            }
+        };
+        if let Some(a) = s.game.audio.as_mut() {
+            a.set_local_muted(!is_audible(active_idx));
+        }
+        for (idx, slot) in s.client_slots.iter_mut().enumerate() {
+            if let Some(slot) = slot.as_mut() {
+                if let Some(a) = slot.game.audio.as_mut() {
+                    a.set_local_muted(!is_audible(idx));
+                }
+            }
+        }
+    }
+
+    /// Camera position and right axis for 3D audio attenuation/panning of the
+    /// active client (uses that client's own `Workspace.CurrentCamera` so parked
+    /// clients attenuate against their own camera, not the viewed client's).
+    fn active_client_cam_pos_right(&self) -> (Vec3, Vec3) {
+        if let Some(s) = self.play.as_ref().filter(|s| s.client_count > 1) {
+            if let Some(cd) = s.other_doc.as_ref() {
+                if let Some(ws) = cd.workspace() {
+                    let cam = match cd.prop(ws, "CurrentCamera") {
+                        Some(Variant::Ref(r)) if cd.exists(r) => Some(r),
+                        _ => cd.find_child(ws, "Camera"),
+                    };
+                    if let Some(xf) = cam.and_then(|c| rustudio_render::scene::xform_of(cd, c)) {
+                        return (xf.pos, xf.rot.x_axis);
+                    }
+                }
+            }
+        }
+        (self.cam.pos, self.cam.right())
+    }
+
     fn sound_command(&mut self, server: Option<Ref>, client: Option<Ref>, cmd: SoundCmd) {
+        self.sound_command_inner(server, client, cmd, true);
+    }
+
+    fn sound_command_inner(
+        &mut self,
+        server: Option<Ref>,
+        client: Option<Ref>,
+        cmd: SoundCmd,
+        update_server: bool,
+    ) {
         // Keyed by the server Sound when there is one: a Sound made and
         // played on the server in one frame has no client copy yet, and a
         // later Stop (after replication) must reach the same track.
@@ -1797,7 +2162,8 @@ impl Game {
         // The other side's view of the same Sound (the side that asked has
         // set its own in the runtime).
         let stopped = cmd == SoundCmd::Stop;
-        self.set_sound_info(server, client, |inp, r| match cmd {
+        let info_server = server.filter(|_| update_server);
+        self.set_sound_info(info_server, client, |inp, r| match cmd {
             SoundCmd::Play | SoundCmd::Resume => {
                 inp.sound_playing.insert(r);
                 inp.sound_paused.remove(&r);
@@ -1909,17 +2275,20 @@ impl Game {
         }
         match self.sound_bytes(&id) {
             rustudio_core::assets::Fetch::Ready(bytes) => {
+                let (cam_pos, cam_right) = self.active_client_cam_pos_right();
                 let graph = self.sound_doc(server, client).map(|(d, r)| {
                     rustudio_engine::audio_scene::settings(
                         d,
                         r,
-                        self.cam.pos,
-                        self.cam.right(),
+                        cam_pos,
+                        cam_right,
                         self.audio_listener(),
                     )
                 });
+                let audible = self.active_client_audible();
                 let Some(s) = self.play.as_mut() else { return };
                 let audio = s.game.audio.get_or_insert_with(Audio::new);
+                audio.set_local_muted(!audible);
                 let len = audio.length_cached(&bytes);
                 if let Some((groups, settings)) = graph {
                     audio.configure(key, groups, settings);
@@ -1985,11 +2354,13 @@ impl Game {
             use rustudio_core::assets::Fetch;
             match self.sound_bytes(&sound.id) {
                 Fetch::Ready(bytes) => {
+                    let audible = self.active_client_audible();
                     let Some(s) = self.play.as_mut() else { return };
                     s.game.local_plays += 1;
                     let key = sound_key(sound.source)
                         ^ (s.game.local_plays.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
                     let audio = s.game.audio.get_or_insert_with(Audio::new);
+                    audio.set_local_muted(!audible);
                     audio.configure(key, sound.groups, sound.settings);
                     if audio.play(key, bytes, sound.volume, sound.speed, false, sound.position, sound.region).is_ok() {
                         s.game.tracks.insert(key, Track {
@@ -2176,6 +2547,25 @@ impl Game {
             });
         }
 
+        let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
+        let viewed_client = self.play.as_ref().map_or(0, |s| s.viewed_client);
+        if client_count <= 1 {
+            self.game_tick_end_client(now, true);
+        } else {
+            for idx in 0..client_count {
+                self.swap_client(idx);
+                self.game_tick_end_client(now, idx == 0);
+            }
+            self.swap_client(viewed_client);
+        }
+    }
+
+    fn game_tick_end_client(&mut self, now: f64, update_server: bool) {
+        let audible = self.active_client_audible();
+        if let Some(a) = self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
+            a.set_local_muted(!audible);
+        }
+
         // A Sound taken out of the game (Destroy, Debris, Parent = nil)
         // stops, as in Roblox: Place A removes each SoundBank clip with Debris.
         let gone: Vec<u64> = self
@@ -2227,7 +2617,7 @@ impl Game {
         }
 
         // Ended / DidLoop, playback position and 3D volume.
-        let cam = self.cam.pos;
+        let (cam, cam_right) = self.active_client_cam_pos_right();
         let (done, looped) = match self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
             Some(a) => (a.poll_finished(), a.looped_since_poll()),
             None => (Vec::new(), Vec::new()),
@@ -2247,19 +2637,20 @@ impl Game {
                 }
                 continue;
             }
+            let srv = server.filter(|_| update_server);
             // Studio, at the end of a sound that isn't looped: Playing and
             // IsPlaying false, IsPaused true, TimePosition 0, all already so
             // when Ended runs (once, on each side); no Changed signal.
-            self.set_sound_info(server, client, |inp, r| {
+            self.set_sound_info(srv, client, |inp, r| {
                 inp.sound_playing.remove(&r);
                 inp.sound_paused.remove(&r);
                 inp.sound_pos.insert(r, 0.0);
             });
-            self.set_sound_doc(server, client, |i| {
+            self.set_sound_doc(srv, client, |i| {
                 i.properties.insert(ustr("Playing"), Variant::Bool(false));
                 i.properties.insert(ustr("TimePosition"), Variant::Float64(0.0));
             });
-            self.fire_sound_event(server, client, "Ended", &id, None);
+            self.fire_sound_event(srv, client, "Ended", &id, None);
         }
         for (k, count) in looped {
             let Some((server, client, id)) = self
@@ -2271,7 +2662,7 @@ impl Game {
             else {
                 continue;
             };
-            self.fire_sound_event(server, client, "DidLoop", &id, Some(count));
+            self.fire_sound_event(server.filter(|_| update_server), client, "DidLoop", &id, Some(count));
         }
         let tracks: Vec<(u64, Option<Ref>, Option<Ref>, bool)> = self
             .play
@@ -2300,7 +2691,7 @@ impl Game {
                     .and_then(|s| s.game.audio.as_ref())
                     .map(|a| a.position(k))
                     .unwrap_or(0.0);
-                self.set_sound_info(server, client, |inp, r| {
+                self.set_sound_info(server.filter(|_| update_server), client, |inp, r| {
                     inp.sound_pos.insert(r, pos);
                 });
             }
@@ -2309,7 +2700,7 @@ impl Game {
                     f32_prop(d, r, "Volume", 0.5).clamp(0., 10.),
                     f32_prop(d, r, "PlaybackSpeed", 1.),
                     matches!(d.prop(r, "Looped"), Some(Variant::Bool(true))),
-                    rustudio_engine::audio_scene::settings(d, r, cam, self.cam.right(), self.audio_listener()),
+                    rustudio_engine::audio_scene::settings(d, r, cam, cam_right, self.audio_listener()),
                 )
             });
             if let (Some((vol, speed, looped, (groups, settings))), Some(a)) = (
@@ -2323,13 +2714,38 @@ impl Game {
             }
         }
 
-        if let Some(s) = self.play.as_mut() {
+        let due_explosions: Vec<(Side, Ref)> = if let Some(s) = self.play.as_mut() {
             s.game
                 .flashes
                 .retain(|f| now - f.born < mech::EXPLOSION_FLASH_S as f64);
             s.game
                 .chat_log
                 .retain(|(_, t)| now - t < mech::CHAT_SHOW_S as f64);
+            let mut due = Vec::new();
+            s.game.explosion_cleanups.retain(|&(side, e, at)| {
+                if now >= at {
+                    due.push((side, e));
+                    false
+                } else {
+                    true
+                }
+            });
+            due
+        } else {
+            Vec::new()
+        };
+        for (side, e) in due_explosions {
+            let exists = match side {
+                Side::Server => self.doc.dom.get_by_ref(e).is_some(),
+                Side::Client => self
+                    .play
+                    .as_ref()
+                    .and_then(|s| s.other_doc.as_ref())
+                    .is_some_and(|d| d.dom.get_by_ref(e).is_some()),
+            };
+            if exists {
+                self.with_side(side, |rt, _, _| rt.apply_parent(e, Ref::none()));
+            }
         }
         self.update_slots();
     }
@@ -2381,6 +2797,33 @@ impl Game {
             .map(|i| i.referent())
             .filter(|r| !queued.contains(r))
             .collect();
+        let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
+        // Any Explosion saved inside Workspace detonates on Play start.
+        // Skip Explosions already queued by a Script's initial run so they don't detonate twice.
+        let queued_explosions: HashSet<Ref> = self
+            .play
+            .as_ref()
+            .and_then(|s| s.server.as_ref())
+            .and_then(|sv| sv.world.as_ref())
+            .map(|w| w.requests.explosions.iter().copied().collect())
+            .unwrap_or_default();
+        let pre_explosions: Vec<Ref> = self
+            .doc
+            .workspace()
+            .map(|ws| {
+                self.doc
+                    .dom
+                    .descendants_of(ws)
+                    .filter(|i| i.class == "Explosion")
+                    .map(|i| i.referent())
+                    .filter(|r| !queued_explosions.contains(r))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for e in pre_explosions {
+            self.explode(Side::Server, e);
+        }
+        let prev_active = self.play.as_ref().map_or(0, |s| s.active_client);
         for r in sounds {
             if self
                 .doc
@@ -2391,16 +2834,42 @@ impl Game {
                     .find_child(self.doc.dom.root_ref(), "SoundService")
                     .is_some_and(|s| self.doc.is_ancestor(s, r))
             {
-                let client = self.client_of(r);
-                self.sound_command(Some(r), client, SoundCmd::Play);
-                self.set_sound_info(Some(r), client, |inp, x| {
-                    inp.sound_playing.insert(x);
-                });
+                if client_count <= 1 {
+                    let client = self.client_of(r);
+                    self.sound_command(Some(r), client, SoundCmd::Play);
+                    self.set_sound_info(Some(r), client, |inp, x| {
+                        inp.sound_playing.insert(x);
+                    });
+                } else {
+                    for idx in 0..client_count {
+                        self.swap_client(idx);
+                        let client = self.client_of(r);
+                        let srv = (idx == 0).then_some(r);
+                        self.sound_command_inner(Some(r), client, SoundCmd::Play, idx == 0);
+                        self.set_sound_info(srv, client, |inp, x| {
+                            inp.sound_playing.insert(x);
+                        });
+                    }
+                    self.swap_client(prev_active);
+                }
             }
         }
     }
 
     pub(super) fn stop_all_sounds(&mut self) {
+        if let Some(s) = self.play.as_mut() {
+            if let Some(a) = s.game.audio.as_mut() {
+                a.stop_all();
+            }
+            for slot in s.client_slots.iter_mut().flatten() {
+                if let Some(a) = slot.game.audio.as_mut() {
+                    a.stop_all();
+                }
+            }
+        }
+    }
+
+    pub(super) fn stop_active_client_sounds(&mut self) {
         if let Some(a) = self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
             a.stop_all();
         }
@@ -2596,40 +3065,6 @@ impl Game {
             });
         }
         let painter = ui.painter_at(rect);
-        let now = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
-
-        // Explosion flashes.
-        let flashes: Vec<(Vec3, f32, f64)> = self
-            .play
-            .as_ref()
-            .map(|s| {
-                s.game
-                    .flashes
-                    .iter()
-                    .map(|f| (f.pos, f.radius, f.born))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (pos, radius, born) in flashes {
-            let age = ((now - born) as f32 / mech::EXPLOSION_FLASH_S).clamp(0.0, 1.0);
-            if let (Some(c), Some(edge)) = (
-                self.cam.project(rect, pos),
-                self.cam
-                    .project(rect, pos + self.cam.right() * radius.max(1.0) * (0.6 + age)),
-            ) {
-                let a = ((1.0 - age) * 200.0) as u8;
-                painter.circle_filled(
-                    c,
-                    (edge - c).length(),
-                    Color32::from_rgba_unmultiplied(255, 150, 40, a / 2),
-                );
-                painter.circle_stroke(
-                    c,
-                    (edge - c).length(),
-                    Stroke::new(3.0, Color32::from_rgba_unmultiplied(255, 220, 120, a)),
-                );
-            }
-        }
 
         // Hotbar (native fallback only when CoreScripts aren't running).
         let info = self.play_hotbar();
@@ -3019,7 +3454,7 @@ impl Game {
 }
 
 /// Studio's "Disconnected" dialog after Player:Kick.
-fn draw_kicked(painter: &egui::Painter, rect: Rect, msg: &str) {
+pub(crate) fn draw_kicked(painter: &egui::Painter, rect: Rect, msg: &str) {
     painter.rect_filled(rect, 0.0, Color32::from_black_alpha(110));
     let body = if msg.is_empty() {
         "You have been kicked by this experience or its moderators.".to_string()
@@ -3323,5 +3758,211 @@ mod world_mouse_tests {
         assert!(capture.event(2, false, false));
         assert!(capture.is_held(1));
         assert!(capture.event(1, false, false));
+    }
+
+    #[test]
+    fn studio_explosion_defaults_clamps_hit_joints_forcefield_impulse_crater_and_cleanup() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut game = Game::new(None);
+        game.show_core_gui = false;
+        let ws = game.doc.workspace().unwrap();
+        let sss = game.doc.find_child(game.doc.dom.root_ref(), "ServerScriptService").unwrap();
+
+        // Populate Terrain with a Rock block (around y=0..8) and a Water block adjacent,
+        // so we can verify ExplosionType.Craters carves Rock while preserving Water.
+        let terrain_ref = game.doc.find_child(ws, "Terrain").unwrap_or_else(|| {
+            game.doc.dom.insert(ws, InstanceBuilder::new("Terrain"))
+        });
+        let mut vox = rustudio_core::terrain::Voxels::empty();
+        const ROCK: u8 = 8; // MATERIALS[8] == "Rock"
+        vox.fill([-12.0, -4.0, -12.0], [12.0, 8.0, 12.0], ROCK, |p| {
+            (p[0].abs() - 12.0).max(p[1] - 8.0).max(-4.0 - p[1]).max(p[2].abs() - 12.0)
+        });
+        vox.fill([4.0, -4.0, -12.0], [12.0, 8.0, 12.0], rustudio_core::terrain::WATER, |p| {
+            (4.0 - p[0]).max(p[0] - 12.0).max(p[1] - 8.0).max(-4.0 - p[1]).max(p[2].abs() - 12.0)
+        });
+        let blob = vox.encode();
+        if let Some(t) = game.doc.dom.get_by_ref_mut(terrain_ref) {
+            t.properties.insert(ustr("SmoothGrid"), Variant::BinaryString(blob.into()));
+        }
+
+        let script = r#"
+            local e0 = Instance.new("Explosion")
+            assert(e0.BlastPressure == 500000, "default BlastPressure")
+            assert(e0.BlastRadius == 4, "default BlastRadius")
+            assert(e0.DestroyJointRadiusPercent == 1, "default DestroyJointRadiusPercent")
+            assert(e0.ExplosionType == Enum.ExplosionType.Craters, "default ExplosionType")
+            assert(e0.TimeScale == 1, "default TimeScale")
+            assert(e0.Visible == true, "default Visible")
+            assert(e0.LocalTransparencyModifier == 0, "default LTM")
+            e0.BlastRadius = 250
+            assert(e0.BlastRadius == 100, "BlastRadius clamp max 100")
+            e0.BlastRadius = -5
+            assert(e0.BlastRadius == 0, "BlastRadius clamp min 0")
+            e0.DestroyJointRadiusPercent = 2.5
+            assert(e0.DestroyJointRadiusPercent == 1, "DestroyJointRadiusPercent clamp max 1")
+            e0.DestroyJointRadiusPercent = -1
+            assert(e0.DestroyJointRadiusPercent == 0, "DestroyJointRadiusPercent clamp min 0")
+            e0.LocalTransparencyModifier = 3
+            assert(e0.LocalTransparencyModifier == 1, "LTM clamp max 1")
+
+            -- Parts around explosion center (0, 20, 0) with BlastRadius = 10:
+            -- 1. Giant baseplate (primRadius > 20) intersecting sphere -> MUST be ignored.
+            local giant = Instance.new("Part")
+            giant.Name = "Giant"
+            giant.Anchored = true
+            giant.Size = Vector3.new(100, 4, 100)
+            giant.Position = Vector3.new(0, 15, 0)
+            giant.Parent = workspace
+
+            -- 2. Inner part at distance 3 (inside DestroyJointRadiusPercent=0.5 -> 5 studs), welded to anchor.
+            local anchor = Instance.new("Part")
+            anchor.Name = "Anchor"
+            anchor.Anchored = true
+            anchor.Size = Vector3.new(2, 2, 2)
+            anchor.Position = Vector3.new(0, 40, 0)
+            anchor.Parent = workspace
+
+            local inner = Instance.new("Part")
+            inner.Name = "Inner"
+            inner.Size = Vector3.new(2, 2, 2)
+            inner.Position = Vector3.new(3, 20, 0)
+            inner.Parent = workspace
+            local wInner = Instance.new("WeldConstraint")
+            wInner.Name = "InnerWeld"
+            wInner.Part0 = anchor
+            wInner.Part1 = inner
+            wInner.Parent = inner
+
+            -- 3. Outer part at distance 7 along +Z (between 5 and 10) -> Hit + impulse, weld stays intact.
+            local outer = Instance.new("Part")
+            outer.Name = "Outer"
+            outer.Size = Vector3.new(2, 2, 2)
+            outer.Position = Vector3.new(0, 20, 7)
+            outer.Parent = workspace
+            local wOuter = Instance.new("WeldConstraint")
+            wOuter.Name = "OuterWeld"
+            wOuter.Part0 = anchor
+            wOuter.Part1 = outer
+            wOuter.Parent = outer
+
+            -- 4. ForceField-protected part at distance 2 -> Hit fires, weld stays intact!
+            local shieldedModel = Instance.new("Model")
+            shieldedModel.Name = "ShieldedModel"
+            shieldedModel.Parent = workspace
+            local ff = Instance.new("ForceField")
+            ff.Parent = shieldedModel
+            local shielded = Instance.new("Part")
+            shielded.Name = "Shielded"
+            shielded.Size = Vector3.new(2, 2, 2)
+            shielded.Position = Vector3.new(-2, 20, 0)
+            shielded.Parent = shieldedModel
+            local wShielded = Instance.new("WeldConstraint")
+            wShielded.Name = "ShieldedWeld"
+            wShielded.Part0 = anchor
+            wShielded.Part1 = shielded
+            wShielded.Parent = shielded
+
+            -- 5. Unqueryable part (CanCollide=false, CanQuery=false) -> ignored.
+            local ghost = Instance.new("Part")
+            ghost.Name = "Ghost"
+            ghost.CanCollide = false
+            ghost.CanQuery = false
+            ghost.Anchored = true
+            ghost.Size = Vector3.new(2, 2, 2)
+            ghost.Position = Vector3.new(0, 22, 0)
+            ghost.Parent = workspace
+
+            local hits = {}
+            local hitCounts = {}
+            local exp = Instance.new("Explosion")
+            exp.Name = "TestExp"
+            exp.Position = Vector3.new(0, 20, 0)
+            exp.BlastRadius = 10
+            exp.BlastPressure = 500000
+            exp.DestroyJointRadiusPercent = 0.5
+            exp.ExplosionType = Enum.ExplosionType.NoCraters
+            exp.TimeScale = 10 -- cleanup delay = (3 - 0.1) / 10 = 0.29s
+            exp.Hit:Connect(function(part, dist)
+                hits[part.Name] = dist
+                hitCounts[part.Name] = (hitCounts[part.Name] or 0) + 1
+            end)
+            exp.Parent = workspace
+
+            -- Second explosion on Terrain at (2, 2, 0), radius 8, Craters enabled:
+            -- carves Rock at (-2, 2, 0) while preserving Water at (6, 2, 0).
+            local craterExp = Instance.new("Explosion")
+            craterExp.Name = "CraterExp"
+            craterExp.Position = Vector3.new(2, 2, 0)
+            craterExp.BlastRadius = 8
+            craterExp.ExplosionType = Enum.ExplosionType.Craters
+            craterExp.Parent = workspace
+
+            local res = Instance.new("StringValue")
+            res.Name = "ExpResult"
+            res.Parent = workspace
+            task.delay(0.1, function()
+                local ok = (hits["Giant"] == nil)
+                    and (hits["Ghost"] == nil)
+                    and (hits["Inner"] ~= nil and math.abs(hits["Inner"] - 3.0) < 0.05 and hitCounts["Inner"] == 1)
+                    and (hits["Outer"] ~= nil and math.abs(hits["Outer"] - 7.0) < 0.05 and hitCounts["Outer"] == 1)
+                    and (hits["Shielded"] ~= nil and math.abs(hits["Shielded"] - 2.0) < 0.05 and hitCounts["Shielded"] == 1)
+                    and (wInner.Parent == nil)
+                    and (wOuter.Parent ~= nil)
+                    and (wShielded.Parent ~= nil)
+                    -- Studio linear impulse: primRadius^2 * BlastPressure / 4560 = 3 * 500000 / 4560 = 328.95;
+                    -- mass = 8 * 0.7 = 5.6 -> vx ≈ 58.74 studs/s (plus nonzero angular impulse T = J * 0.5 * primRadius).
+                    and (math.abs(inner.AssemblyLinearVelocity.X - 58.74) < 3.0)
+                    and (inner.AssemblyAngularVelocity.Magnitude > 5.0)
+                    and (exp.Parent ~= nil)
+                res.Value = ok and "phase1_ok" or ("phase1_fail:inner=" .. tostring(hits["Inner"]) .. ",outer=" .. tostring(hits["Outer"]) .. ",shield=" .. tostring(hits["Shielded"]) .. ",giant=" .. tostring(hits["Giant"]) .. ",ghost=" .. tostring(hits["Ghost"]) .. ",wI=" .. tostring(wInner.Parent) .. ",wO=" .. tostring(wOuter.Parent) .. ",wS=" .. tostring(wShielded.Parent) .. ",vx=" .. tostring(inner.AssemblyLinearVelocity.X) .. ",ang=" .. tostring(inner.AssemblyAngularVelocity.Magnitude) .. ",expP=" .. tostring(exp.Parent))
+            end)
+            task.delay(0.45, function()
+                if res.Value == "phase1_ok" and exp.Parent == nil then
+                    res.Value = "all_ok"
+                end
+            end)
+        "#;
+        game.doc.dom.insert(
+            sss,
+            InstanceBuilder::new("Script")
+                .with_name("ExplosionParityTest")
+                .with_property("Source", Variant::String(script.into())),
+        );
+        game.start_play_joined();
+        game.fixed_dt = Some(1.0 / 60.0);
+        let ctx = egui::Context::default();
+        for _ in 0..40 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        game.server_front();
+        let srv_ws = game.doc.workspace().unwrap();
+        let res_val = game
+            .doc
+            .find_named(srv_ws, "ExpResult")
+            .and_then(|r| match game.doc.prop(r, "Value") {
+                Some(Variant::String(s)) => Some(s),
+                _ => None,
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            res_val, "all_ok",
+            "Explosion mechanics failed: {res_val}; output: {:?}",
+            game.log.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+
+        // Verify terrain crater carved Rock at (-2, 2, 0) while preserving Water at (6, 2, 0).
+        let after = rustudio_core::terrain::Voxels::from_dom(&game.doc.dom)
+            .expect("terrain SmoothGrid")
+            .expect("decode SmoothGrid");
+        let rock_cell = rustudio_core::terrain::Voxels::world_to_cell([-2.0, 2.0, 0.0]);
+        let water_cell = rustudio_core::terrain::Voxels::world_to_cell([6.0, 2.0, 0.0]);
+        assert_eq!(after.get_raw(rock_cell).0, 0, "Rock voxel inside crater should be carved to Air");
+        assert_eq!(
+            after.get_raw(water_cell).0,
+            rustudio_core::terrain::WATER,
+            "Water voxel inside crater must be preserved"
+        );
+        game.stop_play(&mut ());
     }
 }

@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 use rustudio_core::ios_dialog as rfd;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
@@ -1027,10 +1027,11 @@ impl Editor {
                 ui.label(RichText::new("rustudio").size(if narrow { 15.0 } else { 16.0 }).strong().color(theme::text()));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut label = if self.game.account.signed_in() {
-                    self.game.account.status_short().trim_start_matches("Roblox: ").to_string()
-                } else {
-                    "Sign in".to_string()
+                let mut label = match &self.game.account.state {
+                    crate::account_ui::SessionState::SignedIn(who) => who.clone(),
+                    crate::account_ui::SessionState::Checking(Some(who)) => format!("Checking {who}…"),
+                    crate::account_ui::SessionState::Checking(None) => "Checking…".to_string(),
+                    crate::account_ui::SessionState::SignedOut(_) => "Sign in".to_string(),
                 };
                 if narrow && label.chars().count() > 12 {
                     label = format!("{}…", label.chars().take(11).collect::<String>());
@@ -1565,6 +1566,7 @@ impl Editor {
     /// ("My Templates"; template_prefs.rs).
     fn start_templates_section(&mut self, ui: &mut egui::Ui, searching: bool, touch: bool, todo: &mut Vec<Do>) {
         let signed_in = self.game.account.signed_in();
+        let checking = self.game.account.checking();
         let tab = self.start.template_tab;
         let mine = self.start.tpl_mine;
         let entries = self.start.tpl.entries(&self.start.templates);
@@ -1695,7 +1697,7 @@ impl Editor {
                 todo.push(Do::ShowAll("templates".into()));
             }
         }
-        if !signed_in && signed_out_hidden > 0 && !searching {
+        if !signed_in && !checking && signed_out_hidden > 0 && !searching {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -1993,6 +1995,8 @@ impl Editor {
     fn start_signed_out_or_loading(&self, ui: &mut egui::Ui, touch: bool, todo: &mut Vec<Do>) {
         if self.game.account.signed_in() {
             ui.label(RichText::new("Loading…").color(theme::text_dim()));
+        } else if self.game.account.checking() {
+            ui.label(RichText::new("Checking Roblox session…").color(theme::text_dim()));
         } else {
             ui.label(RichText::new(signed_out()).color(theme::text_dim()));
             let btn = egui::Button::new("Sign in…").min_size(Vec2::new(0.0, if touch { 34.0 } else { 24.0 }));
@@ -2066,7 +2070,7 @@ impl Editor {
             Some(Err(e)) => {
                 ui.label(RichText::new(e).color(theme::warn()));
                 let btn = egui::Button::new("Sign in…").min_size(Vec2::new(0.0, if touch { 34.0 } else { 24.0 }));
-                if !self.game.account.signed_in() && ui.add(btn).clicked() {
+                if !self.game.account.signed_in() && !self.game.account.checking() && ui.add(btn).clicked() {
                     todo.push(Do::Account);
                 }
                 return;

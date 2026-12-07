@@ -396,7 +396,15 @@ pub fn list_url(r: &ListReq, user_id: u64, cursor: Option<&str>) -> String {
                 }
             }
             for c in &f.contains {
-                u.push_str(&format!("&includedInstanceTypes={}", enc(c)));
+                let api_type = match c.as_str() {
+                    "Scripts" => "Script",
+                    "MeshParts" => "MeshPart",
+                    "Decals" => "Decal",
+                    "Tools" => "Tool",
+                    "Animations" => "Animation",
+                    other => other,
+                };
+                u.push_str(&format!("&includedInstanceTypes={}", enc(api_type)));
             }
             match &r.source {
                 Source::Creator { id, group } => u.push_str(&format!("&{}={id}", if *group { "groupId" } else { "userId" })),
@@ -831,9 +839,10 @@ pub mod tests {
         r.filters.include_unverified = true;
         r.filters.facets = vec!["pine".into()];
         r.filters.free_only = true;
+        r.filters.contains = vec!["Decals".into(), "Scripts".into(), "Audio".into()];
         r.category_path = Some("3d__nature".into());
         let u = list_url(&r, 1, Some("abc="));
-        assert!(u.contains("&sortCategory=Ratings&includeOnlyVerifiedCreators=false&categoryPath=3d__nature&facets=pine&maxPriceCents=0&pageToken=abc%3D"), "{u}");
+        assert!(u.contains("&sortCategory=Ratings&includeOnlyVerifiedCreators=false&categoryPath=3d__nature&facets=pine&maxPriceCents=0&includedInstanceTypes=Decal&includedInstanceTypes=Script&includedInstanceTypes=Audio&pageToken=abc%3D"), "{u}");
         let a = ListReq::store(Kind::Animation, "walk");
         assert!(list_url(&a, 1, None).starts_with("https://apis.roblox.com/toolbox-service/v1/marketplace/24?keyword=walk&limit=30"));
         let inv = ListReq { source: Source::Inventory { group: None }, ..ListReq::store(Kind::Audio, "") };

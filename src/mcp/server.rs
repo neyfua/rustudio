@@ -67,7 +67,6 @@ impl ToolResult {
 pub enum ReplySink {
     #[cfg(not(target_arch = "wasm32"))]
     Channel(Sender<ToolResult>),
-    #[cfg(target_arch = "wasm32")]
     Web { req_id: String, rpc_id: J },
 }
 
@@ -501,8 +500,9 @@ mod tests {
         let jobs = std::mem::replace(&mut server.jobs, channel().1);
         std::thread::spawn(move || {
             while let Ok(job) = jobs.recv() {
-                let ReplySink::Channel(reply) = job.reply;
-                let _ = reply.send(ToolResult::text(format!("ran {}", job.tool)));
+                if let ReplySink::Channel(reply) = job.reply {
+                    let _ = reply.send(ToolResult::text(format!("ran {}", job.tool)));
+                }
             }
         });
         let post = |auth: Option<&str>, body: &str| -> (String, String) {

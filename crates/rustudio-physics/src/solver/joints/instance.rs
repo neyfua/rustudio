@@ -57,7 +57,7 @@ impl End {
 }
 
 /// Roblox properties of each class, as the Instance holds them (degrees as degrees).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Class {
     Hinge { actuator: u32, ang_resp: f32, ang_speed: f32, ang_vel: f32, lower: f32, upper: f32, motor_max_acc: f32, motor_max_torque: f32, restitution: f32, servo_max_torque: f32, target: f32, limits: bool },
     BallSocket { max_friction: f32, restitution: f32, twist_lower: f32, twist_upper: f32, upper: f32, limits: bool, twist_limits: bool },
@@ -158,7 +158,7 @@ pub struct RotatePState {
 
 /// CylindricalConstraint's rotation part (its second apply table Studio, sub-object
 /// Inst; JOINT I.3 [J2]).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CylAngular {
     pub actuator: u32,
     pub resp: f32,

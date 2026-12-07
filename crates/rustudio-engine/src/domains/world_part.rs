@@ -331,13 +331,14 @@ fn pick_root(d: &Document, members: &[Ref]) -> (Ref, bool) {
     if let Some(a) = members.iter().find(|r| anchored(d, **r)) {
         return (*a, true);
     }
-    // Studio Section 4 oracle: Anchored > non-Massless > RootPriority > bounding volume.
+    // Studio: Anchored > non-Massless > RootPriority > largest face with the
+    // seat / HumanoidRootPart / Torso multipliers (`physics::root_weight`).
     let key = |r: Ref| {
         let s = v3p(d, r, "Size").unwrap_or(Vec3::ONE);
         (
             !boolp(d, r, "Massless", false),
             rustudio_render::scene::f32_of(d.prop(r, "RootPriority")).unwrap_or(0.0) as i32,
-            s.x * s.y * s.z,
+            rustudio_physics::physics::root_weight(d, r),
             s.max_element(),
         )
     };
@@ -446,8 +447,9 @@ impl Graph {
                     }
                     if structural_prop(n) {
                         self.touch(d, r, &mut dj, &mut dp);
-                    } else if n == "Size" && self.in_multi(r) {
-                        // the root pick weighs bounding volume among joined parts
+                    } else if (n == "Size" || n == "Name") && self.in_multi(r) {
+                        // the root pick weighs each joined part's largest face,
+                        // and its name (HumanoidRootPart, Torso)
                         dp.insert(r);
                     }
                 }
@@ -893,7 +895,7 @@ pub fn with_graph<R>(d: &Document, f: impl FnOnce(&Graph) -> R) -> R {
                 i
             }
             None => {
-                if gs.len() >= 4 {
+                if gs.len() >= 16 {
                     gs.remove(0);
                 }
                 gs.push((d.id, build(d)));
@@ -1501,9 +1503,28 @@ pub fn server_owned_roots(doc_id: u64) -> Vec<Ref> {
     OWNERS.with(|o| o.borrow().iter().filter(|((d, _), w)| *d == doc_id && !w.auto && w.player.is_none()).map(|((_, r), _)| *r).collect())
 }
 
+/// Clears any explicit `SetNetworkOwner(player)` assignments and join timing
+/// for a departing player so their assemblies fall back to Auto/Server.
+pub fn clear_player_owners(doc_id: u64, player: Ref) {
+    if player.is_none() {
+        return;
+    }
+    OWNERS.with(|o| {
+        o.borrow_mut()
+            .retain(|(d, _), w| !(*d == doc_id && w.player == player));
+    });
+    JOINED.with(|j| {
+        j.borrow_mut().remove(&(doc_id, player));
+    });
+}
+
 const NO_WS: &str = "Can only call Network Ownership API on a part that is descendent of Workspace";
 const NO_ANCHORED: &str =
     "Network Ownership API cannot be called on Anchored parts or parts welded to Anchored parts.";
+const NO_SA_SET_OWNER: &str =
+    "Can not call BasePart:SetNetworkOwner() when workspace.AuthorityMode = Enums.AuthorityMode.Server.";
+const NO_SA_OWNERSHIP_API: &str =
+    "Can not call Network Ownership API when workspace.AuthorityMode = Enums.AuthorityMode.Server.";
 
 /// Studio's checks before any ownership call: Err(message).
 fn ownership_check(d: &Document, r: Ref) -> Result<Ref, &'static str> {
@@ -1714,6 +1735,9 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                     v => opt_inst(&v).ok_or_else(|| rt_err("Unable to cast value to Object"))?,
                 };
                 let w = world(lua)?;
+                if w.authority.server {
+                    return Err(rt_err(NO_SA_SET_OWNER));
+                }
                 let d = w.d();
                 let root = ownership_check(d, this).map_err(rt_err)?;
                 let player = if d.class_of(who).is_some_and(|c| c == "Player") { who } else { Ref::none() };
@@ -1724,6 +1748,9 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         "SetNetworkOwnershipAuto" if part => {
             (|| {
                 let w = world(lua)?;
+                if w.authority.server {
+                    return Err(rt_err(NO_SA_OWNERSHIP_API));
+                }
                 let d = w.d();
                 let root = ownership_check(d, this).map_err(rt_err)?;
                 OWNERS.with(|o| o.borrow_mut().insert((d.id, root), Owner { player: Ref::none(), auto: true }));
@@ -1732,30 +1759,41 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         }
         "GetNetworkOwner" | "GetNetworkOwnershipAuto" if part => {
             (|| {
-                let (owner, doc_id, root) = {
+                let (owner, doc_id, root, server_authority) = {
                     let w = world(lua)?;
                     let d = w.d();
                     let root = ownership_check(d, this).map_err(rt_err)?;
                     let set = OWNERS.with(|o| o.borrow().get(&(d.id, root)).copied());
+                    // Server Authority: the server owns everything (Studio 0.749,
+                    // measured: nil and auto for the character and a car).
+                    let set = if w.authority.server { None } else { set };
                     let owner = match set {
+                        _ if w.authority.server => Ref::none(),
                         Some(o) if !o.auto => o.player,
                         _ if in_dead_character(d, this) => Ref::none(),
                         _ => character_owner(d, this)
                             .or_else(|| auto_owner(&w, d, root))
                             .unwrap_or_else(Ref::none),
                     };
-                    (owner, d.id, root)
+                    (owner, d.id, root, w.authority.server)
                 };
                 if name == "GetNetworkOwner" {
                     inst_value(lua, owner).and_then(one)
                 } else {
-                    let auto = OWNERS.with(|o| o.borrow().get(&(doc_id, root)).is_none_or(|o| o.auto));
+                    let auto = server_authority
+                        || OWNERS.with(|o| o.borrow().get(&(doc_id, root)).is_none_or(|o| o.auto));
                     one(Value::Boolean(auto))
                 }
             })()
         }
         "CanSetNetworkOwnership" if part => {
             let w = world(lua).ok()?;
+            if w.authority.server {
+                return Some(
+                    lua.create_string(NO_SA_OWNERSHIP_API)
+                        .map(|s| MultiValue::from_iter([Value::Boolean(false), Value::String(s)])),
+                );
+            }
             let r = match ownership_check(w.d(), this) {
                 Ok(_) => Ok(MultiValue::from_iter([Value::Boolean(true), Value::Nil])),
                 Err(m) => lua

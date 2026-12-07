@@ -101,6 +101,50 @@ pub fn cursor_context(src: &str, at: usize) -> CursorContext {
     let b = src.as_bytes();
     let at = at.min(b.len());
     let mut i = 0usize;
+    let mut interp_depths: Vec<usize> = Vec::new();
+
+    // Scans a backtick string segment starting at `seg_start` (either right after
+    // the opening `` ` `` with `inclusive_start = false` where `start` is the
+    // backtick, or right after a closing interpolation `}` with
+    // `inclusive_start = true`). Returns `Ok(next_i)` to keep scanning or
+    // `Err(ctx)` if `at` falls inside this string segment.
+    let scan_backtick = |start: usize,
+                         mut cur: usize,
+                         inclusive_start: bool,
+                         interp_depths: &mut Vec<usize>|
+     -> Result<usize, CursorContext> {
+        while cur < b.len() && b[cur] != b'`' && b[cur] != b'\n' {
+            if b[cur] == b'\\' && cur + 1 < b.len() && b[cur + 1] != b'\n' {
+                cur += 2;
+            } else if b[cur] == b'{' {
+                let in_seg = if inclusive_start {
+                    at >= start && at <= cur
+                } else {
+                    at > start && at <= cur
+                };
+                if in_seg {
+                    return Err(CursorContext::String { quote: Some('`') });
+                }
+                interp_depths.push(0);
+                return Ok(cur + 1);
+            } else {
+                cur += 1;
+            }
+        }
+        let closed = cur < b.len() && b[cur] == b'`';
+        let end = if closed { cur + 1 } else { cur.min(b.len()) };
+        let in_seg = match (inclusive_start, closed) {
+            (false, true) => at > start && at < end,
+            (false, false) => at > start && at <= end,
+            (true, true) => at >= start && at < end,
+            (true, false) => at >= start && at <= end,
+        };
+        if in_seg {
+            return Err(CursorContext::String { quote: Some('`') });
+        }
+        Ok(end)
+    };
+
     while i < b.len() && i <= at {
         let c = b[i];
         if c == b'-' && b.get(i + 1) == Some(&b'-') {
@@ -126,7 +170,12 @@ pub fn cursor_context(src: &str, at: usize) -> CursorContext {
                 }
                 i = (end + 1).min(b.len());
             }
-        } else if c == b'"' || c == b'\'' || c == b'`' {
+        } else if c == b'`' {
+            match scan_backtick(i, i + 1, false, &mut interp_depths) {
+                Ok(next) => i = next,
+                Err(ctx) => return ctx,
+            }
+        } else if c == b'"' || c == b'\'' {
             let start = i;
             i += 1;
             while i < b.len() && b[i] != c && b[i] != b'\n' {
@@ -142,6 +191,26 @@ pub fn cursor_context(src: &str, at: usize) -> CursorContext {
                 return CursorContext::String { quote: Some(c as char) };
             }
             i = end;
+        } else if c == b'{' {
+            if let Some(d) = interp_depths.last_mut() {
+                *d += 1;
+            }
+            i += 1;
+        } else if c == b'}' {
+            i += 1;
+            if let Some(d) = interp_depths.last_mut() {
+                if *d > 0 {
+                    *d -= 1;
+                } else {
+                    interp_depths.pop();
+                    if i <= at {
+                        match scan_backtick(i, i, true, &mut interp_depths) {
+                            Ok(next) => i = next,
+                            Err(ctx) => return ctx,
+                        }
+                    }
+                }
+            }
         } else if c == b'[' {
             if let Some((body_start, closed_end)) = scan_long_bracket(src, i) {
                 match closed_end {

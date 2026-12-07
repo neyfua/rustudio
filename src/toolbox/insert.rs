@@ -491,7 +491,7 @@ pub fn route_roots(dom: &WeakDom, roots: &[Ref], sub_types: &[String]) -> Routed
 /// Encodes `refs` of `dom` as binary model bytes (for Document::paste_groups).
 pub fn encode(dom: &WeakDom, refs: &[Ref]) -> Vec<u8> {
     let mut out = Vec::new();
-    let _ = rbx_binary::to_writer(&mut out, dom, refs);
+    let _ = rustudio_core::doc::binary_to_writer(&mut out, dom, refs);
     out
 }
 

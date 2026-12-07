@@ -12,15 +12,24 @@ use std::path::PathBuf;
 pub fn home() -> PathBuf {
     #[cfg(target_arch = "wasm32")]
     return PathBuf::from("/rustudio");
-    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[cfg(target_os = "android")]
+    {
+        if let Some(d) = crate::android_ffi::files_dir() {
+            return d;
+        }
+        return std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+    }
+    #[cfg(all(unix, not(target_arch = "wasm32"), not(target_os = "android")))]
     let home = std::env::var_os("HOME").map(PathBuf::from);
     #[cfg(all(not(unix), not(target_arch = "wasm32")))]
     let home = dirs::home_dir();
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     home.unwrap_or_else(|| PathBuf::from("."))
 }
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 fn xdg(var: &str, fallback: &str) -> PathBuf {
     std::env::var_os(var)
         .filter(|v| !v.is_empty())
@@ -36,9 +45,11 @@ pub fn data() -> PathBuf {
     return home().join("data");
     #[cfg(target_os = "ios")]
     return home().join("Library/Application Support");
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios")))]
+    #[cfg(target_os = "android")]
+    return home().join("data");
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     return home().join(".local/share");
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", all(unix, not(target_os = "macos"), not(target_os = "ios")))))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     return dirs::data_local_dir().unwrap_or_else(home);
 }
 
@@ -48,9 +59,11 @@ pub fn config() -> PathBuf {
     return home().join("config");
     #[cfg(target_os = "ios")]
     return home().join("Library/Application Support");
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios")))]
+    #[cfg(target_os = "android")]
+    return home().join("config");
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     return xdg("XDG_CONFIG_HOME", ".config");
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", all(unix, not(target_os = "macos"), not(target_os = "ios")))))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     return dirs::config_dir().unwrap_or_else(home);
 }
 
@@ -60,9 +73,11 @@ pub fn state() -> PathBuf {
     return home().join("state");
     #[cfg(target_os = "ios")]
     return home().join("Library/Application Support");
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios")))]
+    #[cfg(target_os = "android")]
+    return home().join("state");
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     return xdg("XDG_STATE_HOME", ".local/state");
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", all(unix, not(target_os = "macos"), not(target_os = "ios")))))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     return dirs::data_local_dir().unwrap_or_else(home);
 }
 
@@ -72,9 +87,11 @@ pub fn cache() -> PathBuf {
     return home().join("cache");
     #[cfg(target_os = "ios")]
     return home().join("Library/Caches");
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios")))]
+    #[cfg(target_os = "android")]
+    return crate::android_ffi::cache_dir().unwrap_or_else(|| home().join("cache"));
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     return xdg("XDG_CACHE_HOME", ".cache");
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", all(unix, not(target_os = "macos"), not(target_os = "ios")))))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     return dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
 }
 
@@ -84,9 +101,11 @@ pub fn pictures() -> PathBuf {
     return home().join("pictures");
     #[cfg(target_os = "ios")]
     return home().join("Documents/Screenshots");
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios")))]
+    #[cfg(target_os = "android")]
+    return home().join("screenshots");
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     return home().join("Pictures");
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", all(unix, not(target_os = "macos"), not(target_os = "ios")))))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     return dirs::picture_dir().unwrap_or_else(|| home().join("Pictures"));
 }
 
@@ -124,6 +143,15 @@ pub fn windows_studio_install() -> Option<PathBuf> {
 /// `Contents/Resources`, in `../share/rustudio` (an install prefix), else the
 /// source tree it was built from (`cargo run`).
 pub fn resource(name: &str) -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        if let Some(dir) = crate::android_ffi::resource_dir() {
+            let p = dir.join(name);
+            if p.exists() {
+                return p;
+            }
+        }
+    }
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|e| e.canonicalize().ok())

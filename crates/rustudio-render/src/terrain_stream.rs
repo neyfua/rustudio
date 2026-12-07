@@ -55,6 +55,14 @@ impl StreamBudget {
                 per_frame_batch: 4,
                 eager_small_limit: 32,
             }
+        } else if cfg!(any(target_os = "ios", target_os = "android")) {
+            Self {
+                max_chunks: 384,
+                max_bytes: 80 * 1024 * 1024,
+                first_frame_batch: 32,
+                per_frame_batch: 16,
+                eager_small_limit: 48,
+            }
         } else {
             Self {
                 max_chunks: 1024,
@@ -75,6 +83,14 @@ impl StreamBudget {
                 first_frame_batch: 8,
                 per_frame_batch: 4,
                 eager_small_limit: 16,
+            }
+        } else if cfg!(any(target_os = "ios", target_os = "android")) {
+            Self {
+                max_chunks: 192,
+                max_bytes: 40 * 1024 * 1024,
+                first_frame_batch: 16,
+                per_frame_batch: 8,
+                eager_small_limit: 24,
             }
         } else {
             Self {
@@ -110,6 +126,10 @@ pub struct ChunkStreamer {
     empty: FxHashSet<[i32; 3]>,
     /// Candidates modified by an edit that must be re-meshed even if resident/empty.
     dirty: FxHashSet<[i32; 3]>,
+    /// Resident chunks whose voxels changed with no one waiting on them
+    /// (terrain streamed in or out, or arriving by chunk): meshed again at the
+    /// streaming rate, nearest first, not all in the next frame as `dirty`.
+    stale: FxHashSet<[i32; 3]>,
     ranked_cam: Option<Vec3>,
     /// Queued desired chunks ordered farthest-first so `.pop()` yields highest priority.
     desired_queue: Vec<[i32; 3]>,
@@ -127,6 +147,7 @@ impl ChunkStreamer {
             resident_bytes: 0,
             empty: Default::default(),
             dirty: Default::default(),
+            stale: Default::default(),
             ranked_cam: None,
             desired_queue: Vec::new(),
             cutoff_dist_sq: f32::INFINITY,
@@ -150,6 +171,7 @@ impl ChunkStreamer {
         self.resident_bytes = 0;
         self.empty.clear();
         self.dirty.clear();
+        self.stale.clear();
         self.ranked_cam = None;
         self.desired_queue.clear();
         self.cutoff_dist_sq = f32::INFINITY;
@@ -180,6 +202,24 @@ impl ChunkStreamer {
         keys: &[[i32; 3]],
         has_surface: impl Fn([i32; 3]) -> bool,
     ) -> Vec<[i32; 3]> {
+        self.apply(keys, has_surface, true)
+    }
+
+    /// Applies chunks that changed with no one waiting on them (terrain
+    /// streamed in or out, or arriving by chunk) as `apply_dirty` does, except
+    /// that the ones still drawn are marked stale: meshed again at the
+    /// streaming rate, nearest first, instead of all in the next frame (a row
+    /// of chunks streaming in at the edge of the streaming radius remeshed
+    /// some sixty chunks in one frame).
+    pub fn apply_stale(
+        &mut self,
+        keys: &[[i32; 3]],
+        has_surface: impl Fn([i32; 3]) -> bool,
+    ) -> Vec<[i32; 3]> {
+        self.apply(keys, has_surface, false)
+    }
+
+    fn apply(&mut self, keys: &[[i32; 3]], has_surface: impl Fn([i32; 3]) -> bool, urgent: bool) -> Vec<[i32; 3]> {
         let mut removed = Vec::new();
         for &k in keys {
             self.empty.remove(&k);
@@ -187,10 +227,16 @@ impl ChunkStreamer {
                 if self.candidate_set.insert(k) {
                     self.candidates.push(k);
                 }
-                self.dirty.insert(k);
+                if urgent {
+                    self.dirty.insert(k);
+                } else if self.resident.contains_key(&k) {
+                    // (one not drawn is meshed as any new candidate is)
+                    self.stale.insert(k);
+                }
             } else {
                 self.candidate_set.remove(&k);
                 self.dirty.remove(&k);
+                self.stale.remove(&k);
                 if let Some(bytes) = self.resident.remove(&k) {
                     self.resident_bytes = self.resident_bytes.saturating_sub(bytes);
                     removed.push(k);
@@ -242,7 +288,7 @@ impl ChunkStreamer {
             .candidates
             .iter()
             .copied()
-            .filter(|k| !self.empty.contains(k) || self.dirty.contains(k))
+            .filter(|k| !self.empty.contains(k) || self.dirty.contains(k) || self.stale.contains(k))
             .map(|k| (chunk_dist_sq(cam, k), k))
             .collect();
 
@@ -269,7 +315,7 @@ impl ChunkStreamer {
             let is_res = self.resident.contains_key(&k);
             if is_dirty && is_res {
                 dirty_first.push(k);
-            } else if is_dirty || !is_res {
+            } else if is_dirty || !is_res || self.stale.contains(&k) {
                 normal.push(k);
             }
         }
@@ -297,6 +343,7 @@ impl ChunkStreamer {
     fn evict_key(&mut self, k: [i32; 3], out: &mut Vec<[i32; 3]>) {
         if let Some(bytes) = self.resident.remove(&k) {
             self.resident_bytes = self.resident_bytes.saturating_sub(bytes);
+            self.stale.remove(&k);
             out.push(k);
         }
     }
@@ -377,11 +424,12 @@ impl ChunkStreamer {
             };
             let is_dirty = self.dirty.contains(&k);
             let is_res = self.resident.contains_key(&k);
-            if !is_dirty && (is_res || self.empty.contains(&k)) {
+            if !is_dirty && (is_res || self.empty.contains(&k)) && !self.stale.contains(&k) {
                 continue;
             }
             if !self.candidate_set.contains(&k) {
                 self.dirty.remove(&k);
+                self.stale.remove(&k);
                 continue;
             }
 
@@ -411,12 +459,13 @@ impl ChunkStreamer {
                 if blocked {
                     // Remaining chunks in `desired_queue` are at least as far as `k`
                     // (except dirty resident ones which were already popped first).
-                    self.desired_queue.retain(|q| self.dirty.contains(q) && self.resident.contains_key(q));
+                    self.desired_queue.retain(|q| (self.dirty.contains(q) || self.stale.contains(q)) && self.resident.contains_key(q));
                     break;
                 }
             }
 
             self.dirty.remove(&k);
+            self.stale.remove(&k);
             plan.build.push(k);
         }
 
@@ -654,5 +703,50 @@ mod tests {
         assert_eq!(plan.build, vec![[0, 0, 0]]);
         let _ = s.record_upload(cam, [0, 0, 0], 300);
         assert_eq!(s.resident_bytes(), 300);
+    }
+
+    #[test]
+    fn stale_chunks_mesh_again_at_the_streaming_rate_nearest_first() {
+        let budget = StreamBudget {
+            max_chunks: 64,
+            max_bytes: 1024 * 1024,
+            first_frame_batch: 64,
+            per_frame_batch: 2,
+            eager_small_limit: 64,
+        };
+        let row: Vec<[i32; 3]> = (0..6).map(|x| [x, 0, 0]).collect();
+        let cam = Vec3::new(64.0, 10.0, 64.0);
+        let resident = |s: &mut ChunkStreamer| {
+            s.reset_all(row.clone());
+            for k in s.plan_step(cam, true).build {
+                let _ = s.record_upload(cam, k, 100);
+            }
+            assert_eq!(s.resident_count(), 6);
+        };
+        // a brush stroke's chunks all mesh in the next frame
+        let mut s = ChunkStreamer::new(budget);
+        resident(&mut s);
+        s.apply_dirty(&row, |_| true);
+        assert_eq!(s.plan_step(cam, false).build.len(), 6);
+
+        // streamed ones: nearest first, two a frame; one left without surface
+        // goes at once, and a new one waits its turn
+        let mut s = ChunkStreamer::new(budget);
+        resident(&mut s);
+        let mut keys = row.clone();
+        keys.push([6, 0, 0]);
+        let removed = s.apply_stale(&keys, |k| k != [5, 0, 0]);
+        assert_eq!(removed, vec![[5, 0, 0]]);
+        let mut built = Vec::new();
+        for _ in 0..4 {
+            let plan = s.plan_step(cam, false);
+            assert!(plan.build.len() <= 2);
+            for &k in &plan.build {
+                let _ = s.record_upload(cam, k, 100);
+            }
+            built.extend(plan.build);
+        }
+        assert_eq!(built, vec![[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0], [4, 0, 0], [6, 0, 0]]);
+        assert!(s.plan_step(cam, false).build.is_empty());
     }
 }

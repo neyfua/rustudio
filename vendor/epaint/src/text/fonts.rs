@@ -846,6 +846,13 @@ impl Fonts {
         self.fonts.atlas.generation()
     }
 
+    /// rustudio: whether the backing font atlas has pending unwritten pixels
+    /// or height growth since the last `font_image_delta`.
+    #[inline]
+    pub fn font_atlas_has_dirty(&self) -> bool {
+        self.fonts.atlas.has_dirty()
+    }
+
     /// Returns a [`FontsView`] with the given `pixels_per_point` that can be used to do text layout.
     pub fn with_pixels_per_point(&mut self, pixels_per_point: f32) -> FontsView<'_> {
         FontsView {
@@ -963,6 +970,13 @@ impl FontsView<'_> {
     #[inline]
     pub fn font_atlas_generation(&self) -> u64 {
         self.fonts.atlas.generation()
+    }
+
+    /// rustudio: whether the backing font atlas has pending unwritten pixels
+    /// or height growth since the last `font_image_delta`.
+    #[inline]
+    pub fn font_atlas_has_dirty(&self) -> bool {
+        self.fonts.atlas.has_dirty()
     }
 
     /// Will wrap text at the given width and line break at `\n`.

@@ -85,7 +85,7 @@ pub fn poll(key: &str, job: Job) -> Poll {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::thread::spawn(move || {
+        crate::runtime::domains::spawn_io(move || {
             let r = (|| {
                 if !rustudio_core::assets::wait_for_session(std::time::Duration::from_secs(20)) {
                     return Err("HTTP 401 (Unauthorized)".to_string());
@@ -171,6 +171,12 @@ mod wasm_jobs {
 
     pub fn groups(uid: i64) -> Job {
         Box::pin(async move {
+            // Local Studio test players (Server & Clients: Player1=-1, Player2=-2, ...)
+            // have no Roblox web account; return empty group membership rather than
+            // hitting groups.roblox.com and failing with HTTP 400.
+            if uid <= 0 {
+                return Ok(J::Array(Vec::new()));
+            }
             let v = get_json(&format!("https://groups.roblox.com/v2/users/{uid}/groups/roles"), false).await?;
             let rows = v["data"].as_array().cloned().unwrap_or_default();
             Ok(J::Array(
@@ -189,6 +195,9 @@ mod wasm_jobs {
 
     pub fn friend_status(uid: i64, other: i64) -> Job {
         Box::pin(async move {
+            if uid <= 0 || other <= 0 {
+                return Ok(J::Bool(false));
+            }
             let v = get_json(
                 &format!("https://friends.roblox.com/v1/users/{uid}/friends/statuses?userIds={other}"),
                 false,
@@ -204,6 +213,9 @@ mod wasm_jobs {
 
     pub fn friends_online(uid: i64) -> Job {
         Box::pin(async move {
+            if uid <= 0 {
+                return Ok(J::Array(Vec::new()));
+            }
             let v = get_json(
                 &format!("https://friends.roblox.com/v1/users/{uid}/friends/online?origin=getFriendsOnline"),
                 true,
@@ -241,6 +253,9 @@ mod wasm_jobs {
 
     pub fn friends(uid: i64) -> Job {
         Box::pin(async move {
+            if uid <= 0 {
+                return Ok(J::Array(Vec::new()));
+            }
             let mut ids: Vec<i64> = Vec::new();
             let mut cursor = String::new();
             for _ in 0..40 {
@@ -399,6 +414,12 @@ pub fn post_json(c: &rustudio_account::Client, url: &str, body: &J) -> Result<J,
 /// The user's groups: [{ id, rank, role }].
 pub fn groups(uid: i64) -> Job {
     Box::new(move |c| {
+        // Local Studio test players (Server & Clients: Player1=-1, Player2=-2, ...)
+        // have no Roblox web account; return empty group membership rather than
+        // hitting groups.roblox.com and failing with HTTP 400.
+        if uid <= 0 {
+            return Ok(J::Array(Vec::new()));
+        }
         let v = get_json(c, &format!("https://groups.roblox.com/v2/users/{uid}/groups/roles"))?;
         let rows = v["data"].as_array().cloned().unwrap_or_default();
         Ok(J::Array(
@@ -418,6 +439,9 @@ pub fn groups(uid: i64) -> Job {
 /// Whether `uid` and `other` are friends (friends/statuses).
 pub fn friend_status(uid: i64, other: i64) -> Job {
     Box::new(move |c| {
+        if uid <= 0 || other <= 0 {
+            return Ok(J::Bool(false));
+        }
         let v = get_json(
             c,
             &format!("https://friends.roblox.com/v1/users/{uid}/friends/statuses?userIds={other}"),
@@ -435,6 +459,9 @@ pub fn friend_status(uid: i64, other: i64) -> Job {
 /// LastOnline, IsOnline, LastLocation, PlaceId, GameId, LocationType).
 pub fn friends_online(uid: i64) -> Job {
     Box::new(move |c| {
+        if uid <= 0 {
+            return Ok(J::Array(Vec::new()));
+        }
         let v = get_json(
             c,
             &format!("https://friends.roblox.com/v1/users/{uid}/friends/online?origin=getFriendsOnline"),
@@ -476,6 +503,9 @@ pub fn friends_online(uid: i64) -> Job {
 /// lookup for names and friends/online for IsOnline.
 pub fn friends(uid: i64) -> Job {
     Box::new(move |c| {
+        if uid <= 0 {
+            return Ok(J::Array(Vec::new()));
+        }
         let mut ids: Vec<i64> = Vec::new();
         let mut cursor = String::new();
         for _ in 0..40 {

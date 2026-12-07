@@ -292,6 +292,43 @@ fn color(lua: &Lua, r: f32, g: f32, b: f32) -> mlua::Result<Value> {
     variant_to_lua(lua, &Variant::Color3(rbx_dom_weak::types::Color3::new(r, g, b)), None)
 }
 
+/// `Player:GetCameraState()` under Server Authority: `{ CFrame,
+/// FieldOfView, ViewportSize }`. The server answers the camera the player's
+/// client last sent (input_stream.rs), identity / 70 / (1, 1) before the
+/// first one (measured, Studio 0.749); a client answers its
+/// own camera, for its LocalPlayer only (another player: estimate, not
+/// measured in a solo Play).
+fn camera_state(lua: &Lua, this: Ref) -> mlua::Result<MultiValue> {
+    let (side, server) = {
+        let w = world(lua)?;
+        (w.side, w.authority.server)
+    };
+    if !server {
+        return Err(rt_err("GetCameraState requires Server Authority to be enabled"));
+    }
+    let state = if side == Side::Server {
+        world(lua)?.camera_states.get(&this).copied().unwrap_or_default()
+    } else {
+        let local = {
+            let w = world(lua)?;
+            let d = w.d();
+            d.find_child(d.dom.root_ref(), "Players").and_then(|p| match d.prop(p, "LocalPlayer") {
+                Some(Variant::Ref(r)) => Some(r),
+                _ => None,
+            })
+        };
+        if local != Some(this) {
+            return Err(rt_err("GetCameraState can only be called on the local player from the client"));
+        }
+        crate::input_stream::client_camera(lua).unwrap_or_default()
+    };
+    let t = lua.create_table()?;
+    t.set("CFrame", LCFrame(state.cframe))?;
+    t.set("FieldOfView", state.fov as f64)?;
+    t.set("ViewportSize", vec2(lua, state.viewport.to_array())?)?;
+    one(Value::Table(t))
+}
+
 fn vec2(lua: &Lua, v: [f32; 2]) -> mlua::Result<Value> {
     Ok(Value::UserData(lua.create_userdata(LVector2(glam::Vec2::new(v[0], v[1])))?))
 }
@@ -403,7 +440,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
         }
         "ClearCachedAvatarAppearance" | "PromptAgeCheck" => none(),
         "SetSuperSafeChat" => none(),
-        "GetCameraState" => Err(rt_err("GetCameraState requires Server Authority to be enabled")),
+        "GetCameraState" => camera_state(lua, this),
         "GetData" => Err(rt_err("Player:GetData() is not yet enabled!")),
         // A Play joined without a teleport has no data; after a play-testing
         // teleport: SourcePlaceId, SourceGameId, TeleportData, Members (play_teleport.rs).
@@ -954,6 +991,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         return Ok(true);
     }
     match (class, key) {
+        // Setting Player.Team [verified: matches Roblox]: the team
+        // is only a way to set TeamColor and Neutral; the Team itself follows
+        // from those (`relink_team`, run by their stores).
         ("Player", "Team") => {
             let new_team = match value {
                 Value::Nil => Ref::none(),
@@ -968,85 +1008,25 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     tr
                 }
             };
-            let (old_team, team_color) = {
+            let team_color = {
                 let w = world(lua)?;
                 let d = w.d();
-                let old = match d.prop(r, "Team") {
-                    Some(Variant::Ref(t)) if d.exists(t) => t,
-                    _ => Ref::none(),
-                };
-                let color = if new_team.is_some() {
-                    team_brick_color(d, new_team)
-                } else {
-                    None
-                };
-                (old, color)
-            };
-            store_prop(lua, r, "Team", Variant::Ref(new_team))?;
-            if new_team.is_some() {
-                store_prop(lua, r, "Neutral", Variant::Bool(false))?;
-                if let Some(bc) = team_color {
-                    store_prop(lua, r, "TeamColor", Variant::BrickColor(bc))?;
+                let parent_class = |x: Ref| d.dom.get_by_ref(x).and_then(|i| d.class_of(i.parent()));
+                if parent_class(r).is_none_or(|c| c != "Players") {
+                    let name = d.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_default();
+                    return Err(rt_err(format!("Failed to set {name}'s team because the player left the game")));
                 }
-            } else {
-                store_prop(lua, r, "Neutral", Variant::Bool(true))?;
-            }
-            fire_team_membership(lua, r, old_team, new_team)?;
-            Ok(true)
-        }
-        ("Player", "TeamColor") => {
-            let bc = opt_ud::<crate::ltypes::LBrickColor>(value)
-                .ok_or_else(|| {
-                    rt_err(format!(
-                        "Unable to assign property TeamColor. BrickColor expected, got {}",
-                        value.type_name()
-                    ))
-                })?
-                .0;
-            let (old_team, neutral, matched) = {
-                let w = world(lua)?;
-                let d = w.d();
-                let old = match d.prop(r, "Team") {
-                    Some(Variant::Ref(t)) if d.exists(t) => t,
-                    _ => Ref::none(),
-                };
-                let neutral = matches!(d.prop(r, "Neutral"), Some(Variant::Bool(true)));
-                let matched = if neutral {
-                    Ref::none()
-                } else {
-                    find_team_by_color(d, bc).unwrap_or(Ref::none())
-                };
-                (old, neutral, matched)
+                if new_team.is_some() && parent_class(new_team).is_none_or(|c| c != "Teams") {
+                    return Err(rt_err("Setting Player.Team failed because team must be a child of the Teams service"));
+                }
+                new_team.is_some().then(|| team_brick_color(d, new_team)).flatten()
             };
-            store_prop(lua, r, "TeamColor", Variant::BrickColor(bc))?;
-            if !neutral && matched != old_team {
-                store_prop(lua, r, "Team", Variant::Ref(matched))?;
-                fire_team_membership(lua, r, old_team, matched)?;
-            }
-            Ok(true)
-        }
-        ("Player", "Neutral") => {
-            let on = !matches!(value, Value::Nil | Value::Boolean(false));
-            let (old_team, matched) = {
-                let w = world(lua)?;
-                let d = w.d();
-                let old = match d.prop(r, "Team") {
-                    Some(Variant::Ref(t)) if d.exists(t) => t,
-                    _ => Ref::none(),
-                };
-                let matched = if on {
-                    Ref::none()
-                } else {
-                    team_brick_color(d, r)
-                        .and_then(|bc| find_team_by_color(d, bc))
-                        .unwrap_or(Ref::none())
-                };
-                (old, matched)
-            };
-            store_prop(lua, r, "Neutral", Variant::Bool(on))?;
-            if matched != old_team {
-                store_prop(lua, r, "Team", Variant::Ref(matched))?;
-                fire_team_membership(lua, r, old_team, matched)?;
+            match team_color {
+                Some(bc) => {
+                    store_prop(lua, r, "TeamColor", Variant::BrickColor(bc))?;
+                    store_prop(lua, r, "Neutral", Variant::Bool(false))?;
+                }
+                None => store_prop(lua, r, "Neutral", Variant::Bool(true))?,
             }
             Ok(true)
         }
@@ -1099,7 +1079,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 pub fn write_acts(class: &str, key: &str) -> bool {
     matches!(
         (class, key),
-        ("Player", "Team" | "TeamColor" | "Neutral")
+        ("Player", "Team")
             | ("TextChannel" | "TextChatService", "OnIncomingMessage")
             | ("TextChannel", "ShouldDeliverCallback")
             | ("TextChatService", "OnBubbleAdded" | "OnChatWindowAdded")
@@ -1120,25 +1100,123 @@ fn team_brick_color(d: &rustudio_core::doc::Document, r: Ref) -> Option<rbx_dom_
     }
 }
 
+/// A service by its class among the DataModel's children.
+fn service_of(d: &rustudio_core::doc::Document, class: &str) -> Option<Ref> {
+    let root = d.dom.root_ref();
+    d.dom.get_by_ref(root)?.children().iter().copied().find(|c| d.class_of(*c).is_some_and(|k| k == class))
+}
+
+/// The first Team in Teams with that colour [verified: matches Roblox].
 fn find_team_by_color(d: &rustudio_core::doc::Document, bc: rbx_dom_weak::types::BrickColor) -> Option<Ref> {
-    let teams = d.find_child(d.dom.root_ref(), "Teams")?;
-    let inst = d.dom.get_by_ref(teams)?;
+    let inst = d.dom.get_by_ref(service_of(d, "Teams")?)?;
     inst.children().iter().copied().find(|c| {
         d.class_of(*c).is_some_and(|k| k == "Team") && team_brick_color(d, *c) == Some(bc)
     })
 }
 
-fn fire_team_membership(lua: &Lua, player: Ref, old_team: Ref, new_team: Ref) -> mlua::Result<()> {
-    if old_team == new_team {
+/// Whether `player` is on `team` as `Team:GetPlayers` counts it
+/// [verified: matches Roblox]: not Neutral, same TeamColor.
+pub(crate) fn on_team(d: &rustudio_core::doc::Document, player: Ref, team: Ref) -> bool {
+    !matches!(d.prop(player, "Neutral"), Some(Variant::Bool(true)))
+        && team_brick_color(d, player).is_some_and(|bc| team_brick_color(d, team) == Some(bc))
+}
+
+/// The Team a player is on [verified: matches Roblox]: none while
+/// Neutral, else the first Team with its TeamColor.
+/// Player.Team isn't replicated (API dump: NotReplicated); a client works
+/// it out from the TeamColor and Neutral it is sent.
+fn team_of(d: &rustudio_core::doc::Document, player: Ref) -> Ref {
+    if matches!(d.prop(player, "Neutral"), Some(Variant::Bool(true))) {
+        return Ref::none();
+    }
+    team_brick_color(d, player).and_then(|bc| find_team_by_color(d, bc)).unwrap_or_else(Ref::none)
+}
+
+/// Relinking a player's team [verified: matches Roblox]: when the Team the
+/// player's TeamColor and Neutral now name isn't the one it was on, the old
+/// team fires PlayerRemoved, the new one PlayerAdded, then the player's
+/// Changed("Team"). Roblox runs it after a TeamColor or Neutral write
+/// (the server's replicated ones included) and for every player when a
+/// Team enters or leaves Teams or changes its TeamColor. Only players in
+/// Players.
+pub(crate) fn relink_team(lua: &Lua, player: Ref) -> mlua::Result<()> {
+    let (old, new) = {
+        let w = world(lua)?;
+        let d = w.d();
+        let in_players = d.dom.get_by_ref(player).is_some_and(|i| d.class_of(i.parent()).is_some_and(|c| c == "Players"));
+        if !in_players {
+            return Ok(());
+        }
+        // (A Team destroyed since is still the one it leaves.)
+        let old = match d.prop(player, "Team") {
+            Some(Variant::Ref(t)) => t,
+            _ => Ref::none(),
+        };
+        (old, team_of(d, player))
+    };
+    if old == new {
         return Ok(());
     }
     let pv = inst_value(lua, player)?;
-    let mut w = world(lua)?;
-    if old_team.is_some() {
-        w.fire(old_team, "PlayerRemoved", vec![pv.clone()]);
+    {
+        let mut w = world(lua)?;
+        if old.is_some() {
+            w.fire(old, "PlayerRemoved", vec![pv.clone()]);
+        }
+        if new.is_some() {
+            w.fire(new, "PlayerAdded", vec![pv]);
+        }
     }
-    if new_team.is_some() {
-        w.fire(new_team, "PlayerAdded", vec![pv]);
+    store_prop(lua, player, "Team", Variant::Ref(new))
+}
+
+/// Relinks every player's team [verified: matches Roblox].
+pub(crate) fn relink_all_teams(lua: &Lua) -> mlua::Result<()> {
+    let players: Vec<Ref> = {
+        let w = world(lua)?;
+        let d = w.d();
+        service_of(d, "Players")
+            .and_then(|p| d.dom.get_by_ref(p))
+            .map(|i| i.children().iter().copied().filter(|c| d.class_of(*c).is_some_and(|k| k == "Player")).collect())
+            .unwrap_or_default()
+    };
+    for p in players {
+        relink_team(lua, p)?;
+    }
+    Ok(())
+}
+
+/// What a store of `name` on `r` (a `class`) relinks: a player's own
+/// TeamColor / Neutral, or every player for a Team's TeamColor.
+pub(crate) fn team_link_after_store(lua: &Lua, r: Ref, class: &str, name: &str) -> mlua::Result<()> {
+    match (class, name) {
+        ("Player", "TeamColor" | "Neutral") => relink_team(lua, r),
+        ("Team", "TeamColor") => relink_all_teams(lua),
+        _ => Ok(()),
+    }
+}
+
+/// A Team entering or leaving Teams [verified: matches Roblox] relinks
+/// every player, as does Teams or Players arriving whole; a Player
+/// entering Players takes the
+/// team its TeamColor and Neutral name [estimate: with Team.PlayerAdded, as
+/// for any later change].
+pub(crate) fn team_link_after_parent(lua: &Lua, r: Ref, old: Ref, new_parent: Ref) -> mlua::Result<()> {
+    let (team_moved, player_in) = {
+        let w = world(lua)?;
+        let d = w.d();
+        let is = |x: Ref, c: &str| x.is_some() && d.class_of(x).is_some_and(|k| k == c);
+        match d.class_of(r) {
+            Some(k) if k == "Team" => (is(old, "Teams") || is(new_parent, "Teams"), false),
+            Some(k) if k == "Teams" || k == "Players" => (new_parent.is_some(), false),
+            Some(k) if k == "Player" => (false, is(new_parent, "Players")),
+            _ => return Ok(()),
+        }
+    };
+    if team_moved {
+        relink_all_teams(lua)?;
+    } else if player_in {
+        relink_team(lua, r)?;
     }
     Ok(())
 }
@@ -1318,6 +1396,18 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 Value::String(s) => s.to_string_lossy().to_string(),
                 _ => String::new(),
             };
+            // Local Studio test players (Server & Clients: Player1=-1, Player2=-2, ...)
+            // have no Roblox web account; answer immediately without hitting Roblox APIs
+            // or waiting on a signed-in session.
+            match kind.as_str() {
+                "groups" | "friends_online" | "friends" if int(&a) <= 0 => {
+                    return Ok((0, Value::Table(lua.create_table()?)));
+                }
+                "friend" if int(&a) <= 0 || int(&b) <= 0 => {
+                    return Ok((0, Value::Boolean(false)));
+                }
+                _ => {}
+            }
             let (key, job) = match kind.as_str() {
                 "groups" => (format!("groups:{}", int(&a)), web::groups(int(&a))),
                 "friend" => (format!("friend:{}:{}", int(&a), int(&b)), web::friend_status(int(&a), int(&b))),
@@ -1718,7 +1808,10 @@ mod tests {
         doc.dom.insert(players, player("Builderman", "Builder", 156));
         doc.dom.insert(
             players,
-            player("Teamed", "OnRed", 157).with_property("Team", Variant::Ref(red)).with_property("TeamColor", Variant::BrickColor(rbx_dom_weak::types::BrickColor::ReallyRed)),
+            player("Teamed", "OnRed", 157)
+                .with_property("Team", Variant::Ref(red))
+                .with_property("TeamColor", Variant::BrickColor(rbx_dom_weak::types::BrickColor::ReallyRed))
+                .with_property("Neutral", false),
         );
         let rt = Runtime::new().expect("runtime");
         rt.enter(World::new(doc, RunMode::Play));
@@ -1821,6 +1914,126 @@ mod tests {
             .eval()
             .expect("team sync test");
         assert!(res.contains("-Spec:P1") && res.contains("+RED:P1") && res.contains("-RED:P1"), "got {res}");
+    }
+
+    /// A client's players follow the TeamColor and Neutral the server sends
+    /// (Player.Team isn't replicated), and every player is relinked when a
+    /// Team enters or leaves Teams or changes colour, with Team.PlayerAdded /
+    /// PlayerRemoved and Changed("Team"), as Roblox relinks them.
+    #[test]
+    fn replicated_team_colors_move_players_between_teams() {
+        use rbx_dom_weak::types::BrickColor;
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let root = doc.dom.root_ref();
+        let teams = doc.find_child(root, "Teams").unwrap();
+        let players = doc.find_child(root, "Players").unwrap();
+        let lobby = doc.find_child(root, "ReplicatedStorage").unwrap();
+        let team = |name: &str, bc: BrickColor| {
+            rbx_dom_weak::InstanceBuilder::new("Team").with_name(name).with_property("TeamColor", Variant::BrickColor(bc))
+        };
+        doc.dom.insert(teams, team("Citizens", BrickColor::White));
+        doc.dom.insert(teams, team("Police", BrickColor::BrightBlue));
+        // As a networked server sends them: White and Neutral are the defaults,
+        // so a Citizen comes with Neutral false alone.
+        let citizen = doc.dom.insert(lobby, rbx_dom_weak::InstanceBuilder::new("Player").with_name("Citizen").with_property("Neutral", false));
+        let loner = doc.dom.insert(lobby, rbx_dom_weak::InstanceBuilder::new("Player").with_name("Loner"));
+        let rt = Runtime::new().expect("runtime");
+        let mut w = World::new(doc, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().expect("globals");
+        rt.apply_parent(citizen, players);
+        rt.apply_parent(loner, players);
+        let check = |code: &str| -> String { rt.lua.load(code).eval::<String>().unwrap_or_else(|e| panic!("{e}")) };
+        assert_eq!(
+            check(
+                r#"
+                local P, T = game:GetService("Players"), game:GetService("Teams")
+                assert(P.Citizen.Team == T.Citizens, "a White, not Neutral player is a Citizen")
+                assert(P.Loner.Team == nil and P.Loner.Neutral, "Neutral by default")
+                assert(#T.Citizens:GetPlayers() == 1 and #T.Police:GetPlayers() == 0, "GetPlayers")
+                _G.log = {}
+                for _, t in T:GetTeams() do
+                    t.PlayerAdded:Connect(function(p) table.insert(_G.log, "+" .. t.Name .. ":" .. p.Name) end)
+                    t.PlayerRemoved:Connect(function(p) table.insert(_G.log, "-" .. t.Name .. ":" .. p.Name) end)
+                end
+                P.Citizen.Changed:Connect(function(k) if k == "Team" then table.insert(_G.log, "Team=" .. tostring(P.Citizen.Team)) end end)
+                return "ok"
+                "#
+            ),
+            "ok"
+        );
+        let log = |rt: &Runtime| -> String {
+            rt.dispatch();
+            rt.lua.load("local s = table.concat(_G.log, ',') _G.log = {} return s").eval().unwrap()
+        };
+        rt.apply_prop(citizen, "TeamColor", Variant::BrickColor(BrickColor::BrightBlue));
+        assert_eq!(log(&rt), "-Citizens:Citizen,+Police:Citizen,Team=Police");
+        rt.apply_prop(citizen, "Neutral", Variant::Bool(true));
+        assert_eq!(log(&rt), "-Police:Citizen,Team=nil");
+        rt.apply_prop(citizen, "Neutral", Variant::Bool(false));
+        assert_eq!(log(&rt), "+Police:Citizen,Team=Police");
+        // A Team of the same colour added later doesn't take the player (the
+        // first one in Teams does); the first one leaving hands it over.
+        assert_eq!(
+            check(
+                r#"
+                local P, T = game:GetService("Players"), game:GetService("Teams")
+                local swat = Instance.new("Team")
+                swat.Name = "Swat"
+                swat.TeamColor = BrickColor.new("Bright blue")
+                swat.PlayerAdded:Connect(function(p) table.insert(_G.log, "+Swat:" .. p.Name) end)
+                swat.PlayerRemoved:Connect(function(p) table.insert(_G.log, "-Swat:" .. p.Name) end)
+                swat.Parent = T
+                assert(P.Citizen.Team == T.Police, "still Police")
+                assert(#swat:GetPlayers() == 1, "GetPlayers counts by colour")
+                T.Police.Parent = nil
+                assert(P.Citizen.Team == swat, "Swat once Police left")
+                return "ok"
+                "#
+            ),
+            "ok"
+        );
+        assert_eq!(log(&rt), "-Police:Citizen,+Swat:Citizen,Team=Swat");
+        // A Team changing its colour lets go of the player.
+        check(r#"game:GetService("Teams").Swat.TeamColor = BrickColor.new("Lime green") return """#);
+        assert_eq!(log(&rt), "-Swat:Citizen,Team=nil");
+    }
+
+    /// Setting Player.Team sets TeamColor and Neutral (as in Roblox), with
+    /// its two errors.
+    #[test]
+    fn setting_team_needs_players_and_teams() {
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let root = doc.dom.root_ref();
+        let players = doc.find_child(root, "Players").unwrap();
+        doc.dom.insert(players, rbx_dom_weak::InstanceBuilder::new("Player").with_name("P"));
+        let rt = Runtime::new().expect("runtime");
+        rt.enter(World::new(doc, RunMode::Play));
+        rt.bind_globals().expect("globals");
+        let res: String = rt
+            .lua
+            .load(
+                r#"
+                local P = game:GetService("Players").P
+                local loose = Instance.new("Team")
+                local ok, e = pcall(function() P.Team = loose end)
+                assert(not ok and e:find("team must be a child of the Teams service"), tostring(e))
+                loose.TeamColor = BrickColor.new("Really red")
+                loose.Parent = game:GetService("Teams")
+                P.Team = loose
+                assert(P.Team == loose and P.Neutral == false and P.TeamColor == loose.TeamColor, "on the team")
+                P.Parent = nil
+                ok, e = pcall(function() P.Team = nil end)
+                assert(not ok and e:find("Failed to set P's team because the player left the game"), tostring(e))
+                return "ok"
+                "#,
+            )
+            .eval()
+            .expect("set team");
+        assert_eq!(res, "ok");
     }
 }
 
@@ -1927,5 +2140,79 @@ mod removed_player_tests {
                 .expect("CoreScript write should succeed")
         });
         assert!(core_ok);
+    }
+
+    /// Regression test: fallback ExperienceChat (`players_chat_ui.luau`) fade loop
+    /// must hold `BackgroundTransparency` and message `TextTransparency` completely
+    /// steady once active (`want_bg == 1`, `bg_alpha == 1`), rather than oscillating
+    /// on alternating frames due to `if want_bg > bg_alpha ... else bg_alpha -= fade`.
+    #[test]
+    fn fallback_chat_ui_transparency_does_not_flicker_while_active() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        d.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui"));
+        let tcs = d.dom.insert(
+            root,
+            InstanceBuilder::new("TextChatService")
+                .with_name("TextChatService")
+                .with_property("CreateDefaultTextChannels", Variant::Bool(true)),
+        );
+        d.dom.insert(tcs, InstanceBuilder::new("ChatWindowConfiguration").with_name("ChatWindowConfiguration"));
+        d.dom.insert(tcs, InstanceBuilder::new("ChatInputBarConfiguration").with_name("ChatInputBarConfiguration"));
+        let players = d
+            .find_child(root, "Players")
+            .unwrap_or_else(|| d.dom.insert(root, InstanceBuilder::new("Players").with_name("Players")));
+        let lp = d.dom.insert(
+            players,
+            InstanceBuilder::new("Player")
+                .with_name("Tester")
+                .with_property("UserId", Variant::Int64(1)),
+        );
+        if let Some(i) = d.dom.get_by_ref_mut(players) {
+            i.properties.insert("LocalPlayer".into(), Variant::Ref(lp));
+        }
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        w.input.view_size = [1024.0, 768.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        // Activate chat via SetCore("ChatActive", true) and step until fully faded in.
+        rt.lua
+            .load(r#"__rs_pc_set_core("ChatActive", true)"#)
+            .exec()
+            .unwrap();
+        for _ in 0..20 {
+            rt.step(1.0 / 30.0);
+        }
+        let read_bg_t = |rt: &Runtime| -> f64 {
+            crate::runtime::security::with_main_identity(&rt.lua, crate::runtime::security::CORE, || {
+                rt.lua
+                    .load(
+                        r#"
+                        local ec = game:GetService("CoreGui"):FindFirstChild("ExperienceChat")
+                        assert(ec, "ExperienceChat mounted")
+                        local al = ec:FindFirstChild("appLayout")
+                        assert(al, "appLayout mounted")
+                        return al.BackgroundTransparency
+                        "#,
+                    )
+                    .eval()
+                    .unwrap()
+            })
+        };
+        let first = read_bg_t(&rt);
+        assert!(
+            (first - 0.3).abs() < 1e-4,
+            "expected steady active chat BackgroundTransparency ~0.3, got {first}"
+        );
+        for frame in 0..10 {
+            rt.step(1.0 / 30.0);
+            let cur = read_bg_t(&rt);
+            assert!(
+                (cur - first).abs() < 1e-5,
+                "chat BackgroundTransparency flickered on frame {frame}: {first} -> {cur}"
+            );
+        }
     }
 }

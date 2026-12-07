@@ -1327,6 +1327,42 @@ pub mod cloud {
         pub image_asset_id: Option<u64>,
     }
 
+    pub fn extract_decal_image_id(raw: &[u8], decal_id: u64) -> Option<u64> {
+        let owned: Vec<u8>;
+        let bytes: &[u8] = if raw.starts_with(&[0x1f, 0x8b]) {
+            use std::io::Read;
+            let mut dec = flate2::read::GzDecoder::new(raw);
+            let mut out = Vec::new();
+            if dec.read_to_end(&mut out).is_ok() {
+                owned = out;
+                &owned
+            } else {
+                raw
+            }
+        } else {
+            raw
+        };
+        let text = String::from_utf8_lossy(bytes);
+        for needle in [
+            "roblox.com/asset/?id=",
+            "roblox.com/asset?id=",
+            "rbxassetid://",
+        ] {
+            let mut rest = text.as_ref();
+            while let Some(pos) = rest.find(needle) {
+                let after = &rest[pos + needle.len()..];
+                let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(id) = digits.parse::<u64>() {
+                    if id > 0 && id != decal_id {
+                        return Some(id);
+                    }
+                }
+                rest = after;
+            }
+        }
+        None
+    }
+
     pub struct CloudApi {
         pub session: Session,
         pub ep: Endpoints,
@@ -1892,11 +1928,130 @@ pub mod cloud {
                     Error("Asset upload: completed operation has no valid assetId".into())
                 })?;
             let revision_id = parse_u64("/response/revisionId");
+            let image_asset_id = if req.resolve_image_id && req.asset_type == "Decal" {
+                self.resolve_decal_image_id_async(asset_id).await
+            } else {
+                None
+            };
             Ok(UploadedAsset {
                 asset_id,
                 revision_id,
-                image_asset_id: None,
+                image_asset_id,
             })
+        }
+
+        pub async fn resolve_decal_image_id_async(&self, decal_id: u64) -> Option<u64> {
+            let delays = [150u32, 300];
+            for attempt in 0..=delays.len() {
+                if let Ok(bytes) = self.session.download_asset_async(decal_id, None).await {
+                    if let Some(img_id) = extract_decal_image_id(&bytes, decal_id) {
+                        return Some(img_id);
+                    }
+                }
+                if let Some(&ms) = delays.get(attempt) {
+                    web_http::sleep_ms(ms).await;
+                }
+            }
+            None
+        }
+
+        pub async fn grant_universe_asset_permissions_async(
+            &self,
+            universe_id: u64,
+            asset_ids: &[u64],
+        ) -> Result<()> {
+            if universe_id == 0 {
+                return Ok(());
+            }
+            let mut unique = Vec::new();
+            for &id in asset_ids {
+                if id != 0 && !unique.contains(&id) {
+                    unique.push(id);
+                }
+            }
+            if unique.is_empty() {
+                return Ok(());
+            }
+            let subject_id = universe_id.to_string();
+            let batch_url = format!("{}/asset-permissions-api/v1/assets/permissions", self.ep.apis);
+            let mut first_err: Option<Error> = None;
+            for chunk in unique.chunks(50) {
+                let requests: Vec<Value> = chunk
+                    .iter()
+                    .map(|&id| serde_json::json!({ "assetId": id }))
+                    .collect();
+                let payload = serde_json::json!({
+                    "subjectType": "Universe",
+                    "subjectId": subject_id,
+                    "action": "Use",
+                    "requests": requests,
+                });
+                let (status, text) = self
+                    .session
+                    .send_csrf_async(
+                        "PATCH",
+                        &batch_url,
+                        "application/json",
+                        payload.to_string().as_bytes(),
+                    )
+                    .await?;
+                if (200..300).contains(&status) {
+                    continue;
+                }
+                if matches!(status, 400 | 404 | 405) {
+                    for &id in chunk {
+                        let per_url = format!(
+                            "{}/asset-permissions-api/v1/assets/{id}/permissions",
+                            self.ep.apis
+                        );
+                        let per_payload = serde_json::json!({
+                            "requests": [{
+                                "subjectType": "Universe",
+                                "subjectId": subject_id,
+                                "action": "Use",
+                            }]
+                        });
+                        match self
+                            .session
+                            .send_csrf_async(
+                                "PATCH",
+                                &per_url,
+                                "application/json",
+                                per_payload.to_string().as_bytes(),
+                            )
+                            .await
+                        {
+                            Ok((s, _)) if (200..300).contains(&s) => {}
+                            Ok((s, body)) => {
+                                if first_err.is_none() {
+                                    let why = web_http::roblox_error(&body)
+                                        .map(|m| format!(": {m}"))
+                                        .unwrap_or_default();
+                                    first_err = Some(Error(format!(
+                                        "Grant asset {id} permission returned HTTP {s}{why}"
+                                    )));
+                                }
+                            }
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                } else if first_err.is_none() {
+                    let why = web_http::roblox_error(&text)
+                        .map(|m| format!(": {m}"))
+                        .unwrap_or_default();
+                    first_err = Some(Error(format!(
+                        "Grant asset permissions returned HTTP {status}{why}"
+                    )));
+                }
+            }
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
         }
 
         pub async fn asset_thumbnails_async(ids: &[u64]) -> Result<Vec<(u64, Vec<u8>)>> {
@@ -2370,6 +2525,7 @@ pub mod plugins {
 
     pub const APIS: &str = "https://apis.roblox.com";
     pub const PLUGIN_METADATA_URL: &str = "https://apis.roblox.com/studio-user-data-api/plugin-metadata";
+    pub const PLUGIN_METADATA_BATCH_URL: &str = "https://apis.roblox.com/studio-user-data-api/plugin-metadata/batch";
     pub const PLUGIN_INFO_URL: &str = "https://apis.roblox.com/studio-plugin-api/v1/plugins";
     pub const ITEM_DETAILS_URL: &str = "https://apis.roblox.com/toolbox-service/v1/items/details";
     pub const PERMISSIONS_URL: &str = "https://apis.roblox.com/studio-user-settings/plugin-permissions/v2/plugins";
@@ -2713,6 +2869,82 @@ pub mod plugins {
             .into_iter()
             .filter(|p| seen.insert(p.plugin_asset_id))
             .collect())
+    }
+
+    async fn send_json_csrf_async(
+        s: &Session,
+        method: &str,
+        url: &str,
+        body: &[u8],
+    ) -> std::result::Result<(u16, String), Failure> {
+        let mut wait_ms = 2000u32;
+        loop {
+            let (st, t) = s
+                .send_csrf_async(method, url, "application/json", body)
+                .await
+                .map_err(http_err)?;
+            if st != 429 || wait_ms > 8000 {
+                return Ok((st, t));
+            }
+            web_http::sleep_ms(wait_ms).await;
+            wait_ms *= 2;
+        }
+    }
+
+    pub async fn upsert_metadata_async(s: &Session, row: &CloudPlugin) -> std::result::Result<(), Failure> {
+        let body = serde_json::to_vec(row).map_err(|e| Failure::Other(e.to_string()))?;
+        let (st, t) = send_json_csrf_async(s, "PATCH", PLUGIN_METADATA_URL, &body).await?;
+        if (200..300).contains(&st) {
+            return Ok(());
+        }
+        if st == 404 {
+            let (st2, t2) = send_json_csrf_async(s, "POST", PLUGIN_METADATA_URL, &body).await?;
+            if (200..300).contains(&st2) {
+                return Ok(());
+            }
+            return Err(Failure::from_reply(st2, &t2));
+        }
+        Err(Failure::from_reply(st, &t))
+    }
+
+    pub async fn create_metadata_async(s: &Session, row: &CloudPlugin) -> std::result::Result<(), Failure> {
+        let body = serde_json::to_vec(row).map_err(|e| Failure::Other(e.to_string()))?;
+        let (st, t) = send_json_csrf_async(s, "POST", PLUGIN_METADATA_URL, &body).await?;
+        if (200..300).contains(&st) {
+            return Ok(());
+        }
+        if st == 409 {
+            let (st2, t2) = send_json_csrf_async(s, "PATCH", PLUGIN_METADATA_URL, &body).await?;
+            if (200..300).contains(&st2) {
+                return Ok(());
+            }
+            return Err(Failure::from_reply(st2, &t2));
+        }
+        Err(Failure::from_reply(st, &t))
+    }
+
+    pub async fn update_metadata_batch_async(
+        s: &Session,
+        rows: &[CloudPlugin],
+    ) -> std::result::Result<(), Failure> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let body = serde_json::to_vec(rows).map_err(|e| Failure::Other(e.to_string()))?;
+        let (st, t) = send_json_csrf_async(s, "PATCH", PLUGIN_METADATA_BATCH_URL, &body).await?;
+        if (200..300).contains(&st) {
+            return Ok(());
+        }
+        Err(Failure::from_reply(st, &t))
+    }
+
+    pub async fn delete_metadata_async(s: &Session, asset_id: u64) -> std::result::Result<(), Failure> {
+        let url = format!("{PLUGIN_METADATA_URL}/{asset_id}");
+        let (st, t) = send_json_csrf_async(s, "DELETE", &url, b"").await?;
+        if (200..300).contains(&st) || st == 404 {
+            return Ok(());
+        }
+        Err(Failure::from_reply(st, &t))
     }
 
     pub async fn plugin_info_async(

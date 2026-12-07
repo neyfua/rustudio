@@ -106,6 +106,7 @@ fn world(d: &Document, r: Ref, depth: u8) -> Option<Xform> {
     }
 }
 /// Parameters retained after a PlayOnRemove sound leaves the DataModel.
+#[derive(Clone)]
 pub struct RemovedSound {
     pub source: Ref,
     pub id: String,

@@ -173,6 +173,12 @@ impl TextureAtlas {
         self.generation
     }
 
+    /// rustudio: whether pixels or height changed since the last `take_delta`.
+    #[inline]
+    pub fn has_dirty(&self) -> bool {
+        self.dirty != Rectu::NOTHING || self.grown_from.is_some()
+    }
+
     /// Returns the locations and sizes of pre-rasterized discs (filled circles) in this atlas.
     pub fn prepared_discs(&self) -> Vec<PreparedDisc> {
         let size = self.size();

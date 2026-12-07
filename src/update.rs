@@ -12,30 +12,43 @@ use egui::{Align2, RichText};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// GitHub's latest release: never a draft or a pre-release, so a stable
 /// build is only ever offered stable releases.
 const FEED: &str = "https://api.github.com/repos/rustudio-org/rustudio/releases/latest";
+/// Android early-release beta manifest hosted on web.rustudio.org.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const ANDROID_FEED: &str = "https://web.rustudio.org/android/latest.json";
 const SNOOZE: Duration = Duration::from_secs(12 * 3600);
 
 #[derive(Clone)]
 pub struct Release {
     pub version: String,
     pub page: String,
+    /// Optional monotonic Android `versionCode` for beta builds of the same version.
+    version_code: u64,
+    /// Optional short release notes shown in the notice.
+    notes: Option<String>,
     /// This platform's download: (file name, URL).
     asset: Option<(String, String)>,
+    /// Direct hex SHA-256 (used by Android manifest) or URL to a `SHA256SUMS` file.
+    sha256: Option<String>,
     sums: Option<String>,
 }
 
 #[derive(Clone)]
 enum Stage {
-    Checking,
+    Checking { manual: bool },
     Current,
+    UpToDate(Instant),
     Available(Release),
     Downloading(Release),
-    Installed(Release),
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    NeedPermission(Release, PathBuf),
+    Installed(Release, Option<PathBuf>),
     Failed(Release, String),
+    CheckFailed(String),
 }
 
 pub struct Updater {
@@ -83,37 +96,46 @@ pub enum Action {
 
 impl Updater {
     pub fn start() -> Self {
-        let stage = Arc::new(Mutex::new(Stage::Checking));
+        let stage = Arc::new(Mutex::new(Stage::Checking { manual: false }));
         // RUSTUDIO_NO_UPDATE_CHECK / RUSTUDIO_UI_SHOTS, or the rustudio option.
         let off = cfg!(target_os = "ios") || !rustudio_core::rustudio_settings::update_check();
         if off {
             *stage.lock().unwrap() = Stage::Current;
         } else {
-            let s = stage.clone();
-            std::thread::Builder::new()
-                .name("update check".into())
-                .spawn(move || {
-                    remove_leftovers();
-                    let next = match check() {
-                        Ok(Some(r)) => Stage::Available(r),
-                        Ok(None) => Stage::Current,
-                        Err(e) => {
-                            eprintln!("update check: {e}");
-                            Stage::Current
-                        }
-                    };
-                    *s.lock().unwrap() = next;
-                })
-                .ok();
+            spawn_check(stage.clone(), false);
         }
         Updater { stage, hidden: snoozed(), progress: Arc::default() }
+    }
+
+    /// Manually checks for an update right now, clearing any active snooze and
+    /// displaying checking / up-to-date / error feedback.
+    pub fn check_now(&mut self) {
+        if cfg!(target_os = "ios") {
+            return;
+        }
+        self.hidden = false;
+        let _ = std::fs::remove_file(snooze_file());
+        let cur = self.stage.lock().unwrap().clone();
+        if matches!(cur, Stage::Downloading(_) | Stage::Checking { manual: true }) {
+            return;
+        }
+        *self.stage.lock().unwrap() = Stage::Checking { manual: true };
+        spawn_check(self.stage.clone(), true);
     }
 
     /// The notice, if there is something to show. Call once per frame.
     pub fn show(&mut self, ctx: &egui::Context) -> Action {
         let stage = self.stage.lock().unwrap().clone();
         match &stage {
-            Stage::Checking | Stage::Current => return Action::None,
+            Stage::Checking { manual: false } | Stage::Current => return Action::None,
+            Stage::Checking { manual: true } => ctx.request_repaint_after(Duration::from_millis(120)),
+            Stage::UpToDate(at) => {
+                if at.elapsed() >= Duration::from_secs(4) {
+                    *self.stage.lock().unwrap() = Stage::Current;
+                    return Action::None;
+                }
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
             Stage::Available(_) if self.hidden => return Action::None,
             Stage::Downloading(_) => ctx.request_repaint_after(Duration::from_millis(100)),
             _ => {}
@@ -121,13 +143,32 @@ impl Updater {
         let mut action = Action::None;
         let mut close = false;
         let ours = env!("CARGO_PKG_VERSION");
-        let width = 320.0;
+        let screen = ctx.content_rect();
+        let touch = rustudio_core::rustudio_settings::touch_device() || cfg!(target_os = "android");
+        let portrait = screen.height() > screen.width();
+        let width = if touch {
+            (screen.width() - 24.0).clamp(260.0, 340.0)
+        } else {
+            320.0
+        };
+        let top_y = if touch {
+            let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+            insets[1] + 54.0
+        } else {
+            66.0
+        };
+        let (anchor, offset) = if touch && portrait {
+            (Align2::CENTER_TOP, [0.0, top_y])
+        } else {
+            (Align2::RIGHT_TOP, [-12.0, top_y])
+        };
         egui::Area::new(egui::Id::new("update notice"))
-            .anchor(Align2::RIGHT_TOP, [-12.0, 66.0])
+            .anchor(anchor, offset)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 let stripe = match &stage {
-                    Stage::Failed(..) => theme::error(),
+                    Stage::Failed(..) | Stage::CheckFailed(_) => theme::error(),
+                    Stage::UpToDate(_) => theme::success(),
                     _ => theme::accent(),
                 };
                 let frame = egui::Frame::new()
@@ -141,21 +182,46 @@ impl Updater {
                         ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
                         // Header: logo, title and subtitle, close.
                         let (title, subtitle) = match &stage {
-                            Stage::Available(r) => ("Update available".to_string(), format!("{ours}  →  {}", r.version)),
+                            Stage::Checking { .. } => ("Checking for updates…".to_string(), format!("Current version {ours}")),
+                            Stage::UpToDate(_) => ("You're up to date".to_string(), format!("Rustudio {ours} is the latest build.")),
+                            Stage::Available(r) => {
+                                let sub = if r.version_code > 0 && r.version == ours {
+                                    format!("{ours} (build {})", r.version_code)
+                                } else {
+                                    format!("{ours}  →  {}", r.version)
+                                };
+                                ("Update available".to_string(), sub)
+                            }
                             Stage::Downloading(r) => (format!("Downloading {}", r.version), progress_text(&self.progress)),
-                            Stage::Installed(r) => ("Update ready".to_string(), format!("{} starts when rustudio restarts.", r.version)),
+                            Stage::NeedPermission(r, _) => (
+                                format!("Permission needed ({})", r.version),
+                                "Allow 'Install unknown apps' in Android Settings.".to_string(),
+                            ),
+                            Stage::Installed(r, _) => (
+                                "Update ready".to_string(),
+                                if cfg!(target_os = "android") {
+                                    format!("Confirm Android's prompt to install {}.", r.version)
+                                } else {
+                                    format!("{} starts when rustudio restarts.", r.version)
+                                },
+                            ),
                             Stage::Failed(..) => ("Update failed".to_string(), "Nothing was changed.".to_string()),
-                            _ => unreachable!(),
+                            Stage::CheckFailed(_) => ("Update check failed".to_string(), "Could not reach update server.".to_string()),
+                            Stage::Current => unreachable!(),
                         };
                         ui.horizontal(|ui| {
                             crate::icons::logo(ui, 30.0);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
-                                let color = if matches!(stage, Stage::Failed(..)) { theme::error() } else { theme::text() };
+                                let color = if matches!(stage, Stage::Failed(..) | Stage::CheckFailed(_)) {
+                                    theme::error()
+                                } else {
+                                    theme::text()
+                                };
                                 ui.label(RichText::new(title).size(14.0).strong().color(color));
                                 ui.label(RichText::new(subtitle).size(12.0).color(theme::text_dim()));
                             });
-                            if !matches!(stage, Stage::Downloading(_)) {
+                            if !matches!(stage, Stage::Downloading(_) | Stage::Checking { .. }) {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                                     let x = ui.add(egui::Button::new(rustudio_engine::ti::text("x", 12.0).color(theme::text_dim())).frame(false));
                                     let tip = if matches!(stage, Stage::Available(_)) { "Hide for 12 hours" } else { "Close" };
@@ -167,13 +233,25 @@ impl Updater {
                         });
                         // Body.
                         match &stage {
+                            Stage::Checking { .. } => {
+                                ui.add_space(6.0);
+                                ui.add(egui::ProgressBar::new(0.0).desired_height(4.0).fill(theme::accent()).corner_radius(2).animate(true));
+                            }
                             Stage::Downloading(_) => {
                                 ui.add_space(6.0);
                                 let f = self.progress.fraction();
                                 let bar = egui::ProgressBar::new(f.unwrap_or(0.0)).desired_height(4.0).fill(theme::accent()).corner_radius(2);
                                 ui.add(if f.is_none() { bar.animate(true) } else { bar });
                             }
-                            Stage::Failed(_, e) => {
+                            Stage::NeedPermission(_, _) => {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("Once 'Allow from this source' is enabled, return here and tap Install.")
+                                        .size(12.0)
+                                        .color(theme::text_dim()),
+                                );
+                            }
+                            Stage::Failed(_, e) | Stage::CheckFailed(e) => {
                                 ui.add_space(4.0);
                                 ui.label(RichText::new(e).size(12.0).color(theme::text()));
                             }
@@ -189,12 +267,18 @@ impl Updater {
                                 ui.add_space(4.0);
                                 ui.label(RichText::new("There's no download for this platform yet.").size(12.0).color(theme::text_dim()));
                             }
+                            Stage::Available(r) => {
+                                if let Some(notes) = r.notes.as_deref().filter(|s| !s.trim().is_empty()) {
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(notes).size(12.0).color(theme::text_dim()));
+                                }
+                            }
                             _ => {}
                         }
                         // Buttons, right-aligned.
-                        if !matches!(stage, Stage::Downloading(_)) {
+                        if !matches!(stage, Stage::Downloading(_) | Stage::Checking { .. } | Stage::UpToDate(_)) {
                             ui.add_space(8.0);
-                            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 26.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 let primary = |text: &str| egui::Button::new(RichText::new(text).color(theme::text_on(theme::accent()))).fill(theme::accent()).min_size(egui::vec2(84.0, 26.0));
                                 let secondary = |text: &str| egui::Button::new(RichText::new(text).color(theme::text())).fill(egui::Color32::TRANSPARENT).min_size(egui::vec2(0.0, 26.0));
@@ -203,21 +287,52 @@ impl Updater {
                                         if !source_build() && r.asset.is_some() && ui.add(primary("Update")).clicked() {
                                             self.install(r.clone());
                                         }
-                                        if ui.add(secondary("What's new")).clicked() {
+                                        if !r.page.is_empty() && !cfg!(target_os = "android") && ui.add(secondary("What's new")).clicked() {
                                             ctx.open_url(egui::OpenUrl::new_tab(&r.page));
                                         }
-                                    }
-                                    Stage::Installed(_) => {
-                                        if ui.add(primary("Restart now")).clicked() {
-                                            action = Action::Restart;
-                                        }
-                                        if ui.add(secondary("Later")).clicked() {
+                                        if cfg!(target_os = "android") && ui.add(secondary("Later")).clicked() {
                                             close = true;
                                         }
                                     }
+                                    Stage::NeedPermission(r, apk_path) => {
+                                        if ui.add(primary("Install")).clicked() {
+                                            self.retry_android_install(r.clone(), apk_path.clone());
+                                        }
+                                        if ui.add(secondary("Cancel")).clicked() {
+                                            close = true;
+                                        }
+                                    }
+                                    Stage::Installed(r, apk_path) => {
+                                        if cfg!(target_os = "android") {
+                                            if let Some(p) = apk_path {
+                                                if ui.add(primary("Install again")).clicked() {
+                                                    self.retry_android_install(r.clone(), p.clone());
+                                                }
+                                            }
+                                            if ui.add(secondary("Close")).clicked() {
+                                                close = true;
+                                            }
+                                        } else {
+                                            if ui.add(primary("Restart now")).clicked() {
+                                                action = Action::Restart;
+                                            }
+                                            if ui.add(secondary("Later")).clicked() {
+                                                close = true;
+                                            }
+                                        }
+                                    }
                                     Stage::Failed(r, _) => {
-                                        if ui.add(primary("Download page")).clicked() {
+                                        if cfg!(target_os = "android") {
+                                            if ui.add(primary("Retry")).clicked() {
+                                                self.install(r.clone());
+                                            }
+                                        } else if ui.add(primary("Download page")).clicked() {
                                             ctx.open_url(egui::OpenUrl::new_tab(&r.page));
+                                        }
+                                    }
+                                    Stage::CheckFailed(_) => {
+                                        if ui.add(primary("Retry")).clicked() {
+                                            self.check_now();
                                         }
                                     }
                                     _ => {}
@@ -249,25 +364,91 @@ impl Updater {
         std::thread::Builder::new()
             .name("update install".into())
             .spawn(move || {
-                let next = match install(&r, &progress) {
-                    Ok(exe) => {
-                        *INSTALLED_EXE.lock().unwrap() = Some(exe);
-                        Stage::Installed(r)
-                    }
-                    Err(e) => Stage::Failed(r, e),
-                };
-                *s.lock().unwrap() = next;
+                #[cfg(target_os = "android")]
+                {
+                    let next = match download_android_apk(&r, &progress) {
+                        Ok(apk_path) => match rustudio_core::android_ffi::install_apk(&apk_path) {
+                            Ok(()) => Stage::Installed(r, Some(apk_path)),
+                            Err(e) if e == "PERMISSION_REQUIRED" => Stage::NeedPermission(r, apk_path),
+                            Err(e) => Stage::Failed(r, e),
+                        },
+                        Err(e) => Stage::Failed(r, e),
+                    };
+                    *s.lock().unwrap() = next;
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    let next = match install(&r, &progress) {
+                        Ok(exe) => {
+                            *INSTALLED_EXE.lock().unwrap() = Some(exe);
+                            Stage::Installed(r, None)
+                        }
+                        Err(e) => Stage::Failed(r, e),
+                    };
+                    *s.lock().unwrap() = next;
+                }
             })
             .ok();
     }
+
+    fn retry_android_install(&self, r: Release, apk_path: PathBuf) {
+        #[cfg(target_os = "android")]
+        {
+            let s = self.stage.clone();
+            std::thread::Builder::new()
+                .name("update apk install".into())
+                .spawn(move || {
+                    let next = match rustudio_core::android_ffi::install_apk(&apk_path) {
+                        Ok(()) => Stage::Installed(r, Some(apk_path)),
+                        Err(e) if e == "PERMISSION_REQUIRED" => Stage::NeedPermission(r, apk_path),
+                        Err(e) => Stage::Failed(r, e),
+                    };
+                    *s.lock().unwrap() = next;
+                })
+                .ok();
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (r, apk_path);
+        }
+    }
+}
+
+fn spawn_check(stage: Arc<Mutex<Stage>>, manual: bool) {
+    std::thread::Builder::new()
+        .name("update check".into())
+        .spawn(move || {
+            remove_leftovers();
+            let next = match check() {
+                Ok(Some(r)) => Stage::Available(r),
+                Ok(None) => {
+                    if manual {
+                        Stage::UpToDate(Instant::now())
+                    } else {
+                        Stage::Current
+                    }
+                }
+                Err(e) => {
+                    log::warn!("update check: {e}");
+                    if manual {
+                        Stage::CheckFailed(e)
+                    } else {
+                        Stage::Current
+                    }
+                }
+            };
+            *stage.lock().unwrap() = next;
+        })
+        .ok();
 }
 
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(600)))
-        .user_agent(concat!("rustudio/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into()
+    rustudio_account::http::agent_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(600)))
+            .user_agent(concat!("rustudio/", env!("CARGO_PKG_VERSION")))
+            .build(),
+    )
 }
 
 fn get(url: &str) -> Result<Vec<u8>, String> {
@@ -345,44 +526,125 @@ fn asset_suffix() -> Option<&'static str> {
         Some("windows-x64.zip")
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         Some("linux-x86_64.tar.gz")
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some("linux-aarch64.tar.gz")
     } else {
         None
     }
 }
 
 fn check() -> Result<Option<Release>, String> {
-    let url = std::env::var("RUSTUDIO_UPDATE_URL").unwrap_or_else(|_| FEED.into());
+    #[cfg(target_os = "android")]
+    {
+        return check_android();
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let url = std::env::var("RUSTUDIO_UPDATE_URL").unwrap_or_else(|_| FEED.into());
+        let feed: serde_json::Value = serde_json::from_slice(&get(&url)?).map_err(|e| format!("{url}: {e}"))?;
+        let tag = feed["tag_name"].as_str().ok_or("release without tag_name")?;
+        let (Some(latest), Some(ours)) = (version_of(tag), version_of(env!("CARGO_PKG_VERSION"))) else {
+            return Err(format!("can't compare versions {tag} and {}", env!("CARGO_PKG_VERSION")));
+        };
+        // A feed that does list a pre-release (RUSTUDIO_UPDATE_URL) offers it
+        // only to someone already on a pre-release.
+        let stable = ours.pre == (3, 0);
+        if latest <= ours || (stable && feed["prerelease"].as_bool() == Some(true)) {
+            return Ok(None);
+        }
+        let assets: Vec<(String, String)> = feed["assets"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| Some((x["name"].as_str()?.to_string(), x["browser_download_url"].as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let asset = asset_suffix().and_then(|suf| assets.iter().find(|(n, _)| n.ends_with(suf)).cloned());
+        let sums = assets.iter().find(|(n, _)| n == "SHA256SUMS").map(|(_, u)| u.clone());
+        Ok(Some(Release {
+            version: tag.trim_start_matches('v').to_string(),
+            page: feed["html_url"].as_str().unwrap_or("https://github.com/rustudio-org/rustudio/releases").to_string(),
+            version_code: 0,
+            notes: None,
+            asset,
+            sha256: None,
+            sums,
+        }))
+    }
+}
+
+#[cfg(target_os = "android")]
+fn check_android() -> Result<Option<Release>, String> {
+    let url = std::env::var("RUSTUDIO_UPDATE_URL").unwrap_or_else(|_| ANDROID_FEED.into());
     let feed: serde_json::Value = serde_json::from_slice(&get(&url)?).map_err(|e| format!("{url}: {e}"))?;
-    let tag = feed["tag_name"].as_str().ok_or("release without tag_name")?;
-    let (Some(latest), Some(ours)) = (version_of(tag), version_of(env!("CARGO_PKG_VERSION"))) else {
-        return Err(format!("can't compare versions {tag} and {}", env!("CARGO_PKG_VERSION")));
+    let remote_ver_str = feed["version"].as_str().ok_or("manifest missing version")?;
+    let remote_code = feed["version_code"].as_u64().unwrap_or(0);
+    let local_ver_str = env!("CARGO_PKG_VERSION");
+    let local_code = rustudio_core::android_ffi::app_version_code();
+    let (Some(latest), Some(ours)) = (version_of(remote_ver_str), version_of(local_ver_str)) else {
+        return Err(format!("can't compare versions {remote_ver_str} and {local_ver_str}"));
     };
-    // A feed that does list a pre-release (RUSTUDIO_UPDATE_URL) offers it
-    // only to someone already on a pre-release.
-    let stable = ours.pre == (3, 0);
-    if latest <= ours || (stable && feed["prerelease"].as_bool() == Some(true)) {
+    let newer = if latest != ours {
+        latest > ours
+    } else {
+        remote_code > local_code
+    };
+    if !newer {
         return Ok(None);
     }
-    let assets: Vec<(String, String)> = feed["assets"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| Some((x["name"].as_str()?.to_string(), x["browser_download_url"].as_str()?.to_string())))
-                .collect()
-        })
-        .unwrap_or_default();
-    let asset = asset_suffix().and_then(|suf| assets.iter().find(|(n, _)| n.ends_with(suf)).cloned());
-    let sums = assets.iter().find(|(n, _)| n == "SHA256SUMS").map(|(_, u)| u.clone());
+    let abi = rustudio_core::android_ffi::primary_abi();
+    let apks = &feed["apks"];
+    let entry = apks
+        .get(&abi)
+        .or_else(|| apks.get("universal"))
+        .or_else(|| (abi == "arm64-v8a").then(|| apks.get("arm64-v8a")).flatten());
+    let (asset, sha256) = match entry {
+        Some(e) => {
+            let name = e["name"].as_str().unwrap_or("rustudio-update.apk").to_string();
+            let dl_url = e["url"].as_str().map(str::to_string);
+            let sum = e["sha256"].as_str().map(|s| s.trim().to_ascii_lowercase());
+            (dl_url.map(|u| (name, u)), sum)
+        }
+        None => (None, None),
+    };
     Ok(Some(Release {
-        version: tag.trim_start_matches('v').to_string(),
-        page: feed["html_url"].as_str().unwrap_or("https://github.com/rustudio-org/rustudio/releases").to_string(),
+        version: remote_ver_str.trim_start_matches('v').to_string(),
+        page: feed["page"].as_str().unwrap_or("").to_string(),
+        version_code: remote_code,
+        notes: feed["notes"].as_str().map(str::to_string),
         asset,
-        sums,
+        sha256,
+        sums: None,
     }))
+}
+
+#[cfg(target_os = "android")]
+fn download_android_apk(r: &Release, progress: &Progress) -> Result<PathBuf, String> {
+    let (name, url) = r.asset.clone().ok_or("no APK for this device architecture")?;
+    let want = r
+        .sha256
+        .clone()
+        .filter(|s| s.len() == 64)
+        .ok_or("update manifest is missing a valid SHA-256 checksum")?;
+    let data = download(&url, progress)?;
+    let got: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
+    if got != want {
+        return Err(format!("{name}: checksum mismatch, nothing was installed"));
+    }
+    let dir = rustudio_core::paths::cache().join("updates");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("can't create update cache dir: {e}"))?;
+    let safe_name = name.replace(['/', '\\'], "_");
+    let path = dir.join(safe_name);
+    std::fs::write(&path, &data).map_err(|e| format!("can't write APK to cache: {e}"))?;
+    Ok(path)
 }
 
 /// Running out of a cargo `target/{debug,release}` folder: built from source.
 fn source_build() -> bool {
+    if cfg!(target_os = "android") {
+        return false;
+    }
     let Ok(exe) = std::env::current_exe() else { return false };
     let parts: Vec<_> = exe.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
     parts.windows(2).any(|w| w[0] == "target" && (w[1] == "release" || w[1] == "debug"))
@@ -427,23 +689,33 @@ fn install_root() -> Result<PathBuf, String> {
 
 /// Old copies an earlier update renamed out of the way.
 fn remove_leftovers() {
-    let Ok(root) = install_root() else { return };
-    if cfg!(target_os = "macos") {
-        let _ = std::fs::remove_dir_all(root.with_extension("app.old"));
-    } else if let Ok(dir) = std::fs::read_dir(&root) {
-        for e in dir.flatten() {
-            if e.file_name().to_string_lossy().ends_with(".update-old") {
-                let path = e.path();
-                if path.is_dir() {
-                    let _ = std::fs::remove_dir_all(path);
-                } else {
-                    let _ = std::fs::remove_file(path);
+    #[cfg(target_os = "android")]
+    {
+        let dir = rustudio_core::paths::cache().join("updates");
+        let _ = std::fs::remove_dir_all(dir);
+        return;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let Ok(root) = install_root() else { return };
+        if cfg!(target_os = "macos") {
+            let _ = std::fs::remove_dir_all(root.with_extension("app.old"));
+        } else if let Ok(dir) = std::fs::read_dir(&root) {
+            for e in dir.flatten() {
+                if e.file_name().to_string_lossy().ends_with(".update-old") {
+                    let path = e.path();
+                    if path.is_dir() {
+                        let _ = std::fs::remove_dir_all(path);
+                    } else {
+                        let _ = std::fs::remove_file(path);
+                    }
                 }
             }
         }
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn install(r: &Release, progress: &Progress) -> Result<PathBuf, String> {
     let (name, url) = r.asset.clone().ok_or("no download for this platform")?;
     let root = install_root()?;

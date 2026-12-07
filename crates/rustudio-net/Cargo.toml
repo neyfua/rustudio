@@ -11,6 +11,8 @@ rustudio-core = { path = "../rustudio-core" }
 rustudio-account = { path = "../rustudio-account" }
 rbx_dom_weak = "4"
 rbx_types = "3"
+# Fast hashing of server referents and instance refs (replication's lookups).
+rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 # Vendored rustls with the RbxTransport 0xff00 capability extension patch.

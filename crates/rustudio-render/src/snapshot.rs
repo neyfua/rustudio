@@ -60,6 +60,11 @@ enum PropertyEdit {
 }
 
 impl SnapshotSource {
+    /// True once this source has produced at least one snapshot for a document.
+    pub fn has_captured(&self) -> bool {
+        self.document_id.is_some()
+    }
+
     /// Makes the next capture self-contained, for example after transport
     /// discards a delta.
     pub fn reset(&mut self) {

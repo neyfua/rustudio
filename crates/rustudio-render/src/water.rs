@@ -40,7 +40,10 @@ pub const FRAMES: u32 = 25;
 const SIZE: u32 = 256;
 
 pub struct WaterPass {
-    pub pipeline: wgpu::RenderPipeline,
+    pipeline: std::sync::OnceLock<wgpu::RenderPipeline>,
+    layout: wgpu::PipelineLayout,
+    hdr: wgpu::TextureFormat,
+    samples: u32,
     pub bgl: wgpu::BindGroupLayout,
     pub buf: wgpu::Buffer,
     normals: wgpu::TextureView,
@@ -53,10 +56,8 @@ impl WaterPass {
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        shader: &wgpu::ShaderModule,
         globals: &wgpu::BindGroupLayout,
         textures: &wgpu::BindGroupLayout,
-        buffers: &[Option<wgpu::VertexBufferLayout>],
         hdr: wgpu::TextureFormat,
         samples: u32,
     ) -> Self {
@@ -109,41 +110,6 @@ impl WaterPass {
             bind_group_layouts: &[Some(globals), Some(textures), Some(&bgl)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("water"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: Some("vs_water"),
-                compilation_options: Default::default(),
-                buffers,
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Greater),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: samples,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: Some("fs_water"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: hdr,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::current(),
-        });
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("water"),
             size: std::mem::size_of::<WaterRaw>() as u64,
@@ -163,13 +129,61 @@ impl WaterPass {
             ..Default::default()
         });
         WaterPass {
-            pipeline,
+            pipeline: std::sync::OnceLock::new(),
+            layout,
+            hdr,
+            samples,
             bgl,
             buf,
             normals,
             sampler,
             layers,
         }
+    }
+
+    pub fn pipeline(
+        &self,
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        buffers: &[Option<wgpu::VertexBufferLayout>],
+    ) -> &wgpu::RenderPipeline {
+        self.pipeline.get_or_init(|| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("water"),
+                layout: Some(&self.layout),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some("vs_water"),
+                    compilation_options: Default::default(),
+                    buffers,
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: self.samples,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some("fs_water"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.hdr,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: crate::pipeline_cache::current(),
+            })
+        })
     }
 
     /// Reloads the 25 animated normal map frames once Studio content finishes

@@ -745,7 +745,7 @@ impl CloudUi {
                 // Studio compresses uploaded place chunks with zstd
                 // (DFFlagStudioZstdPlaceUploadCompressionRollout).
                 let mut bytes = Vec::new();
-                rbx_binary::Serializer::new()
+                rustudio_core::doc::binary_serializer()
                     .compression_type(rbx_binary::CompressionType::Zstd)
                     .serialize(&mut bytes, &dom, &roots)
                     .map_err(|err| format!("Could not encode the place: {err}"))?;
@@ -2691,7 +2691,7 @@ impl Editor {
                             Op::JoinDataBegin => { live_rebuild = true; None }
                             // A listed service may be made here, with children parked for it.
                             Op::Services(_) => { live_rebuild = true; None }
-                            Op::Presence { .. } | Op::Event { .. } | Op::Unhandled { .. } | Op::NetAsset { .. } | Op::Terrain { .. } => None,
+                            Op::Presence { .. } | Op::Event { .. } | Op::Unhandled { .. } | Op::NetAsset { .. } | Op::Terrain { .. } | Op::StreamInfo { .. } | Op::StreamRegions(_) => None,
                         };
                         live.model.apply(op);
                         // Unions whose geometry just arrived on the 0xa5 channel.
@@ -2816,6 +2816,7 @@ impl Editor {
                         Self::send_collab_status(&mut live, 1);
                         self.cloud.open = false;
                         self.info(format!("Joined live Team Create place {}: {} instances", live.place, live.model.instance_count()));
+                        rustudio_core::platform::log_memory("after Team Create join");
                         if (live.terrain_lods.is_empty() && terrain_packets.is_empty()
                             && live_terrain_without_voxels(&self.game.doc).is_some())
                             || live_missing_terrain_style(&self.game.doc)
@@ -3448,6 +3449,7 @@ impl Editor {
         }
         // MESSAGE_SYSTEM purple status line.
         self.system("Saving to Roblox...");
+        self.game.sync_camera_to_doc();
         self.cloud.start_save(self.game.account.shared_client(), &self.game.doc, job, overwrite);
     }
 
@@ -3484,6 +3486,7 @@ impl Editor {
                             self.game.doc.cloud = Some(origin);
                             self.cloud.status = None;
                             self.game.doc.mark_saved_at(job.revision);
+                            self.save_camera_state_now();
                         }
                     } else if let Some(origin) = self.game.doc.cloud.as_mut().filter(|origin|
                         (origin.universe_id, origin.place_id) == (job.universe, job.place))
@@ -4451,11 +4454,8 @@ fn apply_live_terrain(
                 let y = (cell / (edge * edge)) * scale;
                 let z = (cell / edge % edge) * scale;
                 for local in rustudio_core::terrain_region::each([x, y, z], [scale; 3]) {
-                    if chunk.boxes.is_empty() || chunk.boxes.iter().any(|(offset, extent)| {
-                        (0..3).all(|axis| {
-                            let start = i32::from(offset[axis]);
-                            (start..start + i32::from(extent[axis])).contains(&local[axis])
-                        })
+                    if chunk.boxes.is_empty() || chunk.boxes.iter().any(|(min, max)| {
+                        (0..3).all(|axis| (i32::from(min[axis])..i32::from(max[axis])).contains(&local[axis]))
                     }) {
                         let position = std::array::from_fn(|axis| chunk.origin[axis] + local[axis]);
                         cells.push((position, (run.material, run.occupancy, water)));
@@ -4538,7 +4538,13 @@ fn saved_terrain(client: rustudio_core::assets::SharedClient, place: u64) -> Opt
         .name("tc-saved-terrain".into())
         .spawn(move || {
             let Ok(bytes) = session.download_asset(place, None) else { return };
-            if let Some(saved) = saved_place_terrain_of_place(&bytes) {
+            let raw_kib = bytes.len() >> 10;
+            let saved = saved_place_terrain_of_place(&bytes);
+            drop(bytes);
+            rustudio_core::platform::log_memory(&format!(
+                "after saved_terrain (place={place}, rbxl={raw_kib} KiB)"
+            ));
+            if let Some(saved) = saved {
                 let _ = tx.send(saved);
             }
         })
@@ -4550,7 +4556,12 @@ fn saved_terrain(client: rustudio_core::assets::SharedClient, place: u64) -> Opt
 /// Use2022Materials from a place file (binary or XML).
 pub(crate) fn saved_place_terrain_of_place(bytes: &[u8]) -> Option<SavedPlaceTerrain> {
     let dom = if bytes.starts_with(b"<roblox!") {
-        rbx_binary::from_reader(bytes).ok()?
+        // Filter binary places down to only Workspace/Terrain/MaterialService
+        // and their 5 terrain/material properties before invoking `rbx_binary`,
+        // avoiding a +1.7 GB duplicate WeakDom allocation on 300k-instance
+        // Team Create places (e.g. heavy ReplicatedStorage/ServerStorage).
+        let filtered = rustudio_core::terrain_mat::filter_rbxl_for_terrain(bytes)?;
+        rbx_binary::from_reader(filtered.as_slice()).ok()?
     } else {
         rbx_xml::from_reader_default(bytes).ok()?
     };

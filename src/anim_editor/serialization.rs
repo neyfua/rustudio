@@ -7,7 +7,6 @@
 //! - `.rbxm` / `.rbxmx` animation clip export and import via `rbx_binary` / `rbx_xml`
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Cursor;
 use std::path::Path;
 
 use glam::{Mat3, Quat, Vec3};
@@ -1462,7 +1461,7 @@ pub fn encode_clip_to_rbxm_bytes(
         to_keyframe_sequence(&mut scratch, root, data, rig)
     };
     let mut bytes = Vec::new();
-    rbx_binary::to_writer(&mut bytes, &scratch.dom, &[clip_ref])
+    rustudio_core::doc::binary_to_writer(&mut bytes, &scratch.dom, &[clip_ref])
         .map_err(|e| format!("Failed to encode binary model: {e}"))?;
     Ok(bytes)
 }
@@ -1501,24 +1500,13 @@ pub fn export_clip_to_rbxm(
 /// `.rbxm` / `.rbxmx` bytes into [`AnimationData`].
 pub fn import_clip_from_rbxm_bytes(
     bytes: &[u8],
-    filename: &str,
+    _filename: &str,
     frame_rate: u32,
 ) -> Result<AnimationData, String> {
-    let is_binary_magic = bytes.starts_with(b"<roblox!");
-    let looks_xml = !is_binary_magic
-        && (Path::new(filename)
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("rbxmx") || e.eq_ignore_ascii_case("rbxlx"))
-            || bytes.starts_with(b"<roblox")
-            || bytes.starts_with(b"<?xml"));
-
-    let mut parsed_dom: WeakDom = if looks_xml {
-        rbx_xml::from_reader_default(Cursor::new(bytes))
-            .map_err(|e| format!("Failed to decode XML model: {e}"))?
-    } else {
-        rbx_binary::from_reader(Cursor::new(bytes))
-            .map_err(|e| format!("Failed to decode binary model: {e}"))?
-    };
+    // Use Document::decode so binary .rbxm files with SIGN chunks and XML
+    // .rbxmx files with UTF-8 BOMs or leading whitespace both decode cleanly.
+    let mut parsed_dom: WeakDom = Document::decode(bytes)
+        .map_err(|e| format!("Failed to decode animation model: {e}"))?;
 
     // Transfer decoded top-level instances into a scratch Document so we can
     // reuse `from_keyframe_sequence` / `from_curve_animation`.

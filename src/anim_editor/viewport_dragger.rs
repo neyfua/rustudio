@@ -217,7 +217,7 @@ pub fn pick_rig_joint(
             if !rig.joints_by_part.contains_key(&inst.name) {
                 continue;
             }
-            if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
+            if let Some((t, _)) = crate::viewport::ray_scene_part(doc, ray, sp) {
                 if best.as_ref().is_none_or(|(bt, _)| t < *bt) {
                     best = Some((t, inst.name.clone()));
                 }
@@ -236,7 +236,7 @@ pub fn pick_rig_joint(
                 continue;
             };
             let size = doc::vec3_of(doc.prop(part_ref, "Size")).unwrap_or(Vec3::ONE);
-            if let Some(t) = ray.hit_obb(&xf, size) {
+            if let Some(t) = ray.enter_obb(&xf, size) {
                 if best.as_ref().is_none_or(|(bt, _)| t < *bt) {
                     best = Some((t, name.clone()));
                 }
@@ -278,7 +278,7 @@ pub fn pick_rig_candidate(
         if oc.length_squared() - along * along > b.w * b.w || along < -b.w {
             continue;
         }
-        if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
+        if let Some((t, _)) = crate::viewport::ray_scene_part(doc, ray, sp) {
             if best_part.as_ref().is_none_or(|(bt, _)| t < *bt) {
                 best_part = Some((t, sp.r));
             }

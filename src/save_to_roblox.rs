@@ -303,6 +303,11 @@ impl SaveToRobloxDialog {
         let mut open = true;
         let mut close_clicked = false;
         let win_title = format!("Asset Configuration — Save {} to Roblox", self.kind.label());
+        let screen = ctx.content_rect();
+        let win_w = (screen.width() - 24.0).clamp(280.0, 450.0);
+        let inner_w = (win_w - 20.0).max(260.0);
+        let field_w = (inner_w - 115.0).max(140.0);
+        let max_body_h = (screen.height() - 64.0).max(180.0);
 
         egui::Window::new(win_title)
             .id(window_id)
@@ -310,9 +315,13 @@ impl SaveToRobloxDialog {
             .resizable(false)
             .open(&mut open)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(450.0, 0.0))
+            .fixed_size(Vec2::new(win_w, 0.0))
             .show(ctx, |ui| {
-                ui.set_min_width(430.0);
+                ui.set_min_width(inner_w);
+                egui::ScrollArea::vertical()
+                    .max_height(max_body_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
 
                 // Completion view
                 if let Status::Succeeded {
@@ -459,7 +468,7 @@ impl SaveToRobloxDialog {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.title)
                                 .char_limit(50)
-                                .desired_width(315.0)
+                                .desired_width(field_w)
                                 .hint_text(format!("{} name", self.kind.label())),
                         );
                         ui.end_row();
@@ -469,7 +478,7 @@ impl SaveToRobloxDialog {
                             egui::TextEdit::multiline(&mut self.description)
                                 .char_limit(1000)
                                 .desired_rows(3)
-                                .desired_width(315.0)
+                                .desired_width(field_w)
                                 .hint_text("Optional description"),
                         );
                         ui.end_row();
@@ -477,7 +486,7 @@ impl SaveToRobloxDialog {
                         ui.label(RichText::new("Creator").color(text_col));
                         ui.horizontal(|ui| {
                             egui::ComboBox::from_id_salt((window_id, "creator"))
-                                .width(275.0)
+                                .width((field_w - 40.0).max(120.0))
                                 .selected_text(selected_label)
                                 .show_ui(ui, |ui| {
                                     for (idx, creator) in self.creators.iter().enumerate() {
@@ -519,7 +528,7 @@ impl SaveToRobloxDialog {
                         ui.label(RichText::new("Target Asset ID").color(text_col));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.existing_asset_id_text)
-                                .desired_width(215.0)
+                                .desired_width((inner_w - 215.0).max(110.0))
                                 .hint_text("123456789 or rbxassetid://..."),
                         );
                         if self.signed_in
@@ -533,7 +542,7 @@ impl SaveToRobloxDialog {
                     ui.add_space(4.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.existing_filter)
-                            .desired_width(405.0)
+                            .desired_width((inner_w - 25.0).max(200.0))
                             .hint_text(format!("Filter existing {}...", self.kind.plural_lower())),
                     );
                     ui.add_space(4.0);
@@ -544,7 +553,7 @@ impl SaveToRobloxDialog {
                         .corner_radius(3.0)
                         .inner_margin(egui::Margin::same(4))
                         .show(ui, |ui| {
-                            ui.set_width(408.0);
+                            ui.set_width((inner_w - 22.0).max(200.0));
                             ui.set_min_height(110.0);
                             if self.loading_existing {
                                 ui.horizontal(|ui| {
@@ -678,6 +687,7 @@ impl SaveToRobloxDialog {
                     {
                         close_clicked = true;
                     }
+                });
                 });
             });
 

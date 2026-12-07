@@ -459,6 +459,14 @@ pub fn set_gpu_info(name: &str, backend: &str, driver: &str, driver_info: &str) 
     if let Ok(mut g) = ring().lock() {
         g.set_gpu(name, backend, driver, driver_info);
     }
+    #[cfg(target_os = "android")]
+    {
+        crate::android_telemetry::push(
+            "gpu",
+            &format!("name={name} backend={backend} driver={driver} info={driver_info}"),
+        );
+        crate::android_telemetry::flush_now();
+    }
 }
 
 /// Always records a scrubbed diagnostic entry in the local ring buffer.
@@ -466,6 +474,8 @@ pub fn record_debug(level: &'static str, text: &str) {
     if let Ok(mut g) = ring().lock() {
         g.push(level, text);
     }
+    #[cfg(target_os = "android")]
+    crate::android_telemetry::push(level, text);
 }
 
 /// Records an extra verbose diagnostic line only when the opt-in `debug_logging`

@@ -24,6 +24,12 @@ unsafe extern "C" {
     fn rustudio_ios_open_url(url: *const c_char);
 
     fn rustudio_ios_low_memory() -> bool;
+    fn rustudio_ios_memory_stats(out_footprint_mb: *mut u64, out_avail_mb: *mut u64);
+    fn rustudio_ios_memory_breakdown(
+        out_heap_used_mb: *mut u64,
+        out_heap_alloc_mb: *mut u64,
+        out_metal_mb: *mut u64,
+    );
     fn rustudio_ios_take_pending_open_url() -> *mut c_char;
 
     /// Presents `UIDocumentPickerViewController` on the main queue and blocks
@@ -41,6 +47,8 @@ unsafe extern "C" {
     ) -> *mut c_char;
 
     fn rustudio_ios_alert(title: *const c_char, body: *const c_char);
+    fn rustudio_ios_fallback_fonts() -> *mut c_char;
+    fn rustudio_ios_is_ipad() -> bool;
 }
 
 fn take_owned_string(ptr: *mut c_char) -> Option<String> {
@@ -111,6 +119,21 @@ pub fn low_memory() -> bool {
     unsafe { rustudio_ios_low_memory() }
 }
 
+pub fn memory_stats_mb() -> (u64, u64) {
+    let mut used = 0u64;
+    let mut avail = 0u64;
+    unsafe { rustudio_ios_memory_stats(&mut used, &mut avail) };
+    (used, avail)
+}
+
+pub fn memory_breakdown_mb() -> (u64, u64, u64) {
+    let mut heap_used = 0u64;
+    let mut heap_alloc = 0u64;
+    let mut metal = 0u64;
+    unsafe { rustudio_ios_memory_breakdown(&mut heap_used, &mut heap_alloc, &mut metal) };
+    (heap_used, heap_alloc, metal)
+}
+
 pub fn take_pending_open_url() -> Option<PathBuf> {
     take_owned_string(unsafe { rustudio_ios_take_pending_open_url() }).map(PathBuf::from)
 }
@@ -139,4 +162,20 @@ pub fn alert(title: &str, body: &str) {
     let t = to_cstring(title);
     let b = to_cstring(body);
     unsafe { rustudio_ios_alert(t.as_ptr(), b.as_ptr()) };
+}
+
+pub fn fallback_font_files() -> Vec<String> {
+    let Some(raw) = take_owned_string(unsafe { rustudio_ios_fallback_fonts() }) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// True when running on an iPad (`UIDevice.current.userInterfaceIdiom == .pad`).
+pub fn is_ipad() -> bool {
+    static IS_IPAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_IPAD.get_or_init(|| unsafe { rustudio_ios_is_ipad() })
 }

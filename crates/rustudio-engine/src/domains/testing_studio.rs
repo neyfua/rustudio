@@ -29,6 +29,10 @@ pub struct EditorState {
     pub local_space: bool,
     pub collisions: bool,
     pub join_surfaces: bool,
+    pub physical_drag: bool,
+    pub part_snap: bool,
+    pub use_bounding_boxes: bool,
+    pub align_dragged: bool,
 }
 
 impl Default for EditorState {
@@ -41,6 +45,10 @@ impl Default for EditorState {
             local_space: false,
             collisions: false,
             join_surfaces: false,
+            physical_drag: false,
+            part_snap: false,
+            use_bounding_boxes: false,
+            align_dragged: false,
         }
     }
 }
@@ -108,12 +116,12 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         ("StudioService", "StudioLocaleId") => lstr(lua, "en_US")?,
         ("StudioService", "UseLocalSpace") => written_or(lua, r, key, Value::Boolean(e.local_space))?,
         ("StudioService", "HoverInstance") => written_or(lua, r, key, Value::Nil)?,
-        ("StudioService", "AlignDraggedObjects") => written_or(lua, r, key, Value::Boolean(false))?,
+        ("StudioService", "AlignDraggedObjects") => written_or(lua, r, key, Value::Boolean(e.align_dragged))?,
         ("StudioService", "PivotSnapToGeometry") => written_or(lua, r, key, Value::Boolean(false))?,
         ("Plugin", "CollisionEnabled") => Value::Boolean(e.collisions),
         ("DraggerService", _) => {
             let dflt = match key {
-                "AlignDraggedObjects" => Value::Boolean(false),
+                "AlignDraggedObjects" => Value::Boolean(e.align_dragged),
                 "AngleSnapEnabled" => Value::Boolean(e.snap_rotate),
                 "AngleSnapIncrement" => num(e.rotate_inc as f64),
                 "AnimateHover" => Value::Boolean(false),
@@ -121,7 +129,9 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 "DraggerCoordinateSpace" => {
                     enum_item(lua, "DraggerCoordinateSpace", if e.local_space { 0 } else { 1 })?
                 }
-                "DraggerMovementMode" => enum_item(lua, "DraggerMovementMode", 0)?,
+                "DraggerMovementMode" => {
+                    enum_item(lua, "DraggerMovementMode", if e.physical_drag { 1 } else { 0 })?
+                }
                 "GeometrySnapColor" => color3(lua, [1.0, 0.0, 1.0])?,
                 "HoverAnimateFrequency" => num(1.0),
                 "HoverLineThickness" => num(2.0),
@@ -129,11 +139,11 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 "JointsEnabled" => Value::Boolean(e.join_surfaces),
                 "LinearSnapEnabled" => Value::Boolean(e.snap_move),
                 "LinearSnapIncrement" => num(e.move_inc as f64),
-                "PartSnapEnabled" => Value::Boolean(false),
+                "PartSnapEnabled" => Value::Boolean(e.part_snap),
                 "PivotSnapToGeometry" => Value::Boolean(false),
                 "ShowHover" => Value::Boolean(true),
                 "ShowPivotIndicator" => Value::Boolean(false),
-                "UseBoundingBoxes" => Value::Boolean(false),
+                "UseBoundingBoxes" => Value::Boolean(e.use_bounding_boxes),
                 _ => return Ok(None),
             };
             written_or(lua, r, key, dflt)?

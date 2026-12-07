@@ -189,7 +189,7 @@ pub fn report(doc: &Document, p: &Plan) -> J {
 pub(crate) fn create(doc: &mut Document, parent: Ref, s: &Snap) -> Result<Ref, String> {
     if let Some((dom, kids)) = &s.dom {
         let mut bytes = Vec::new();
-        rbx_binary::to_writer(&mut bytes, dom, kids).map_err(|e| format!("{}: {e}", s.name))?;
+        rustudio_core::doc::binary_to_writer(&mut bytes, dom, kids).map_err(|e| format!("{}: {e}", s.name))?;
         let r = if kids.len() == 1 {
             let refs = doc.paste(&bytes, parent, "Apply project");
             let r = *refs.first().ok_or_else(|| format!("{}: its model file didn't paste", s.name))?;

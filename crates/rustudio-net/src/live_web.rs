@@ -248,9 +248,14 @@ impl WsUdpTransport {
         self.state.borrow().error.clone()
     }
 
-    fn drain_incoming(&self) -> Vec<Vec<u8>> {
+    fn has_incoming(&self) -> bool {
+        !self.state.borrow().incoming.is_empty()
+    }
+
+    fn drain_incoming_limit(&self, max: usize) -> Vec<Vec<u8>> {
         let mut st = self.state.borrow_mut();
-        st.incoming.drain(..).collect()
+        let n = st.incoming.len().min(max);
+        st.incoming.drain(..n).collect()
     }
 
     /// Wait until the WebSocket opens, closes/errors, or `timeout` elapses.
@@ -284,7 +289,15 @@ impl WsUdpTransport {
 
     /// Wait until an incoming datagram / close event arrives OR `wait_ms` elapses.
     fn wait_event_or_timeout(&self, wait_ms: u32) -> WaitEventOrTimeout {
-        WaitEventOrTimeout::new(self.state.clone(), wait_ms)
+        WaitEventOrTimeout::new(self.state.clone(), wait_ms, false)
+    }
+
+    /// Yield back to the browser macrotask queue (`setTimeout`) even when more
+    /// datagrams or frames are queued, so `requestAnimationFrame` (`eframe`)
+    /// can drain `LiveEvent::Batch` into the Document and free memory instead
+    /// of starving the main thread during large initial Team Create bursts.
+    fn yield_macrotask(&self, wait_ms: u32) -> WaitEventOrTimeout {
+        WaitEventOrTimeout::new(self.state.clone(), wait_ms, true)
     }
 }
 
@@ -304,16 +317,18 @@ struct WaitEventOrTimeout {
     timer_id: Option<i32>,
     _cb: Option<Closure<dyn FnMut()>>,
     wait_ms: u32,
+    always_yield: bool,
 }
 
 impl WaitEventOrTimeout {
-    fn new(state: Rc<RefCell<WsState>>, wait_ms: u32) -> Self {
+    fn new(state: Rc<RefCell<WsState>>, wait_ms: u32, always_yield: bool) -> Self {
         Self {
             state,
             fired: Rc::new(Cell::new(false)),
             timer_id: None,
             _cb: None,
             wait_ms,
+            always_yield,
         }
     }
 }
@@ -322,9 +337,12 @@ impl Future for WaitEventOrTimeout {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.fired.get() {
+            return Poll::Ready(());
+        }
         {
             let st = self.state.borrow();
-            if !st.incoming.is_empty() || st.closed || self.fired.get() {
+            if st.closed || (!self.always_yield && !st.incoming.is_empty()) {
                 return Poll::Ready(());
             }
         }
@@ -374,6 +392,8 @@ impl Drop for WaitEventOrTimeout {
 struct LaneReader {
     header: Option<(u8, [u8; 4])>,
     buf: Vec<u8>,
+    offset: usize,
+    has_more_quic: bool,
     finished: bool,
 }
 
@@ -382,6 +402,8 @@ impl LaneReader {
         Self {
             header: None,
             buf: Vec::new(),
+            offset: 0,
+            has_more_quic: false,
             finished: false,
         }
     }
@@ -390,37 +412,65 @@ impl LaneReader {
         self.header == Some((CH_REPLICATION, lane_tag(1)))
     }
 
+    fn unread(&self) -> &[u8] {
+        &self.buf[self.offset..]
+    }
+
+    fn has_buffered(&self) -> bool {
+        self.offset < self.buf.len()
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.offset = (self.offset + n).min(self.buf.len());
+        if self.offset == self.buf.len() {
+            self.buf.clear();
+            self.offset = 0;
+            if self.buf.capacity() > 262_144 {
+                self.buf.shrink_to(65_536);
+            }
+        } else if self.offset >= 65_536 && self.offset * 2 >= self.buf.len() {
+            self.buf.drain(..self.offset);
+            self.offset = 0;
+        }
+    }
+
     fn push_bytes(&mut self, data: &[u8]) {
+        if self.offset == self.buf.len() {
+            self.buf.clear();
+            self.offset = 0;
+        }
         self.buf.extend_from_slice(data);
     }
 
     /// Pop complete `rbx-rtcio` frames once the 7-byte lane header is parsed.
     fn next_frame(&mut self) -> Result<Option<Vec<u8>>> {
         if self.header.is_none() {
-            if self.buf.len() < 7 {
+            let unread = self.unread();
+            if unread.len() < 7 {
                 return Ok(None);
             }
-            if self.buf[0] != 6 || self.buf[1] != 1 {
+            if unread[0] != 6 || unread[1] != 1 {
                 return Err(NetError::Other("Invalid rbx-rtcio stream header".into()));
             }
-            self.header = Some((self.buf[2], [self.buf[3], self.buf[4], self.buf[5], self.buf[6]]));
-            self.buf.drain(..7);
+            self.header = Some((unread[2], [unread[3], unread[4], unread[5], unread[6]]));
+            self.consume(7);
         }
-        if self.buf.len() < 4 {
+        let unread = self.unread();
+        if unread.len() < 4 {
             return Ok(None);
         }
-        let word = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
+        let word = u32::from_be_bytes([unread[0], unread[1], unread[2], unread[3]]);
         let size = (word & 0x7fff_ffff) as usize;
         if word & 0x8000_0000 == 0 || size > MAX_FRAME_SIZE {
             return Err(NetError::Other(
                 "The server sent an unsupported replication frame".into(),
             ));
         }
-        if self.buf.len() < 4 + size {
+        if unread.len() < 4 + size {
             return Ok(None);
         }
-        let frame = self.buf[4..4 + size].to_vec();
-        self.buf.drain(..4 + size);
+        let frame = unread[4..4 + size].to_vec();
+        self.consume(4 + size);
         rtcio::BYTES_RECEIVED.fetch_add(size as u64 + 4, Ordering::Relaxed);
         Ok(Some(frame))
     }
@@ -527,7 +577,11 @@ fn handle_incoming_datagrams(
     conn: &mut quinn_proto::Connection,
     resp_buf: &mut Vec<u8>,
 ) -> Result<()> {
-    for raw in ws.drain_incoming() {
+    // Cap per-tick datagram ingestion so large initial Team Create bursts
+    // yield back to the browser event loop and let `eframe` drain decoded
+    // batches instead of spiking WASM linear memory and freezing for seconds.
+    const MAX_DGRAMS_PER_TICK: usize = 256;
+    for raw in ws.drain_incoming_limit(MAX_DGRAMS_PER_TICK) {
         let Some(quic_bytes) = rupp.unwrap(&raw) else {
             continue;
         };
@@ -602,7 +656,7 @@ async fn prepare_and_run_web(
             NetError::CannotCollaborate(_) => {
                 NetError::Other("This account cannot collaborate on this universe".into())
             }
-            NetError::MatchmakerTimeout => NetError::MatchmakerTimeout,
+            NetError::MatchmakerTimeout(detail) => NetError::MatchmakerTimeout(detail),
             other => other,
         })?;
 
@@ -882,7 +936,13 @@ async fn run_web(
         }
         pump_endpoint_events(&mut endpoint, ch, &mut conn);
 
-        let mut readable_streams = Vec::new();
+        let tick_start = Instant::now();
+        let mut emitted_batches = false;
+        let mut has_pending_work = false;
+        let mut readable_streams: Vec<quinn_proto::StreamId> = readers
+            .iter()
+            .filter_map(|(&id, r)| (r.has_more_quic || r.has_buffered() || r.finished).then_some(id))
+            .collect();
         while let Some(ev) = conn.poll() {
             match ev {
                 quinn_proto::Event::ConnectionLost { reason } => {
@@ -896,12 +956,16 @@ async fn run_web(
                 }) => {
                     while let Some(id) = conn.streams().accept(quinn_proto::Dir::Uni) {
                         readers.entry(id).or_insert_with(LaneReader::new);
-                        readable_streams.push(id);
+                        if !readable_streams.contains(&id) {
+                            readable_streams.push(id);
+                        }
                     }
                 }
                 quinn_proto::Event::Stream(quinn_proto::StreamEvent::Readable { id }) => {
                     readers.entry(id).or_insert_with(LaneReader::new);
-                    readable_streams.push(id);
+                    if !readable_streams.contains(&id) {
+                        readable_streams.push(id);
+                    }
                 }
                 quinn_proto::Event::DatagramReceived => {
                     while conn.datagrams().recv().is_some() {}
@@ -910,61 +974,92 @@ async fn run_web(
             }
         }
 
+        // Bound per-tick stream reads and frame decoding so large Team Create
+        // places never freeze the browser main thread or pile hundreds of MB
+        // of undrained `LiveEvent::Batch` objects in the unbounded channel.
+        const MAX_QUIC_READ_PER_STREAM: usize = 256 * 1024;
+        const MAX_DECODE_MS_PER_TICK: u128 = 12;
+
         for id in readable_streams {
-            let mut stream_ended = false;
             let mut stream_err = None;
-            {
-                let mut rs = conn.recv_stream(id);
-                if let Ok(mut chunks) = rs.read(true) {
-                    loop {
-                        match chunks.next(65536) {
-                            Ok(Some(ch)) => {
-                                if let Some(reader) = readers.get_mut(&id) {
-                                    reader.push_bytes(&ch.bytes);
+            let already_finished = readers.get(&id).is_some_and(|r| r.finished);
+            if !already_finished {
+                let mut read_bytes = 0usize;
+                let mut hit_read_cap = false;
+                let mut stream_ended = false;
+                {
+                    let mut rs = conn.recv_stream(id);
+                    if let Ok(mut chunks) = rs.read(true) {
+                        loop {
+                            if read_bytes >= MAX_QUIC_READ_PER_STREAM {
+                                hit_read_cap = true;
+                                break;
+                            }
+                            match chunks.next(65536) {
+                                Ok(Some(ch)) => {
+                                    read_bytes += ch.bytes.len();
+                                    if let Some(reader) = readers.get_mut(&id) {
+                                        reader.push_bytes(&ch.bytes);
+                                    }
+                                }
+                                Ok(None) => {
+                                    stream_ended = true;
+                                    break;
+                                }
+                                Err(quinn_proto::ReadError::Blocked) => break,
+                                Err(e) => {
+                                    stream_err = Some(e.to_string());
+                                    break;
                                 }
                             }
-                            Ok(None) => {
-                                stream_ended = true;
-                                break;
-                            }
-                            Err(quinn_proto::ReadError::Blocked) => break,
-                            Err(e) => {
-                                stream_err = Some(e.to_string());
-                                break;
-                            }
                         }
+                        let _ = chunks.finalize();
+                    };
+                }
+                if let Some(reader) = readers.get_mut(&id) {
+                    reader.has_more_quic = hit_read_cap;
+                    if stream_ended {
+                        reader.finished = true;
                     }
-                    let _ = chunks.finalize();
-                };
+                }
+                if hit_read_cap {
+                    has_pending_work = true;
+                }
             }
 
-            let is_primary;
-            let mut frames = Vec::new();
             let mut frame_err = None;
-            if let Some(reader) = readers.get_mut(&id) {
-                loop {
-                    match reader.next_frame() {
-                        Ok(Some(f)) => frames.push(f),
-                        Ok(None) => break,
-                        Err(e) => {
-                            frame_err = Some(e);
-                            break;
+            let mut decoded_this_stream = 0usize;
+            loop {
+                let (next, is_primary, finished) = match readers.get_mut(&id) {
+                    Some(reader) => {
+                        let res = reader.next_frame();
+                        let is_p = reader.is_primary();
+                        let fin = reader.finished;
+                        (res, is_p, fin)
+                    }
+                    None => break,
+                };
+                let frame = match next {
+                    Ok(Some(f)) => f,
+                    Ok(None) => {
+                        if is_primary && finished {
+                            let _ = tx.send(LiveEvent::Disconnected(
+                                "The replication stream ended".into(),
+                            ));
+                            break 'session;
                         }
+                        break;
                     }
-                }
-                if stream_ended {
-                    reader.finished = true;
-                }
-                is_primary = reader.is_primary();
-            } else {
-                is_primary = false;
-            }
-
-            if is_primary {
-                for frame in frames {
-                    if frame.is_empty() {
-                        continue;
+                    Err(e) => {
+                        frame_err = Some(e);
+                        break;
                     }
+                };
+                if !is_primary {
+                    continue;
+                }
+                decoded_this_stream += 1;
+                if !frame.is_empty() {
                     let frame = if frame[0] == packet_id::COMPRESSED {
                         match crate::replicator::decompress_packet(&frame[1..]) {
                             Ok(inner) if !inner.is_empty() && inner[0] != packet_id::COMPRESSED => {
@@ -1100,6 +1195,7 @@ async fn run_web(
                     for op in ops {
                         pending.push(op);
                         if pending.len() == BATCH_SIZE {
+                            emitted_batches = true;
                             let _ = tx.send(LiveEvent::Batch(std::mem::replace(
                                 &mut pending,
                                 Vec::with_capacity(BATCH_SIZE),
@@ -1107,6 +1203,7 @@ async fn run_web(
                         }
                     }
                     if !pending.is_empty() {
+                        emitted_batches = true;
                         let _ = tx.send(LiveEvent::Batch(pending));
                     }
                     initial.schema |= decoder.schema.is_some();
@@ -1118,7 +1215,18 @@ async fn run_web(
                     initial.initial_data_complete = decoder.initial_data_complete;
                     initial.delivering = false;
                 }
+                if tick_start.elapsed().as_millis() >= MAX_DECODE_MS_PER_TICK
+                    || decoded_this_stream >= 8
+                {
+                    if readers.get(&id).is_some_and(|r| r.has_buffered() || r.has_more_quic || r.finished) {
+                        has_pending_work = true;
+                    }
+                    break;
+                }
+            }
 
+            let is_primary = readers.get(&id).is_some_and(|r| r.is_primary());
+            if is_primary {
                 if let Some(e) = frame_err {
                     let _ = tx.send(LiveEvent::Disconnected(e.to_string()));
                     break 'session;
@@ -1127,12 +1235,6 @@ async fn run_web(
                     let _ = tx.send(LiveEvent::Disconnected(format!(
                         "The replication stream ended: {e}"
                     )));
-                    break 'session;
-                }
-                if stream_ended {
-                    let _ = tx.send(LiveEvent::Disconnected(
-                        "The replication stream ended".into(),
-                    ));
                     break 'session;
                 }
             }
@@ -1236,14 +1338,21 @@ async fn run_web(
             break;
         }
 
-        let wait_ms = conn
-            .poll_timeout()
-            .map(|t| t.saturating_duration_since(Instant::now()))
-            .unwrap_or(Duration::from_millis(20))
-            .min(Duration::from_millis(20))
-            .as_millis()
-            .max(1) as u32;
-        ws.wait_event_or_timeout(wait_ms).await;
+        if emitted_batches || has_pending_work || ws.has_incoming() {
+            // Yield via a real macrotask (`setTimeout(0)`) so the browser can
+            // paint a frame and `eframe` can drain `LiveEvent::Batch` into the
+            // Document (freeing decoded `RepOp` buffers before the next chunk).
+            ws.yield_macrotask(0).await;
+        } else {
+            let wait_ms = conn
+                .poll_timeout()
+                .map(|t| t.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_millis(20))
+                .min(Duration::from_millis(20))
+                .as_millis()
+                .max(1) as u32;
+            ws.wait_event_or_timeout(wait_ms).await;
+        }
     }
 
     if !cancel.load(Ordering::Acquire) && !recent.is_empty() {

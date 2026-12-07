@@ -6,7 +6,7 @@
 use egui::{Rect, RichText, Sense, Vec2};
 use rbx_dom_weak::types::{Ref, Variant};
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 use rustudio_core::ios_dialog as rfd;
 
 use crate::app::{Editor, PendingAction, Tab, Tool};
@@ -120,9 +120,10 @@ impl Editor {
             "export_obj" | "export_gltf" => (edit && sel, None),
             "import_3d" => {
                 if self.builtin_tools.plugins_enabled {
-                    self.builtin_button_state("AssetImporter", Some("Mesh Importer"), Some("Import"))
+                    let (on, chk) = self.builtin_button_state("AssetImporter", Some("Mesh Importer"), Some("Import"));
+                    if on { (true, chk) } else { (edit, None) }
                 } else {
-                    (false, None)
+                    (edit, None)
                 }
             }
             "save" | "save_as" => (edit, None),
@@ -188,7 +189,7 @@ impl Editor {
                 self.native_tool_loaded(crate::plugin_host::builtin_suite::RIG_BUILDER_ID),
                 None,
             ),
-            "about" | "exit" | "studio_settings" | "debug_report" => (true, None),
+            "about" | "exit" | "studio_settings" | "debug_report" | "check_updates" | "setup_screen" => (true, None),
             "debug_logging" => (true, Some(crate::debug_report::is_debug_logging_enabled())),
             "logs_folder" => (!cfg!(target_arch = "wasm32"), None),
             "customize_shortcuts" => (true, Some(self.plugin_bar.shortcuts.open)),
@@ -310,6 +311,7 @@ impl Editor {
             }
             "show_grid" => (true, Some(self.show_grid)),
             "mobile_ui" => (true, Some(rustudio_core::rustudio_settings::mobile_ui())),
+            "fly_pad" => (true, Some(rustudio_core::rustudio_settings::desktop_fly_pad())),
             "show_welds" => (true, Some(self.show_welds)),
             "constraint_details" => (true, Some(self.show_constraint_details)),
             "draw_constraints_on_top" => (true, Some(self.draw_constraints_on_top)),
@@ -332,13 +334,38 @@ impl Editor {
                     None => (false, None),
                 }
             }
-            "test" | "test_here" | "run" => (!playing, None),
+            "test" | "test_here" | "run" | "server_clients" => (!playing, None),
             "break_never" => (false, Some(true)),
             "toggle_client_server" => (
                 self.game.play.as_ref().is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Play),
                 None,
             ),
-            "stop" => (playing, None),
+            "add_clients" => (
+                self.game
+                    .play
+                    .as_ref()
+                    .is_some_and(|p| p.multi_client && p.client_count < 8),
+                None,
+            ),
+            "client_viewport" => (
+                self.game
+                    .play
+                    .as_ref()
+                    .is_some_and(|p| p.multi_client && p.client_count > 0),
+                None,
+            ),
+            "server_viewport" => (
+                self.game.play.as_ref().is_some_and(|p| p.multi_client),
+                None,
+            ),
+            "exit_client" => (
+                self.game
+                    .play
+                    .as_ref()
+                    .is_some_and(|p| p.multi_client && p.client_count > 0),
+                None,
+            ),
+            "stop" | "end_session" => (playing, None),
             "panel_properties" => (true, open("Properties")),
             "panel_explorer" => (true, open("Explorer")),
             "panel_output" => (true, open("Output")),
@@ -485,7 +512,16 @@ impl Editor {
             "export_obj" => self.export_obj_selection(),
             "export_gltf" => self.export_gltf_selection(),
             "import_3d" => {
-                self.trigger_builtin_plugin_button("AssetImporter", Some("Mesh Importer"), Some("Import"));
+                let (plugin_ready, _) = if self.builtin_tools.plugins_enabled {
+                    self.builtin_button_state("AssetImporter", Some("Mesh Importer"), Some("Import"))
+                } else {
+                    (false, None)
+                };
+                if plugin_ready {
+                    self.trigger_builtin_plugin_button("AssetImporter", Some("Mesh Importer"), Some("Import"));
+                } else {
+                    self.import_3d_file();
+                }
             }
             "character" => {
                 if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::RigBuilder) {
@@ -554,6 +590,8 @@ impl Editor {
             a if a.starts_with("toolbox:") => self.toolbox_action(a),
             "about" => self.ui.about = true,
             "debug_report" => self.ui.debug_report.open_dialog(false),
+            "check_updates" => self.ui.check_updates_requested = true,
+            "setup_screen" => self.ui.setup_open = true,
             "debug_logging" => {
                 let next = !crate::debug_report::is_debug_logging_enabled();
                 let tag = (!self.ui.debug_report.tag.is_empty()).then_some(self.ui.debug_report.tag.as_str());
@@ -817,6 +855,10 @@ impl Editor {
                 let on = !rustudio_core::rustudio_settings::mobile_ui();
                 rustudio_core::rustudio_settings::set_mobile_ui(on);
             }
+            "fly_pad" => {
+                let on = !rustudio_core::rustudio_settings::desktop_fly_pad();
+                rustudio_core::rustudio_settings::set_desktop_fly_pad(on);
+            }
             "show_welds" => {
                 self.show_welds = !self.show_welds;
                 self.ui.layout_dirty = true;
@@ -884,24 +926,129 @@ impl Editor {
                 rustudio_engine::audio::set_muted_global(on);
                 self.game.edit_audio.set_muted(on);
                 if let Some(s) = self.game.play.as_mut() {
-                    s.game.set_muted(on);
+                    s.set_muted(on);
                 }
             }
             "audio_preview" => self.run_action("audio_preview"),
             "test" => self.start_run(RunType::Test),
             "test_here" => self.start_run(RunType::TestHere),
             "run" => self.start_run(RunType::Run),
+            "server_clients" => self.start_run(RunType::ServerClients),
+            "add_clients" => {
+                if let Some(new_idx) = self.add_play_client() {
+                    if let Some(w) = self
+                        .game
+                        .play
+                        .as_mut()
+                        .and_then(|p| p.client_windows.get_mut(new_idx))
+                    {
+                        w.open = true;
+                        w.focus_requested = true;
+                    }
+                }
+            }
+            "client_viewport" => {
+                let target = self.game.play.as_ref().and_then(|p| {
+                    if p.client_count == 0 {
+                        return None;
+                    }
+                    Some(
+                        p.focused_client
+                            .filter(|&i| i < p.client_count)
+                            .unwrap_or_else(|| p.viewed_client.min(p.client_count - 1)),
+                    )
+                });
+                if let Some(idx) = target {
+                    if self.game.is_multi_window() {
+                        if let Some(p) = self.game.play.as_mut() {
+                            if let Some(w) = p.client_windows.get_mut(idx) {
+                                w.open = true;
+                                w.focus_requested = true;
+                            }
+                            p.focused_client = Some(idx);
+                        }
+                    } else {
+                        self.show_play_client(idx);
+                    }
+                }
+            }
+            "server_viewport" => {
+                if self.game.is_multi_window() {
+                    if let Some(p) = self.game.play.as_mut() {
+                        p.focused_client = None;
+                        p.inspected_client = None;
+                    }
+                    self.switch_to_viewport = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                } else {
+                    self.show_play_side(rustudio_engine::runtime::Side::Server);
+                }
+            }
+            "exit_client" => {
+                let target = self.game.play.as_ref().and_then(|p| {
+                    if !p.multi_client || p.client_count == 0 {
+                        return None;
+                    }
+                    Some(
+                        p.focused_client
+                            .filter(|&i| i < p.client_count)
+                            .or_else(|| p.inspected_client.filter(|&i| i < p.client_count))
+                            .unwrap_or_else(|| p.viewed_client.min(p.client_count - 1)),
+                    )
+                });
+                if let Some(idx) = target {
+                    self.remove_play_client(idx);
+                }
+            }
             // Studio's Client / Server button: the other side of the running
             // Play in front (Explorer, viewport, the plugins' toolbars and
             // widgets); each Play still starts on the client.
             "toggle_client_server" => {
-                let side = match self.game.play.as_ref().map(|p| p.showing) {
-                    Some(rustudio_engine::runtime::Side::Client) => rustudio_engine::runtime::Side::Server,
-                    _ => rustudio_engine::runtime::Side::Client,
-                };
-                self.show_play_side(side);
+                use rustudio_engine::runtime::Side;
+                if let Some((showing, count, viewed, multi_window, focused)) = self
+                    .game
+                    .play
+                    .as_ref()
+                    .map(|p| (p.showing, p.client_count, p.viewed_client, p.multi_window, p.focused_client))
+                {
+                    if multi_window {
+                        let next = match focused {
+                            Some(i) if i + 1 < count => Some(i + 1),
+                            Some(_) => None,
+                            None if count > 0 => Some(0),
+                            None => None,
+                        };
+                        if let Some(idx) = next {
+                            if let Some(w) = self
+                                .game
+                                .play
+                                .as_mut()
+                                .and_then(|p| p.client_windows.get_mut(idx))
+                            {
+                                w.open = true;
+                                w.focus_requested = true;
+                            }
+                        } else {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        }
+                    } else if count > 1 {
+                        if showing == Side::Server {
+                            self.show_play_client(0);
+                        } else if viewed + 1 < count {
+                            self.show_play_client(viewed + 1);
+                        } else {
+                            self.show_play_side(Side::Server);
+                        }
+                    } else {
+                        let side = match showing {
+                            Side::Client => Side::Server,
+                            Side::Server => Side::Client,
+                        };
+                        self.show_play_side(side);
+                    }
+                }
             }
-            "stop" => self.stop_play(),
+            "stop" | "end_session" => self.stop_play(),
             "panel_properties" => self.ui.panel_requests.push((Tab::Properties, None)),
             "panel_explorer" => self.ui.panel_requests.push((Tab::Explorer, None)),
             "panel_output" => self.ui.panel_requests.push((Tab::Output, None)),
@@ -1125,7 +1272,10 @@ impl Editor {
                 self.game.play_here = None;
                 self.start_play(RunMode::Run);
             }
-            RunType::ServerClients => {}
+            RunType::ServerClients => {
+                self.game.play_here = None;
+                self.start_play_multi(self.ui.server_client_count as usize);
+            }
         }
 
         // switch window to main viewport when playtesting
@@ -1134,11 +1284,42 @@ impl Editor {
     }
 
     /// The menu bar: Studio's menus in Studio's order.
-    pub fn studio_menu_bar(&mut self, ui: &mut egui::Ui) {
+    /// Returns `(button_rect, popup_id, was_open_before_click)` for touch hitbox extension.
+    pub fn studio_menu_bar(&mut self, ui: &mut egui::Ui) -> Vec<(egui::Rect, egui::Id, bool)> {
         let ctx = ui.ctx().clone();
         let mut chosen: Option<String> = None;
+        let center_menus = rustudio_core::rustudio_settings::touch_device();
+        let mut touch_hits: Vec<(egui::Rect, egui::Id, bool)> = Vec::new();
         egui::MenuBar::new().ui(ui, |ui| {
+            let lead = if center_menus {
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                let btn_pad = ui.spacing().button_padding.x * 2.0;
+                let gap = ui.spacing().item_spacing.x;
+                let menus_w: f32 = MENUS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (title, _))| {
+                        let tw = ui
+                            .painter()
+                            .layout_no_wrap((*title).into(), font.clone(), theme::text())
+                            .size()
+                            .x;
+                        tw + btn_pad + if i > 0 { gap } else { 0.0 }
+                    })
+                    .sum();
+                let l = ((ui.available_width() - menus_w) * 0.5).max(0.0);
+                if l > gap {
+                    ui.add_space(l - gap);
+                } else if l > 0.5 {
+                    ui.add_space(l);
+                }
+                l
+            } else {
+                0.0
+            };
             for (title, items) in MENUS {
+                let expected_popup_id = ui.next_auto_id().with("popup");
+                let was_open = egui::Popup::is_id_open(&ctx, expected_popup_id);
                 let r = ui.menu_button(*title, |ui| {
                     self.menu_items(ui, items, &mut chosen);
                     if *title == "Plugins" {
@@ -1150,42 +1331,49 @@ impl Editor {
                     }
                 });
                 self.ui_rects.insert(menu_rect_key(title), r.response.rect);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let dirty = if self.game.doc.dirty() { " •" } else { "" };
-                // A place from Roblox: its experience and creator, and
-                // whether Team Create is on (File > Experience Settings).
-                #[cfg(not(target_arch = "wasm32"))]
-                let cloud = match &self.game.doc.cloud {
-                    Some(o) => {
-                        let tc = match self.cloud.status.as_ref().filter(|(u, _)| *u == o.universe_id) {
-                            Some((_, s)) if s.enabled == Some(true) => " · Team Create on",
-                            _ => "",
-                        };
-                        format!(" @ {} ({}) v{}{tc}", o.experience, o.creator_label(), o.version)
-                    }
-                    None => String::new(),
-                };
-                #[cfg(target_arch = "wasm32")]
-                let cloud = String::new();
-                let r = ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("{}{dirty}{cloud} - rustudio", self.game.doc.title))
-                            .color(theme::text_dim()),
-                    )
-                    .truncate(),
-                );
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Some((_, s)) = self.cloud.status.as_ref().filter(|_| self.game.doc.cloud.is_some()) {
-                    r.on_hover_text(s.describe());
+                if center_menus {
+                    let popup_id = egui::Popup::default_response_id(&r.response);
+                    touch_hits.push((r.response.rect, popup_id, was_open));
                 }
-                #[cfg(target_arch = "wasm32")]
-                let _ = r;
-            });
+            }
+            if !center_menus || lead > 130.0 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let dirty = if self.game.doc.dirty() { " •" } else { "" };
+                    // A place from Roblox: its experience and creator, and
+                    // whether Team Create is on (File > Experience Settings).
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let cloud = match &self.game.doc.cloud {
+                        Some(o) => {
+                            let tc = match self.cloud.status.as_ref().filter(|(u, _)| *u == o.universe_id) {
+                                Some((_, s)) if s.enabled == Some(true) => " · Team Create on",
+                                _ => "",
+                            };
+                            format!(" @ {} ({}) v{}{tc}", o.experience, o.creator_label(), o.version)
+                        }
+                        None => String::new(),
+                    };
+                    #[cfg(target_arch = "wasm32")]
+                    let cloud = String::new();
+                    let r = ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{}{dirty}{cloud} - rustudio", self.game.doc.title))
+                                .color(theme::text_dim()),
+                        )
+                        .truncate(),
+                    );
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some((_, s)) = self.cloud.status.as_ref().filter(|_| self.game.doc.cloud.is_some()) {
+                        r.on_hover_text(s.describe());
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = r;
+                });
+            }
         });
         if let Some(a) = chosen {
             self.ui_action(&ctx, &a);
         }
+        touch_hits
     }
 
     fn menu_items(&mut self, ui: &mut egui::Ui, items: &'static [M], chosen: &mut Option<String>) {

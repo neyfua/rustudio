@@ -172,6 +172,10 @@ struct Track {
     play_gen: u64,
     /// True for tracks created by anim_replicate::sync (never echoed back).
     mirrored: bool,
+    /// When mirrored onto the Server from a client's character Animator,
+    /// the originating server Player ref so publish() forwards the slot to
+    /// all OTHER clients without echoing back to the originator.
+    origin_player: Option<Ref>,
 }
 
 #[derive(Default)]
@@ -2012,6 +2016,7 @@ pub struct TrackRep {
     pub priority: u32,
     pub play_gen: u64,
     pub mirrored: bool,
+    pub origin_player: Option<Ref>,
 }
 
 /// The active tracks, in load order.
@@ -2037,6 +2042,7 @@ pub fn replicated_state(lua: &Lua) -> Vec<TrackRep> {
             },
             play_gen: s.play_gen,
             mirrored: s.mirrored,
+            origin_player: s.origin_player,
         })
         .collect()
 }
@@ -2046,6 +2052,17 @@ pub fn mark_mirrored(lua: &Lua, track: &Value) {
     if let Some(r) = me_ref(track) {
         if let Some(st) = tracks(lua).all.get_mut(&r) {
             st.mirrored = true;
+        }
+    }
+}
+
+/// Marks a server-side track mirrored from a client's character Animator so
+/// `publish` forwards it to every other client without echoing back to `player`.
+pub fn mark_mirrored_from_client(lua: &Lua, track: &Value, player: Ref) {
+    if let Some(r) = me_ref(track) {
+        if let Some(st) = tracks(lua).all.get_mut(&r) {
+            st.mirrored = true;
+            st.origin_player = Some(player);
         }
     }
 }
@@ -2090,6 +2107,7 @@ fn new_track(lua: &Lua, (me, anim, owner, rig, id): (Value, Value, Value, Value,
         cut: false,
         play_gen: 0,
         mirrored: false,
+        origin_player: None,
     };
     let mut t = tracks(lua);
     t.all.insert(r, st);
@@ -2397,6 +2415,7 @@ mod tests {
                     cut: false,
                     play_gen: 0,
                     mirrored: false,
+                    origin_player: None,
                 },
             );
             drop(t);

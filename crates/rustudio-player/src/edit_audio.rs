@@ -273,6 +273,9 @@ impl Game {
             .as_ref()
             .and_then(|p| p.parent())
             .map(|p| p.to_path_buf());
+        if let Some(b) = rustudio_core::assets::generated(id) {
+            return Fetch::Ready(b);
+        }
         if let Some(b) = rustudio_core::studio_vfs::read_uri(id) {
             return Fetch::Ready(b);
         }

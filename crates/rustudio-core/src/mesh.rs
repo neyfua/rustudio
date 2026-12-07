@@ -95,7 +95,7 @@ pub fn parse(bytes: &[u8]) -> Result<MeshData, String> {
 
 /// Metadata for a multi-LOD render mesh. Each consecutive pair of offsets
 /// bounds one LOD in faces, with three corners per face.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MeshLods {
     pub face_offsets: Vec<u32>,
     pub lod_type: u16,

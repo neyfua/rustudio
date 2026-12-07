@@ -829,6 +829,37 @@ pub fn resolve_class_icon(class: &str) -> Option<ClassIconOverride> {
     }
 }
 
+/// Preview swatch metadata for a UI theme (used by the Setup Screen).
+#[derive(Clone, Debug)]
+pub struct UiThemeSwatch {
+    pub id: String,
+    pub name: String,
+    pub appearance: Appearance,
+    pub bg: Color32,
+    pub panel: Color32,
+    pub accent: Color32,
+    pub text: Color32,
+}
+
+/// Lists preview swatches for all enabled UI themes.
+pub fn ui_theme_swatches() -> Vec<UiThemeSwatch> {
+    let s = state().read().unwrap();
+    s.registry
+        .ui_themes()
+        .iter()
+        .filter(|t| is_enabled_in(&s.enabled, &t.addon_id))
+        .map(|t| UiThemeSwatch {
+            id: t.theme.id.clone(),
+            name: t.theme.name.clone(),
+            appearance: t.theme.appearance,
+            bg: rgba_to_color32(t.theme.bg),
+            panel: rgba_to_color32(t.theme.panel),
+            accent: rgba_to_color32(t.theme.accent),
+            text: rgba_to_color32(t.theme.text),
+        })
+        .collect()
+}
+
 /// Lists `(theme_id, display_name, appearance)` for all enabled UI themes.
 pub fn ui_theme_choices() -> Vec<(String, String, Appearance)> {
     let s = state().read().unwrap();
@@ -962,17 +993,8 @@ pub fn open_addons_folder() -> Result<PathBuf, String> {
     let dir = state().read().unwrap().registry.addons_dir().to_path_buf();
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    let opener = if cfg!(windows) {
-        "explorer"
-    } else if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
     if std::env::var_os("RUSTUDIO_NO_OPEN").is_none() {
-        std::process::Command::new(opener)
-            .arg(&dir)
-            .spawn()
+        rustudio_core::platform::open_path(&dir)
             .map_err(|e| format!("could not open {}: {e}", dir.display()))?;
     }
     Ok(dir)

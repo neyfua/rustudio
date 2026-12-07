@@ -117,11 +117,128 @@ pub fn start(req: Request) -> u64 {
     }
 }
 
+/// Synthetic 200 OK JSON answers for internal Studio/CoreScript requests
+/// targeting local multi-client test players (`UserId <= 0`: `Player1 = -1`,
+/// `Player2 = -2`, …). Live Roblox web APIs reject negative UserIds with HTTP
+/// 400 (causing unhandled Promise rejections in CoreScripts like
+/// `SocialContextToastDispatcher`) or return empty profiles that CoreScripts
+/// retry in a tight loop until HTTP 429 rate-limited.
+fn local_test_user_response(req: &Request) -> Option<Response> {
+    let json_ok = |body: String| Response {
+        status: 200,
+        status_message: "OK".to_string(),
+        headers: vec![("content-type".to_string(), "application/json".to_string())],
+        body: body.into_bytes(),
+    };
+    let rest = req.url.split_once("://").map(|(_, r)| r)?;
+    let (host_port, path_and_query) = rest.split_once('/')?;
+    let host = host_port.split(':').next()?.to_ascii_lowercase();
+    let (path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
+
+    // GET https://friends.roblox.com/v1/users/{uid}/friends/statuses?userIds=...
+    if host == "friends.roblox.com"
+        && req.method.eq_ignore_ascii_case("GET")
+        && path.starts_with("v1/users/")
+        && path.ends_with("/friends/statuses")
+    {
+        let uid_str = path
+            .strip_prefix("v1/users/")?
+            .strip_suffix("/friends/statuses")?;
+        let uid: i64 = uid_str.parse().ok()?;
+        let mut target_ids: Vec<i64> = Vec::new();
+        for pair in query.split('&') {
+            if let Some(vals) = pair.strip_prefix("userIds=") {
+                for s in vals.split([',']) {
+                    if let Ok(id) = s.trim().parse::<i64>() {
+                        target_ids.push(id);
+                    }
+                }
+            }
+        }
+        if uid <= 0 || (!target_ids.is_empty() && target_ids.iter().all(|&id| id <= 0)) {
+            let data: Vec<serde_json::Value> = target_ids
+                .into_iter()
+                .map(|id| serde_json::json!({ "id": id, "status": "NotFriends" }))
+                .collect();
+            return Some(json_ok(serde_json::json!({ "data": data }).to_string()));
+        }
+    }
+
+    // GET https://groups.roblox.com/v2/users/{uid}/groups/roles
+    if host == "groups.roblox.com"
+        && req.method.eq_ignore_ascii_case("GET")
+        && path.starts_with("v2/users/")
+        && path.ends_with("/groups/roles")
+    {
+        let uid_str = path
+            .strip_prefix("v2/users/")?
+            .strip_suffix("/groups/roles")?;
+        if let Ok(uid) = uid_str.parse::<i64>() {
+            if uid <= 0 {
+                return Some(json_ok(r#"{"data":[]}"#.to_string()));
+            }
+        }
+    }
+
+    // POST https://apis.roblox.com/user-profile-api/v1/user/profiles/get-profiles
+    if host == "apis.roblox.com"
+        && req.method.eq_ignore_ascii_case("POST")
+        && path == "user-profile-api/v1/user/profiles/get-profiles"
+    {
+        let body = req.body.as_deref()?;
+        let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+        let arr = v.get("userIds")?.as_array()?;
+        if arr.is_empty() {
+            return None;
+        }
+        let mut ids: Vec<i64> = Vec::with_capacity(arr.len());
+        for item in arr {
+            let id = item
+                .as_i64()
+                .or_else(|| item.as_str().and_then(|s| s.parse::<i64>().ok()))?;
+            if id > 0 {
+                return None;
+            }
+            ids.push(id);
+        }
+        let details: Vec<serde_json::Value> = ids
+            .into_iter()
+            .map(|id| {
+                let name = if id < 0 {
+                    format!("Player{}", id.unsigned_abs())
+                } else {
+                    "Player".to_string()
+                };
+                serde_json::json!({
+                    "userId": id,
+                    "names": {
+                        "combinedName": name,
+                        "username": name,
+                        "displayName": name,
+                        "alias": "",
+                        "contactName": serde_json::Value::Null,
+                        "platformName": serde_json::Value::Null,
+                    }
+                })
+            })
+            .collect();
+        return Some(json_ok(
+            serde_json::json!({ "profileDetails": details, "errors": [] }).to_string(),
+        ));
+    }
+
+    None
+}
+
 /// Starts an internal Studio/CoreScript HTTP request (`HttpService:RequestInternal`,
 /// `HttpRbxApiService`). Uses the signed-in Roblox session (cookie + CSRF) for
 /// `*.roblox.com` URLs when signed in, falling back to unauthenticated HTTP.
 pub fn start_internal(req: Request) -> u64 {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    if let Some(resp) = local_test_user_response(&req) {
+        done().lock().unwrap().insert(id, Ok(resp));
+        return id;
+    }
     #[cfg(target_arch = "wasm32")]
     {
         wasm_bindgen_futures::spawn_local(async move {
@@ -393,5 +510,51 @@ mod tests {
         let tp = get("Traceparent").unwrap();
         assert_eq!(tp.len(), 55);
         assert!(tp.starts_with("00-") && tp.ends_with("-00"));
+    }
+
+    #[test]
+    fn local_test_user_internal_http_short_circuits() {
+        let friends_req = Request {
+            method: "GET".into(),
+            url: "https://friends.roblox.com/v1/users/-1/friends/statuses?userIds=-1,-2".into(),
+            headers: Vec::new(),
+            body: None,
+        };
+        let resp = local_test_user_response(&friends_req).expect("negative uid friends/statuses");
+        assert_eq!(resp.status, 200);
+        let j: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(j["data"][0]["id"], -1);
+        assert_eq!(j["data"][0]["status"], "NotFriends");
+        assert_eq!(j["data"][1]["id"], -2);
+
+        let real_friends = Request {
+            method: "GET".into(),
+            url: "https://friends.roblox.com/v1/users/12345/friends/statuses?userIds=67890".into(),
+            headers: Vec::new(),
+            body: None,
+        };
+        assert!(local_test_user_response(&real_friends).is_none());
+
+        let profile_req = Request {
+            method: "POST".into(),
+            url: "https://apis.roblox.com/user-profile-api/v1/user/profiles/get-profiles".into(),
+            headers: Vec::new(),
+            body: Some(br#"{"userIds":[-1,-2],"fields":["names.displayName"]}"#.to_vec()),
+        };
+        let presp = local_test_user_response(&profile_req).expect("negative uid get-profiles");
+        assert_eq!(presp.status, 200);
+        let pj: serde_json::Value = serde_json::from_slice(&presp.body).unwrap();
+        assert_eq!(pj["profileDetails"][0]["userId"], -1);
+        assert_eq!(pj["profileDetails"][0]["names"]["displayName"], "Player1");
+        assert_eq!(pj["profileDetails"][1]["userId"], -2);
+        assert_eq!(pj["profileDetails"][1]["names"]["displayName"], "Player2");
+
+        let real_profile = Request {
+            method: "POST".into(),
+            url: "https://apis.roblox.com/user-profile-api/v1/user/profiles/get-profiles".into(),
+            headers: Vec::new(),
+            body: Some(br#"{"userIds":[12345],"fields":["names.displayName"]}"#.to_vec()),
+        };
+        assert!(local_test_user_response(&real_profile).is_none());
     }
 }

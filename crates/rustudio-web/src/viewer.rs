@@ -418,11 +418,7 @@ impl PlaceViewer {
 
     pub fn set_clock_time(&mut self, hours: f32) {
         if let Some(l) = self.doc.find_child(self.doc.dom.root_ref(), "Lighting") {
-            let h = hours.clamp(0.0, 24.0);
-            if let Some(inst) = self.doc.dom.get_by_ref_mut(l) {
-                inst.properties.insert("ClockTime".into(), Variant::Float32(h));
-            }
-            self.doc.mark_prop(l, rbx_dom_weak::ustr("ClockTime"));
+            self.doc.set_prop_live(l, rbx_dom_weak::ustr("ClockTime"), Variant::Float32(hours));
         }
     }
 
@@ -645,16 +641,13 @@ impl PlaceViewer {
     }
 
     fn pick_part(&self, origin: Vec3, dir: Vec3) -> Option<Ref> {
+        let ray = rustudio_core::math::Ray { origin, dir };
         let mut best: Option<(f32, Ref)> = None;
         for part in &self.scene.parts {
             if part.locked {
                 continue;
             }
-            let inv_rot = part.xf.rot.transpose();
-            let lo = inv_rot * (origin - part.xf.pos);
-            let ld = inv_rot * dir;
-            let half = part.size * 0.5;
-            if let Some(t) = ray_aabb(lo, ld, -half, half) {
+            if let Some(t) = ray.enter_obb(&part.xf, part.size) {
                 if best.is_none_or(|(bt, _)| t < bt) {
                     best = Some((t, part.r));
                 }
@@ -865,32 +858,6 @@ fn copy_subtree(src: &rbx_dom_weak::WeakDom, src_ref: Ref, dst: &mut Document, d
     for &c in inst.children() {
         copy_subtree(src, c, dst, new_ref);
     }
-}
-
-fn ray_aabb(o: Vec3, d: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
-    let mut tmin = 0.0f32;
-    let mut tmax = f32::INFINITY;
-    for i in 0..3 {
-        let di = d[i];
-        if di.abs() < 1e-7 {
-            if o[i] < min[i] || o[i] > max[i] {
-                return None;
-            }
-        } else {
-            let inv = 1.0 / di;
-            let mut t1 = (min[i] - o[i]) * inv;
-            let mut t2 = (max[i] - o[i]) * inv;
-            if t1 > t2 {
-                std::mem::swap(&mut t1, &mut t2);
-            }
-            tmin = tmin.max(t1);
-            tmax = tmax.min(t2);
-            if tmin > tmax {
-                return None;
-            }
-        }
-    }
-    Some(tmin)
 }
 
 fn push_box_lines(out: &mut Vec<LineVertex>, pos: Vec3, rot: Mat3, size: Vec3, color: [f32; 4]) {

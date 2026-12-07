@@ -195,11 +195,11 @@ unsafe extern "C-unwind" fn task_cancel(l: *mut ffi::lua_State) -> c_int {
     }
 }
 
-/// `__rs_caller_script()` for require-by-string: the `script` of the
-/// function that called require (level 2: this, require, its caller), read
-/// from that function's environment without getfenv (which would clear the
-/// caller's safeenv and with it Luau's fast paths).
-unsafe extern "C-unwind" fn caller_script(l: *mut ffi::lua_State) -> c_int {
+/// Pushes the environment of the function that called require (level 2:
+/// the C function asking, require, its caller), read without getfenv
+/// (which would clear the caller's safeenv and with it Luau's fast paths);
+/// with only C frames below (pcall(require, "./x")), the thread's globals.
+unsafe fn push_caller_env(l: *mut ffi::lua_State) {
     unsafe {
         ffi::lua_settop(l, 0);
         let mut ar: ffi::lua_Debug = std::mem::zeroed();
@@ -212,18 +212,41 @@ unsafe extern "C-unwind" fn caller_script(l: *mut ffi::lua_State) -> c_int {
             if lua_fn {
                 ffi::lua_getfenv(l, -1);
                 if ffi::lua_istable(l, -1) != 0 {
-                    ffi::lua_pushstring(l, c"script".as_ptr());
-                    ffi::lua_rawget(l, -2);
-                    return 1;
+                    return;
                 }
                 ffi::lua_pop(l, 1);
             }
             ffi::lua_pop(l, 1);
             level += 1;
         }
-        // Only C frames below (pcall(require, "./x")): the thread's script.
+        ffi::lua_pushvalue(l, ffi::LUA_GLOBALSINDEX);
+    }
+}
+
+/// `__rs_caller_script()` for require-by-string: the `script` of the
+/// function that called require.
+unsafe extern "C-unwind" fn caller_script(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        push_caller_env(l);
         ffi::lua_pushstring(l, c"script".as_ptr());
-        ffi::lua_rawget(l, ffi::LUA_GLOBALSINDEX);
+        ffi::lua_rawget(l, -2);
+        1
+    }
+}
+
+/// `__rs_caller_vm()` for require: the Luau VM (`actor_vm`) of the function
+/// that called require, nil for the main one.
+unsafe extern "C-unwind" fn caller_vm(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        push_caller_env(l);
+        ffi::lua_pushstring(l, c"rs_env_vm".as_ptr());
+        ffi::lua_rawget(l, ffi::LUA_REGISTRYINDEX);
+        if ffi::lua_istable(l, -1) == 0 {
+            ffi::lua_pushnil(l);
+            return 1;
+        }
+        ffi::lua_pushvalue(l, -2);
+        ffi::lua_rawget(l, -2);
         1
     }
 }
@@ -256,9 +279,17 @@ fn extends(c: char) -> bool {
 pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
     let g = lua.globals();
 
-    // _G: its own table per VM, shared by every script on this side.
+    // _G: its own table per VM, shared by every script of the main VM on
+    // this side; an Actor's scripts have their VM's (`actor_vm`), which
+    // each of their environments maps to here (weakly).
     let script_g = lua.create_table()?;
     lua.set_named_registry_value("rs_script_G", script_g)?;
+    lua.set_named_registry_value("rs_actor_vms", lua.create_table()?)?;
+    let env_vm = lua.create_table()?;
+    let weak_keys = lua.create_table()?;
+    weak_keys.raw_set("__mode", "k")?;
+    env_vm.set_metatable(Some(weak_keys))?;
+    lua.set_named_registry_value("rs_env_vm", env_vm)?;
 
     // The environments' shared, locked metatable.
     let env_mt = lua.create_table()?;
@@ -300,6 +331,7 @@ pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
 
     // require-by-string's context.
     g.raw_set("__rs_caller_script", named_c(lua, "", caller_script)?)?;
+    g.raw_set("__rs_caller_vm", named_c(lua, "", caller_vm)?)?;
 
     // Studio's debug and utf8 extras.
     let debug: Table = g.raw_get("debug")?;
@@ -437,15 +469,56 @@ pub fn sync(lua: &Lua) -> mlua::Result<()> {
 /// reading through to the public globals. Flagged safe for Luau's fast
 /// paths (Luau clears it if the script calls getfenv/setfenv).
 pub fn new_env(lua: &Lua, script: Option<Value>) -> mlua::Result<Table> {
+    new_env_in(lua, script, None)
+}
+
+/// `new_env` in a given Luau VM: `vm` (`actor_vm`) for a script under an
+/// Actor or a module it requires, None for the main one.
+pub fn new_env_in(lua: &Lua, script: Option<Value>, vm: Option<&Table>) -> mlua::Result<Table> {
     let env = lua.create_table_with_capacity(0, 4)?;
-    env.raw_set("_G", reg::<Table>(lua, "rs_script_G")?)?;
-    env.raw_set("shared", lua.globals().raw_get::<Value>("shared")?)?;
+    match vm {
+        Some(vm) => {
+            env.raw_set("_G", vm.raw_get::<Table>("G")?)?;
+            env.raw_set("shared", vm.raw_get::<Table>("shared")?)?;
+            reg::<Table>(lua, "rs_env_vm")?.raw_set(&env, vm)?;
+        }
+        None => {
+            env.raw_set("_G", reg::<Table>(lua, "rs_script_G")?)?;
+            env.raw_set("shared", lua.globals().raw_get::<Value>("shared")?)?;
+        }
+    }
     if let Some(s) = script {
         env.raw_set("script", s)?;
     }
     env.set_metatable(Some(reg::<Table>(lua, "rs_env_mt")?))?;
     env.set_safeenv(true);
     Ok(env)
+}
+
+/// The Luau VM the scripts under `actor` run in: its own `_G`, `shared`
+/// and module cache (`loaded_by` / `loading_by`, runtime.rs require), made
+/// on first use. Roblox runs Actors' scripts in Luau VMs apart from the
+/// main one: a script there sees neither the main VM's `_G` and `shared`
+/// nor its module results, and a module it requires runs again there.
+/// [verified: Roblox engineers on the DevForum, "Insufficient documentation
+/// about actors" (2619278) and "Data stored in Roblox global `shared` seems
+/// to cross actor boundaries" (2746571): `shared` and `_G` belong to a VM;
+/// several Actors may share one, as many as the CPU has cores. Each Actor
+/// getting a VM to itself is an estimate of that assignment, which the
+/// engine picks and scripts can't observe]
+pub fn actor_vm(lua: &Lua, actor: rbx_dom_weak::types::Ref) -> mlua::Result<Table> {
+    let vms = reg::<Table>(lua, "rs_actor_vms")?;
+    let key = actor.to_string();
+    if let Some(vm) = vms.raw_get::<Option<Table>>(key.as_str())? {
+        return Ok(vm);
+    }
+    let vm = lua.create_table_with_capacity(0, 4)?;
+    vm.raw_set("G", lua.create_table()?)?;
+    vm.raw_set("shared", lua.create_table()?)?;
+    vm.raw_set("loaded_by", lua.create_table()?)?;
+    vm.raw_set("loading_by", lua.create_table()?)?;
+    vms.raw_set(key, &vm)?;
+    Ok(vm)
 }
 
 /// The test harness's environment: scripts' `_G` and `shared`, and every
@@ -659,6 +732,22 @@ mod tests {
                 &format!("num false ServerScriptService.T:9: {refuse}"),
             ],
         );
+    }
+
+    /// A module still loading on another thread (it yielded) is waited for
+    /// and run once, not reported as a cycle: Roblox's cycle check covers only
+    /// the requires on the caller's own stack (runtime.rs `require_impl`).
+    #[test]
+    fn a_require_waits_for_another_threads_load() {
+        let src = r#"
+            local got = {}
+            task.spawn(function() got[1] = require(script.Slow) end)
+            task.spawn(function() got[2] = require(script.Slow) end)
+            task.wait(0.5)
+            print("both", got[1], got[2], _G.slow_loads)
+        "#;
+        let out = run(Side::Server, &[("T", src)], &[("Slow", "_G.slow_loads = (_G.slow_loads or 0) + 1 task.wait(0.1) return 'slow'")]);
+        expect(&out, &["both slow slow 1"]);
     }
 
     #[test]

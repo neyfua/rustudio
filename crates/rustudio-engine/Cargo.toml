@@ -41,18 +41,18 @@ rustudio-account = { path = "../rustudio-account" }
 # services domain: HttpService (real HTTP), EncodingService (zstd, hashes).
 ureq = "3"
 # HttpService:CreateWebStreamClient (WebSocket type).
-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 # audio / audio_capture / audio_dsp.
 rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
 libc = "0.2"
 
-[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios")))'.dependencies]
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
 # luau-jit: Luau's code generator for --!native scripts (vendor mlua: only
-# those, as Roblox; RUSTUDIO_NO_NATIVE=1 turns it off). Disabled on iOS
-# because standard iOS forbids runtime W^X JIT codegen.
+# those, as Roblox; RUSTUDIO_NO_NATIVE=1 turns it off). Disabled on iOS/Android
+# to avoid W^X / SELinux execmem restrictions on mobile devices.
 mlua = { version = "0.12", features = ["luau", "luau-jit"] }
 
-[target.'cfg(target_os = "ios")'.dependencies]
+[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
 mlua = { version = "0.12", features = ["luau"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

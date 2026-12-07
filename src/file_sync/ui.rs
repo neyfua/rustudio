@@ -21,7 +21,7 @@
 use egui::{Align, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use rustudio_engine::theme;
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 use rustudio_core::ios_dialog as rfd;
 
 use super::diff::{self, Row};
@@ -109,8 +109,7 @@ enum Action {
 }
 
 fn open_in_file_manager(dir: &std::path::Path) {
-    let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    let _ = std::process::Command::new(opener).arg(dir).spawn();
+    let _ = rustudio_core::platform::open_path(dir);
 }
 
 impl Editor {
@@ -302,7 +301,7 @@ impl Editor {
                     .layout_no_wrap(waiting.to_string(), FontId::proportional(11.0), theme::text());
                 return 26.0 + g.size().x + 4.0;
             }
-            return 28.0;
+            return 24.0;
         }
         let label = if waiting > 0 { format!("File Sync {waiting}") } else { "File Sync".into() };
         let galley = ui.painter().layout_no_wrap(label, FontId::proportional(13.0), theme::text());
@@ -319,7 +318,7 @@ impl Editor {
                 ui.painter()
                     .layout_no_wrap(waiting.to_string(), FontId::proportional(11.0), theme::text())
             });
-            let w = count_galley.as_ref().map_or(28.0, |g| 26.0 + g.size().x + 4.0);
+            let w = count_galley.as_ref().map_or(24.0, |g| 26.0 + g.size().x + 4.0);
             let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
             let bg = if self.file_sync.popover {
                 theme::active_tab()

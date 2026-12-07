@@ -12,6 +12,8 @@ use rbx_dom_weak::types::{Ref, Variant};
 use rustudio_core::doc::Document;
 use serde_json::{json, Value as J};
 
+use super::clip_text;
+
 fn needs_quotes(name: &str) -> bool {
     name.is_empty() || name.contains(['.', '[', ']', '"']) || name.trim() != name
 }
@@ -180,10 +182,7 @@ pub fn list(doc: &Document, root: Ref, q: &TreeQuery) -> J {
 pub fn value_json(class: &str, prop: &str, v: &Variant) -> J {
     rustudio_core::project_values::to_json(class, prop, v).unwrap_or_else(|| {
         let mut s = format!("{v:?}");
-        if s.len() > 400 {
-            s.truncate(400);
-            s.push('…');
-        }
+        clip_text(&mut s, 400);
         J::String(s)
     })
 }

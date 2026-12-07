@@ -278,6 +278,9 @@ impl Renderer {
         options: RendererOptions,
     ) -> Self {
         profiling::function_scope!();
+        if device.adapter_info().backend == wgpu::Backend::Gl {
+            crate::prewarm::set_single_thread_gpu(true);
+        }
 
         let shader = wgpu::ShaderModuleDescriptor {
             label: Some("egui"),
@@ -808,12 +811,12 @@ impl Renderer {
                 {
                     // (the shorter atlas is freed on another thread; this frame's
                     // earlier passes using it are submitted, and wgpu waits for them)
-                    if id == epaint::TextureId::default() {
+                    if id == epaint::TextureId::default() && !cfg!(target_os = "ios") {
                         // A font reset returns to the smaller atlas. Retain one
                         // allocation so that full replacement can reuse it.
                         let previous = std::mem::replace(&mut self.short_font_atlas, old);
                         if previous.is_some() {
-                            crate::prewarm::drop_later(previous);
+                            crate::prewarm::drop_gpu_later(previous);
                         }
                     } else {
                         let shorter = old.as_ref().and_then(|t| t.texture.clone()).into_iter().collect();
@@ -849,7 +852,7 @@ impl Renderer {
                     self.retired_textures.push(old_tex);
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                crate::prewarm::drop_later(old);
+                crate::prewarm::drop_gpu_later(old);
             }
             return;
         }

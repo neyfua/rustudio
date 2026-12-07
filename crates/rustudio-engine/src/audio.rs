@@ -387,9 +387,9 @@ impl Sound {
         !self.looped && self.end().is_some_and(|e| self.raw(now) >= e)
     }
 
-    fn apply(&self) {
+    fn apply(&self, gain: f32) {
         if let Some(p) = &self.player {
-            p.set_volume(volume_gain(self.volume) * out_gain());
+            p.set_volume(volume_gain(self.volume) * gain);
             p.set_speed(self.speed.max(0.01));
             if self.paused || self.speed <= 0.0 {
                 p.pause();
@@ -452,6 +452,9 @@ pub struct Audio {
     capture_thread: Option<std::thread::JoinHandle<()>>,
     routes: HashMap<u64, (u64, Control)>,
     buses: HashMap<u64, (Mixer, Control)>,
+    /// Per-instance mute (multi-client: non-viewed clients keep exact timing
+    /// and playback state without outputting audible audio).
+    local_muted: bool,
 }
 
 impl Drop for Audio {
@@ -503,7 +506,34 @@ impl Audio {
             capture_thread: None,
             routes: HashMap::new(),
             buses: HashMap::new(),
+            local_muted: false,
         }
+    }
+
+    fn effective_gain(&self) -> f32 {
+        if self.local_muted {
+            0.0
+        } else {
+            out_gain()
+        }
+    }
+
+    /// Per-instance mute: silences this `Audio` instance without touching the
+    /// global `View > Mute` state (used so non-viewed multi-client slots stay
+    /// silent while preserving sound timing, `IsPlaying`, `Ended` and `DidLoop`).
+    pub fn set_local_muted(&mut self, on: bool) {
+        if self.local_muted == on {
+            return;
+        }
+        self.local_muted = on;
+        let gain = self.effective_gain();
+        for s in self.sounds.values() {
+            s.apply(gain);
+        }
+    }
+
+    pub fn is_local_muted(&self) -> bool {
+        self.local_muted
     }
 
     #[cfg(test)]
@@ -709,7 +739,7 @@ impl Audio {
                 }
                 let target = self.buses.get(&bus).map(|b| &b.0).unwrap_or(&mixer);
                 let (player, output) = Player::new();
-                player.set_volume(volume_gain(volume) * out_gain());
+                player.set_volume(volume_gain(volume) * self.effective_gain());
                 player.set_speed(speed.max(0.01));
                 if speed <= 0.0 {
                     player.pause();
@@ -739,7 +769,7 @@ impl Audio {
             player,
             ctl,
         };
-        sound.apply();
+        sound.apply(self.effective_gain());
         self.sounds.insert(key, sound);
         Ok(())
     }
@@ -833,53 +863,59 @@ impl Audio {
     /// The menu's Volume: every sound, playing or not, follows it at once.
     pub fn set_master(&mut self, v: f32) {
         set_master_global(v);
+        let gain = self.effective_gain();
         for s in self.sounds.values() {
-            s.apply();
+            s.apply(gain);
         }
     }
 
     pub fn set_muted(&mut self, on: bool) {
         MUTED.store(on, Ordering::Relaxed);
+        let gain = self.effective_gain();
         for s in self.sounds.values() {
-            s.apply();
+            s.apply(gain);
         }
     }
 
     pub fn pause(&mut self, key: u64) {
+        let gain = self.effective_gain();
         if let Some(s) = self.sounds.get_mut(&key) {
             if !s.paused {
                 s.rebase(rustudio_core::sim_clock::now());
                 s.paused = true;
-                s.apply();
+                s.apply(gain);
             }
         }
     }
 
     /// Resume a paused sound. Unknown keys are ignored (use `play`).
     pub fn resume(&mut self, key: u64) {
+        let gain = self.effective_gain();
         if let Some(s) = self.sounds.get_mut(&key) {
             if s.paused {
                 s.rebase(rustudio_core::sim_clock::now());
                 s.paused = false;
-                s.apply();
+                s.apply(gain);
             }
         }
     }
 
     /// Roblox Sound.Volume (0..10); see [`volume_gain`] for the gain mapping.
     pub fn set_volume(&mut self, key: u64, v: f32) {
+        let gain = self.effective_gain();
         if let Some(s) = self.sounds.get_mut(&key) {
             s.volume = v;
-            s.apply();
+            s.apply(gain);
         }
     }
 
     /// Roblox Sound.PlaybackSpeed (also shifts pitch, like Roblox). 0 holds the sound in place.
     pub fn set_speed(&mut self, key: u64, sp: f32) {
+        let gain = self.effective_gain();
         if let Some(s) = self.sounds.get_mut(&key) {
             s.rebase(rustudio_core::sim_clock::now());
             s.speed = sane_speed(sp);
-            s.apply();
+            s.apply(gain);
         }
     }
 
@@ -982,12 +1018,12 @@ impl Audio {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::thread::sleep;
 
     /// 16-bit mono PCM WAV of `secs` seconds (a quiet square wave).
-    fn wav(secs: f64, rate: u32) -> Arc<Vec<u8>> {
+    pub(crate) fn wav(secs: f64, rate: u32) -> Arc<Vec<u8>> {
         let n = (secs * rate as f64).round() as u32;
         let data_len = n * 2;
         let mut b = Vec::with_capacity(44 + data_len as usize);
@@ -1428,6 +1464,26 @@ impl Pcm {
     pub fn len_secs(&self) -> f64 {
         self.chans.first().map_or(0.0, |c| c.len() as f64 / self.rate.max(1) as f64)
     }
+
+    pub fn bytes(&self) -> usize {
+        self.chans
+            .iter()
+            .map(|c| c.capacity().saturating_mul(std::mem::size_of::<f32>()))
+            .sum()
+    }
+}
+
+/// Probes an audio asset's duration in seconds without retaining decoded PCM
+/// samples in RAM. Ogg Vorbis reads the last page's granule position plus the
+/// header sample rate; WAV/FLAC/MP3-with-Xing read container metadata; raw
+/// streams without headers count samples in O(1) memory.
+pub fn probe_duration_secs(bytes: &Arc<Vec<u8>>) -> Result<f64, String> {
+    let dec = decoder(bytes)?;
+    if let Some(frames) = ogg_vorbis_frames(bytes) {
+        let rate = dec.sample_rate().get().max(1) as f64;
+        return Ok(frames as f64 / rate);
+    }
+    Ok(length_of(dec).unwrap_or(0.0))
 }
 
 /// Decodes a whole asset (Ogg / MP3 / WAV / FLAC) to planar f32.

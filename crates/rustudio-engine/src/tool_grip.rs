@@ -136,6 +136,41 @@ pub fn ungripped_welds(d: &Document, r: Ref, old_parent: Ref) -> Vec<Ref> {
         .collect()
 }
 
+/// The live `RightGrip` Weld holding an equipped `Tool`'s `Handle` on its
+/// parent character's right hand (`RightHand` for R15 or `Right Arm` for R6).
+/// Used when scripts update `Tool.Grip` / `GripPos` / `GripForward` /
+/// `GripRight` / `GripUp` while the tool is held (Pizza, Bloxy Cola,
+/// Linked Sword lunge, Magic Carpet, etc.) so `RightGrip.C1` stays in sync.
+pub fn right_grip_of(d: &Document, tool: Ref) -> Option<Ref> {
+    let parent = d.dom.get_by_ref(tool)?.parent();
+    if parent.is_none() || !d.class_of(parent).is_some_and(|c| doc::is_a(&c, "Model")) {
+        return None;
+    }
+    let handle = d.dom.get_by_ref(tool)?.children().iter().copied().find(|c| {
+        d.dom.get_by_ref(*c)
+            .is_some_and(|i| i.name == "Handle" && doc::is_a(&i.class, "BasePart"))
+    })?;
+    let parent_inst = d.dom.get_by_ref(parent)?;
+    let hum = parent_inst
+        .children()
+        .iter()
+        .copied()
+        .find(|c| d.class_of(*c).is_some_and(|k| doc::is_a(&k, "Humanoid")))?;
+    let r15 = rustudio_render::scene::enum_u32(d.prop(hum, "RigType")).unwrap_or(0) != 0;
+    let hand_name = if r15 { "RightHand" } else { "Right Arm" };
+    let hand = parent_inst.children().iter().copied().find(|c| {
+        d.dom.get_by_ref(*c)
+            .is_some_and(|i| i.name == hand_name && doc::is_a(&i.class, "BasePart"))
+    })?;
+    let hand_inst = d.dom.get_by_ref(hand)?;
+    hand_inst.children().iter().copied().find(|c| {
+        let Some(i) = d.dom.get_by_ref(*c) else { return false };
+        i.name == "RightGrip"
+            && doc::is_a(&i.class, "Weld")
+            && matches!(d.prop(*c, "Part1"), Some(Variant::Ref(p1)) if p1 == handle)
+    })
+}
+
 /// Play / Run start: loading the session's DataModel parents every Tool, so each Tool the
 /// place saved in a character-like Model in the Workspace (an NPC's sword) is gripped and
 /// its Handle's CanCollide is false before any script runs (the same
@@ -328,5 +363,74 @@ print("GRIP_OK")
         );
         let o = out.join("\n");
         assert!(o.contains("GRIP_OK"), "{o}");
+    }
+
+    #[test]
+    fn grip_mutation_updates_live_right_grip_c1() {
+        let out = run(
+            &format!(
+                "{RIG}{}",
+                r#"
+local m = rig(false, workspace)
+local t, h = sword()
+t.Parent = game.ServerStorage
+t.Parent = m
+local rg = m["Right Arm"]:FindFirstChild("RightGrip")
+assert(rg, "missing RightGrip")
+-- Direct Grip CFrame write (LinkedSword SwordOut)
+t.Grip = CFrame.new(0, 0, -1.5)
+assert((rg.C1.Position - Vector3.new(0, 0, -1.5)).Magnitude < 1e-4, "Grip CFrame did not update RightGrip.C1: " .. tostring(rg.C1))
+-- Legacy GripPos / GripForward / GripRight / GripUp writes (Pepperoni Pizza)
+t.GripForward = Vector3.new(0.995, -0.0995, 0)
+t.GripPos = Vector3.new(0.3, -0.8, 1.55)
+t.GripRight = Vector3.new(0, 0, 1)
+t.GripUp = Vector3.new(0.0995, 0.995, 0)
+assert((rg.C1.Position - Vector3.new(0.3, -0.8, 1.55)).Magnitude < 1e-4, "GripPos did not update RightGrip.C1: " .. tostring(rg.C1))
+assert((rg.C1.LookVector - t.GripForward.Unit).Magnitude < 1e-2, "GripForward mismatch: " .. tostring(rg.C1.LookVector))
+print("LIVE_GRIP_OK")
+"#
+            ),
+            RunMode::Play,
+        );
+        let o = out.join("\n");
+        assert!(o.contains("LIVE_GRIP_OK"), "{o}");
+    }
+
+    #[test]
+    fn part_resize_and_guibase3d_color_sync() {
+        let out = run(
+            r#"
+local p = Instance.new("Part")
+p.Size = Vector3.new(4, 2, 2)
+p.CFrame = CFrame.new(0, 5, 0)
+p.Parent = workspace
+
+assert(p:Resize(Enum.NormalId.Top, 2) == true, "Resize Top failed")
+assert((p.Size - Vector3.new(4, 4, 2)).Magnitude < 1e-4, "Size mismatch: " .. tostring(p.Size))
+assert((p.Position - Vector3.new(0, 6, 0)).Magnitude < 1e-4, "Position mismatch: " .. tostring(p.Position))
+
+assert(p:Resize(Enum.NormalId.Left, 1) == true, "Resize Left failed")
+assert((p.Size - Vector3.new(5, 4, 2)).Magnitude < 1e-4, "Size mismatch Left: " .. tostring(p.Size))
+assert((p.Position - Vector3.new(-0.5, 6, 0)).Magnitude < 1e-4, "Pos mismatch Left: " .. tostring(p.Position))
+
+-- Shrinking below minimum dimension returns false without changing size
+assert(p:Resize(Enum.NormalId.Right, -10) == false, "Expected false for excessive shrink")
+assert((p.Size - Vector3.new(5, 4, 2)).Magnitude < 1e-4, "Size mutated on failed resize")
+
+-- GuiBase3d Color (BrickColor) <-> Color3 sync on SelectionBox & SelectionPartLasso
+local sb = Instance.new("SelectionBox")
+sb.Color = BrickColor.new("Bright red")
+assert(sb.Color3.R > 0.7 and sb.Color3.G < 0.25, "SelectionBox Color->Color3 failed: " .. tostring(sb.Color3))
+
+local lasso = Instance.new("SelectionPartLasso")
+lasso.Color3 = Color3.new(0, 0, 1)
+assert(lasso.Color.Color.B > 0.5, "SelectionPartLasso Color3->Color failed: " .. tostring(lasso.Color))
+
+print("RESIZE_AND_ADORN_OK")
+"#,
+            RunMode::Play,
+        );
+        let o = out.join("\n");
+        assert!(o.contains("RESIZE_AND_ADORN_OK"), "{o}");
     }
 }

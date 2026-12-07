@@ -41,6 +41,8 @@ pub enum Msg {
     Synced(Result<Box<Synced>, Failure>),
     Downloaded { meta: InstalledMeta, bytes: Vec<u8>, why: Why },
     Failed { id: String, what: &'static str, failure: Failure },
+    CloudMetaSynced { user_id: u64, asset_ids: Vec<u64>, result: Result<(), Failure> },
+    CloudMetaDeleted { user_id: u64, asset_id: u64, result: Result<(), Failure> },
     Search { query: String, result: Result<rp::SearchPage, Failure> },
     Icon { asset_id: u64, png: Vec<u8> },
     Published { result: Result<u64, Failure>, overwrite: Option<u64>, name: String },
@@ -520,10 +522,16 @@ impl PluginManager {
         }
     }
 
-    /// Turns a plugin on or off, live: loads or unloads it now.
+    /// Turns a plugin on or off, live: loads or unloads it now, and mirrors
+    /// installed plugins' enabled flag back to Roblox's cloud metadata.
     pub fn set_enabled(&mut self, client: Option<SharedClient>, id: &str, on: bool) {
         match self.store.set_enabled(id, on) {
             Ok(p) => {
+                if p.kind == PluginKind::Installed {
+                    if let Some(row) = p.asset_id.and_then(|a| self.store.cloud_row(a)) {
+                        self.push_cloud_row(client.clone(), row, false);
+                    }
+                }
                 let loaded = self.runtime.loaded().contains(&p.id);
                 if on && !loaded && self.loading_on() {
                     if p.present {
@@ -541,8 +549,22 @@ impl PluginManager {
         }
     }
 
-    /// Removes an installed plugin (… > Remove).
-    pub fn remove(&mut self, asset_id: u64) {
+    /// Sets a plugin's Auto Update flag locally and mirrors it to Roblox's
+    /// cloud metadata.
+    pub fn set_auto_update(&mut self, client: Option<SharedClient>, asset_id: u64, on: bool) {
+        match self.store.set_auto_update(asset_id, on) {
+            Ok(()) => {
+                if let Some(row) = self.store.cloud_row(asset_id) {
+                    self.push_cloud_row(client, row, false);
+                }
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Removes an installed plugin (… > Uninstall) locally and from Roblox's
+    /// cloud plugin metadata list.
+    pub fn remove(&mut self, client: Option<SharedClient>, asset_id: u64) {
         let id = super::cloud_id(asset_id);
         if self.runtime.loaded().contains(&id) {
             self.runtime.unload(&id);
@@ -552,10 +574,120 @@ impl PluginManager {
                 if let Ok(mut g) = permissions::global().lock() {
                     g.forget(&id);
                 }
+                self.delete_cloud_row(client, asset_id);
                 self.info(format!("Removed plugin {id}"));
             }
             Err(e) => self.error(e),
         }
+    }
+
+    fn push_cloud_row(&self, client: Option<SharedClient>, row: rp::CloudPlugin, create: bool) {
+        let Some(client) = client else { return };
+        let expected_user = self.store.user_id;
+        if expected_user == 0 {
+            return;
+        }
+        let asset_id = row.plugin_asset_id;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let tx = self.tx.clone();
+            let repaint = self.repaint_ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let Some((s, user_id)) = session_of(&client) else { return };
+                if user_id != expected_user {
+                    return;
+                }
+                let result = if create {
+                    rp::create_metadata_async(&s, &row).await
+                } else {
+                    rp::upsert_metadata_async(&s, &row).await
+                };
+                let _ = tx.send(Msg::CloudMetaSynced { user_id, asset_ids: vec![asset_id], result });
+                if let Some(ctx) = repaint {
+                    ctx.request_repaint();
+                }
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn(move |tx| {
+            let Some((s, user_id)) = session_of(&client) else { return };
+            if user_id != expected_user {
+                return;
+            }
+            let result = if create {
+                rp::create_metadata(&s, &row)
+            } else {
+                rp::upsert_metadata(&s, &row)
+            };
+            let _ = tx.send(Msg::CloudMetaSynced { user_id, asset_ids: vec![asset_id], result });
+        });
+    }
+
+    fn push_cloud_batch(&self, client: Option<SharedClient>, rows: Vec<rp::CloudPlugin>) {
+        let Some(client) = client else { return };
+        let expected_user = self.store.user_id;
+        if expected_user == 0 || rows.is_empty() {
+            return;
+        }
+        let asset_ids: Vec<u64> = rows.iter().map(|r| r.plugin_asset_id).collect();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let tx = self.tx.clone();
+            let repaint = self.repaint_ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let Some((s, user_id)) = session_of(&client) else { return };
+                if user_id != expected_user {
+                    return;
+                }
+                let result = rp::update_metadata_batch_async(&s, &rows).await;
+                let _ = tx.send(Msg::CloudMetaSynced { user_id, asset_ids, result });
+                if let Some(ctx) = repaint {
+                    ctx.request_repaint();
+                }
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn(move |tx| {
+            let Some((s, user_id)) = session_of(&client) else { return };
+            if user_id != expected_user {
+                return;
+            }
+            let result = rp::update_metadata_batch(&s, &rows);
+            let _ = tx.send(Msg::CloudMetaSynced { user_id, asset_ids, result });
+        });
+    }
+
+    fn delete_cloud_row(&self, client: Option<SharedClient>, asset_id: u64) {
+        let Some(client) = client else { return };
+        let expected_user = self.store.user_id;
+        if expected_user == 0 {
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let tx = self.tx.clone();
+            let repaint = self.repaint_ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let Some((s, user_id)) = session_of(&client) else { return };
+                if user_id != expected_user {
+                    return;
+                }
+                let result = rp::delete_metadata_async(&s, asset_id).await;
+                let _ = tx.send(Msg::CloudMetaDeleted { user_id, asset_id, result });
+                if let Some(ctx) = repaint {
+                    ctx.request_repaint();
+                }
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn(move |tx| {
+            let Some((s, user_id)) = session_of(&client) else { return };
+            if user_id != expected_user {
+                return;
+            }
+            let result = rp::delete_metadata(&s, asset_id);
+            let _ = tx.send(Msg::CloudMetaDeleted { user_id, asset_id, result });
+        });
     }
 
     /// Removes a local plugin (used on Web where there is no native OS Plugins folder).
@@ -695,6 +827,12 @@ impl PluginManager {
                     g.merge_cloud(&s.perms);
                 }
                 self.synced = Some(Ok(()));
+                // Heal any plugins already updated locally to the newest version
+                // whose Roblox cloud metadata still holds an older version id.
+                let stale = self.store.stale_cloud_rows(&s.rows);
+                if !stale.is_empty() {
+                    self.push_cloud_batch(client.clone(), stale);
+                }
                 // Missing enabled plugins download; auto-update ones update.
                 let list = self.store.list();
                 let fetch: Vec<u64> = list.iter().filter(|p| p.kind == PluginKind::Installed && p.enabled && !p.present).filter_map(|p| p.asset_id).collect();
@@ -716,9 +854,17 @@ impl PluginManager {
                 self.error(format!("Plugins: couldn't read your installed plugins: {d}"));
             }
             Msg::Downloaded { meta, bytes, why } => {
-                let id = super::cloud_id(meta.plugin_asset_id);
+                let asset_id = meta.plugin_asset_id;
+                let id = super::cloud_id(asset_id);
                 self.busy.remove(&id);
                 let was_loaded = self.runtime.loaded().contains(&id);
+                let had_zero_version = self
+                    .store
+                    .meta
+                    .plugin_metadata
+                    .iter()
+                    .find(|m| m.plugin_asset_id == asset_id)
+                    .is_some_and(|m| m.asset_version_id == 0);
                 match self.store.install_bytes(meta, &bytes) {
                     Ok(p) => {
                         self.errors.remove(&id);
@@ -726,6 +872,11 @@ impl PluginManager {
                             Why::Install => self.info(format!("Installed plugin {} ({id})", p.name)),
                             Why::Update => self.info(format!("Updated plugin {} ({id})", p.name)),
                             Why::Fetch => {}
+                        }
+                        if why == Why::Update || why == Why::Install || (why == Why::Fetch && had_zero_version) {
+                            if let Some(row) = self.store.cloud_row(asset_id) {
+                                self.push_cloud_row(client.clone(), row, why == Why::Install);
+                            }
                         }
                         if p.enabled && self.loading_on() {
                             let r = if was_loaded { self.runtime.reload(&p) } else { self.runtime.load(&p) };
@@ -745,6 +896,32 @@ impl PluginManager {
                 let d = failure.describe();
                 self.error(format!("Plugin {id} {what} failed: {d}"));
                 self.errors.insert(id, d);
+            }
+            Msg::CloudMetaSynced { user_id, asset_ids, result } => {
+                if user_id != self.store.user_id {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        for a in asset_ids {
+                            self.store.mark_cloud_synced(a);
+                        }
+                    }
+                    Err(f) => {
+                        self.error(format!("Plugins: couldn't sync plugin metadata to Roblox: {}", f.describe()));
+                    }
+                }
+            }
+            Msg::CloudMetaDeleted { user_id, asset_id, result } => {
+                if user_id != self.store.user_id {
+                    return;
+                }
+                match result {
+                    Ok(()) => self.store.mark_cloud_deleted(asset_id),
+                    Err(f) => {
+                        self.error(format!("Plugins: couldn't remove plugin {asset_id} from Roblox metadata: {}", f.describe()));
+                    }
+                }
             }
             Msg::Search { query, result } => {
                 self.searching = false;
@@ -916,7 +1093,7 @@ mod tests {
         assert_eq!(m.runtime.loaded(), ["user_a.lua", "cloud_9"]);
         m.set_enabled(None, "user_off.lua", true);
         assert!(m.runtime.loaded().contains(&"user_off.lua".to_string()));
-        m.remove(9);
+        m.remove(None, 9);
         assert!(!m.runtime.loaded().contains(&"cloud_9".to_string()));
         // Save as Local Plugin: written and loaded at once.
         let p = m.save_local(&dir.join("Saved.rbxmx"), &tiny_rbxm()).unwrap();

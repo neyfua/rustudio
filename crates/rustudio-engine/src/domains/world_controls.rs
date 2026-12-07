@@ -60,8 +60,10 @@ enum Kind {
     Instance,
 }
 
+/// A ControlState field's value (Server Authority's input stream carries
+/// them from the owner's client to the server: input_stream.rs).
 #[derive(Clone, PartialEq, Debug)]
-enum Val {
+pub enum Val {
     Bool(bool),
     Num(f64),
     V3(Vec3),
@@ -472,6 +474,57 @@ fn skateboards(lua: &Lua) -> mlua::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Server Authority (input_stream.rs), on the owner's client: each
+/// ControlState whose Owner is `owner` with its fields, the values staged
+/// since the last commit over the committed ones. The PlayerModule's
+/// `UpdateFields` runs in a render step after this side's `step`, so the
+/// committed state alone would be a frame old.
+pub fn owned_fields(lua: &Lua, owner: Ref) -> Vec<(Ref, Vec<(String, Val)>)> {
+    let Ok(w) = world(lua) else { return Vec::new() };
+    let d = w.d();
+    let id = d.id;
+    STATES.with(|s| {
+        s.borrow()
+            .iter()
+            .filter(|((i, r), _)| *i == id && refp(d, *r, "Owner") == Some(owner) && owner.is_some())
+            .map(|((_, r), st)| {
+                let mut m = st.current.clone();
+                m.extend(st.staged.iter().map(|(k, v)| (k.clone(), v.clone())));
+                (*r, m.into_iter().collect())
+            })
+            .collect()
+    })
+}
+
+/// Server Authority (input_stream.rs), on the server: the owner's fields
+/// become this ControlState's state now (not at the next commit: no frame
+/// of delay), OnStateChanged firing when that changed something. Fields
+/// the server hasn't declared are left out.
+pub fn set_remote_fields(lua: &Lua, cs: Ref, fields: &[(String, Val)]) {
+    let Ok(id) = world(lua).map(|w| w.d().id) else { return };
+    let changed = STATES.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(st) = s.get_mut(&(id, cs)) else { return false };
+        let before = st.current.clone();
+        for (k, v) in fields {
+            if st.kinds.contains_key(k) {
+                st.current.insert(k.clone(), v.clone());
+            }
+        }
+        if st.current != before {
+            st.previous = before;
+            true
+        } else {
+            false
+        }
+    });
+    if changed {
+        if let Ok(mut w) = world(lua) {
+            w.fire(cs, "OnStateChanged", vec![]);
+        }
+    }
 }
 
 /// Commits staged ControlState values (under Workspace) and watches bound

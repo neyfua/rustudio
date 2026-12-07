@@ -13,7 +13,7 @@ use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::Receiver;
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 use rustudio_core::ios_dialog as rfd;
 
 use egui::{Align2, Color32, RichText, Vec2};
@@ -726,6 +726,27 @@ impl DebugReportDialog {
                 }
             }
 
+            #[cfg(target_os = "android")]
+            {
+                ui.add_space(6.0);
+                let sid = rustudio_core::android_telemetry::session_id();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Session ID:").color(theme::text_dim()));
+                    ui.label(RichText::new(sid).monospace().strong());
+                    if ui.small_button("Copy ID").clicked() {
+                        Self::copy_text(ctx, sid);
+                        self.set_feedback(format!("Copied Session ID: {sid}"));
+                    }
+                });
+                let mut auto_on = rustudio_core::android_telemetry::enabled();
+                if ui
+                    .checkbox(&mut auto_on, "Auto-upload early-access diagnostics & perf logs")
+                    .changed()
+                {
+                    rustudio_core::android_telemetry::set_enabled(auto_on);
+                }
+            }
+
             ui.add_space(10.0);
             let sending = matches!(self.send_state, SendState::Sending { .. });
             let mut copied_feedback: Option<String> = None;
@@ -791,6 +812,20 @@ impl DebugReportDialog {
                     self.save_rx = Some(rx);
                 }
 
+                #[cfg(target_os = "android")]
+                if ui.button("Share Report").clicked() {
+                    let crash_opt = self.include_crash.then_some(self.latest_crash.as_ref()).flatten();
+                    let sid = if self.tag.is_empty() {
+                        rustudio_core::android_telemetry::session_id().to_string()
+                    } else {
+                        core_log::generate_report_id(&self.tag)
+                    };
+                    let payload = build_desktop_report(&sid, &self.note, output, crash_opt);
+                    crate::android_bridge::share_text(&format!("Rustudio Debug Report ({sid})"), &payload);
+                    copied_feedback = Some(format!("Opened share sheet ({} bytes)", payload.len()));
+                }
+
+                #[cfg(not(target_os = "android"))]
                 if ui.button("Open Logs Folder").clicked() {
                     if let Err(e) = rustudio_core::diagnostics::open_folder() {
                         copied_feedback = Some(format!("Could not open logs folder: {e}"));

@@ -142,7 +142,6 @@ pub(crate) enum LiveEdit {
         props: Vec<(String, PropValue)>,
     },
     Delete(u64),
-    DestroyInstances(Vec<u64>),
     ChangeAttribute {
         id: u64,
         name: String,
@@ -165,7 +164,6 @@ impl LiveEdit {
                 props.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
             ),
             LiveEdit::Delete(id) => format!("delete {id:#x}"),
-            LiveEdit::DestroyInstances(ids) => format!("destroy {} instance(s)", ids.len()),
             LiveEdit::ChangeAttribute { id, name, .. } => format!("set attribute {name} on {id:#x}"),
             LiveEdit::Reparent { id, parent } => format!("move {id:#x} under {parent:#x}"),
         }
@@ -292,9 +290,6 @@ impl LiveSession {
     pub fn send_delete(&self, id: u64) -> Result<()> {
         self.send_edit(LiveEdit::Delete(id))
     }
-    pub fn send_destroy_instances(&self, ids: Vec<u64>) -> Result<()> {
-        self.send_edit(LiveEdit::DestroyInstances(ids))
-    }
     pub fn send_change_attribute(&self, id: u64, name: String, value_bytes: Vec<u8>) -> Result<()> {
         self.send_edit(LiveEdit::ChangeAttribute {
             id,
@@ -361,26 +356,37 @@ fn prepare_and_run(
     }
     let _ = tx.send(LiveEvent::Identity(session.profile.id));
     let _ = tx.send(LiveEvent::Stage(JoinStage::Matchmaking));
-    let joined = Matchmaker::new(&session)
-        .join_with_progress(
-            universe,
-            place,
-            LiveJoinConsent::user_requested_live_join(),
-            PollBudget::default(),
-            &mut |attempt, message| {
-                if attempt > 1 {
-                    let _ = tx.send(LiveEvent::Waiting(attempt, message.to_string()));
-                }
-            },
-        )
-        .map_err(|error| match error {
-            NetError::Http { status, .. } => {
-                NetError::Other(format!("Team Create request returned HTTP {status}"))
+    let joined = match Matchmaker::new(&session).join_with_progress_cancel(
+        universe,
+        place,
+        LiveJoinConsent::user_requested_live_join(),
+        PollBudget::default(),
+        &cancel,
+        &mut |attempt, message| {
+            if attempt > 1 {
+                let _ = tx.send(LiveEvent::Waiting(attempt, message.to_string()));
             }
-            NetError::CannotCollaborate(reason) => NetError::Other(reason),
-            NetError::MatchmakerTimeout => NetError::MatchmakerTimeout,
-            _ => NetError::Other("Roblox could not prepare this Team Create session".into()),
-        })?;
+        },
+    ) {
+        Ok(joined) => joined,
+        Err(_) if cancel.load(Ordering::Acquire) => return Ok(()),
+        Err(error) => {
+            return Err(match error {
+                NetError::Http { status, .. } => {
+                    NetError::Other(format!("Team Create request returned HTTP {status}"))
+                }
+                NetError::CannotCollaborate(reason) => NetError::Other(reason),
+                NetError::MatchmakerTimeout(detail) => NetError::MatchmakerTimeout(detail),
+                NetError::Other(reason) if reason.starts_with("matchmaker status ") => {
+                    NetError::Other(reason)
+                }
+                other => {
+                    log::warn!("Team Create matchmaker failed (place={place}): {other}");
+                    NetError::Other("Roblox could not prepare this Team Create session".into())
+                }
+            });
+        }
+    };
     if cancel.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -1050,13 +1056,6 @@ impl EditGate {
                     self.failed.insert(id);
                     Outcome::Failed { id, error }
                 }
-                LiveEdit::DestroyInstances(ids) => {
-                    let first = ids.first().copied().unwrap_or(0);
-                    for id in ids {
-                        self.failed.insert(id);
-                    }
-                    Outcome::Failed { id: first, error }
-                }
             }];
         };
         let failed_ref = |failed: &std::collections::HashSet<u64>, value: &PropValue| {
@@ -1106,17 +1105,6 @@ impl EditGate {
             // Never created there: nothing to delete.
             LiveEdit::Delete(id) if self.failed.contains(&id) => Vec::new(),
             LiveEdit::Delete(id) => vec![Outcome::Frame(crate::writer::delete(id))],
-            LiveEdit::DestroyInstances(ids) => {
-                let valid: Vec<u64> = ids
-                    .into_iter()
-                    .filter(|id| !self.failed.contains(id))
-                    .collect();
-                if valid.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![Outcome::Frame(crate::writer::destroy_instances(&valid))]
-                }
-            }
             LiveEdit::ChangeAttribute { id, name, value_bytes } => {
                 if self.failed.contains(&id) {
                     return vec![Outcome::Failed {

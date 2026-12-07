@@ -125,6 +125,12 @@ impl Editor {
         self.game.keep_game_settings = self.harness.keeps_game_settings();
         // Deterministic editor self-tests inspect intermediate VM state.
         let threaded = self.game.use_gameplay_worker() && self.harness.selftest.is_none();
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            self.game.textures.evict_all_loose();
+            self.game.assets.trim_memory();
+        }
+        self.flush_pending_asset_retries_for_play();
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.with_game_host(|game, host| {
@@ -134,6 +140,72 @@ impl Editor {
                 game.start_play(mode, host, clear_output, live_ids);
             }
         });
+    }
+
+    pub fn start_play_multi(&mut self, client_count: usize) {
+        if self.game.is_playing() {
+            return;
+        }
+        if self.defer_play_until_loaded(RunMode::Play) {
+            return;
+        }
+        let clear_output = self.harness.plain()
+            && rustudio_core::rustudio_settings::studio_flag("Studio", "Clear Output On Start", true);
+        let live_ids = self.live_team_create_ids();
+        self.game.keep_game_settings = self.harness.keeps_game_settings();
+        self.game.allow_multi_window = !self.harness.run.no_ui;
+        let threaded = self.game.use_gameplay_worker() && self.harness.selftest.is_none();
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            self.game.textures.evict_all_loose();
+            self.game.assets.trim_memory();
+        }
+        self.flush_pending_asset_retries_for_play();
+        self.release_anim_editor_for_play();
+        self.plugins.stop_edit_audio_vm_state();
+        let count = client_count.min(8);
+        let default_hq = self.ui.play_clients_default_hq;
+        self.with_game_host(|game, host| {
+            if threaded {
+                game.start_play_multi_threaded(count, host, clear_output, live_ids);
+            } else {
+                game.start_play_multi(count, host, clear_output, live_ids);
+            }
+            if let Some(s) = game.play.as_mut() {
+                s.default_full_quality = default_hq;
+                if default_hq {
+                    s.server_full_quality = true;
+                    for w in &mut s.client_windows {
+                        w.full_quality = true;
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn add_play_client(&mut self) -> Option<usize> {
+        let mut added = None;
+        let default_hq = self.ui.play_clients_default_hq;
+        self.with_game_host(|game, host| {
+            if let Some(s) = game.play.as_mut() {
+                s.default_full_quality = default_hq;
+            }
+            added = game.add_play_client(host);
+            if let (Some(idx), Some(s)) = (added, game.play.as_mut()) {
+                if let Some(w) = s.client_windows.get_mut(idx) {
+                    w.full_quality = default_hq;
+                }
+            }
+        });
+        added
+    }
+
+    pub fn remove_play_client(&mut self, idx: usize) -> bool {
+        let mut removed = false;
+        self.with_game_host(|game, host| {
+            removed = game.remove_play_client(idx, host);
+        });
+        removed
     }
 
     pub(crate) fn start_plugin_playtest(&mut self, mode: RunMode, args: String, completion: PlaytestCompletion) {
@@ -164,9 +236,15 @@ impl Editor {
 
     pub fn stop_play(&mut self) {
         self.with_game_host(|game, host| game.stop_play(host));
+        self.flush_pending_asset_retries_for_play();
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.finish_stopped_plugin_playtest();
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            self.game.textures.evict_all_loose();
+            self.game.assets.trim_memory();
+        }
         self.restore_place_context();
     }
 
@@ -197,6 +275,10 @@ impl Editor {
 
     pub fn show_play_side(&mut self, side: Side) {
         self.with_game_host(|game, host| game.show_play_side(side, host));
+    }
+
+    pub fn show_play_client(&mut self, client_idx: usize) {
+        self.with_game_host(|game, host| game.show_play_client(client_idx, host));
     }
 
     pub fn play_tick(&mut self, ctx: &egui::Context, dt: f32) {

@@ -858,8 +858,12 @@ impl ConvexPolyhedron {
     pub fn scaled(mut self, scale: Vector) -> Option<Self> {
         self.points.iter_mut().for_each(|pt| *pt *= scale);
 
+        // rustudio: a face's normal goes by the inverse scale (the inverse
+        // transpose of the stretch), not the scale: stretched along X, a face
+        // at 45° between X and Y turns toward Y. Edges, along the surface,
+        // go by the scale.
         for f in &mut self.faces {
-            f.normal = (f.normal * scale).try_normalize().unwrap_or(f.normal);
+            f.normal = (f.normal / scale).try_normalize().unwrap_or(f.normal);
         }
 
         for e in &mut self.edges {

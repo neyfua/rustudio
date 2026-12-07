@@ -21,7 +21,7 @@
 //! Play and never in the middle of a session.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::RwLock;
 use crate::time::Instant;
 
@@ -577,6 +577,7 @@ pub fn init(persist: bool) {
             .and_then(|t| serde_json::from_str::<serde_json::Map<String, Value>>(&t).ok())
             .unwrap_or_default();
         let mut s = STORE.write().unwrap();
+        sync_cached_ui_flags(&vals);
         s.vals = Some(vals);
         s.file = Some(PathBuf::from("rustudio_settings_v1"));
         return;
@@ -600,8 +601,18 @@ pub fn init(persist: bool) {
         })
         .unwrap_or_default();
     let mut s = STORE.write().unwrap();
+    sync_cached_ui_flags(&vals);
     s.vals = Some(vals);
     s.file = Some(f);
+    }
+}
+
+fn sync_cached_ui_flags(vals: &serde_json::Map<String, Value>) {
+    if let Some(b) = vals.get("mobile_ui").and_then(Value::as_bool) {
+        MOBILE_UI_OVERRIDE.store(if b { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(b) = vals.get("desktop_fly_pad").and_then(Value::as_bool) {
+        DESKTOP_FLY_PAD_OVERRIDE.store(if b { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -725,6 +736,16 @@ pub fn resolve_bool_off_default(env: Option<&str>, saved: Option<&Value>) -> boo
     }
 }
 
+pub fn resolve_bool_on_default(env: Option<&str>, saved: Option<&Value>) -> bool {
+    match env {
+        Some(v) => {
+            let v = v.trim();
+            !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"))
+        }
+        None => saved.and_then(Value::as_bool).unwrap_or(true),
+    }
+}
+
 /// Viewport camera look sensitivity multiplier (`RUSTUDIO_CAMERA_SENSITIVITY`,
 /// then saved, then `1.0`).
 pub fn camera_sensitivity() -> f32 {
@@ -758,12 +779,44 @@ pub fn camera_invert_y() -> bool {
     )
 }
 
-/// Opt-in verbose debug logging (`RUSTUDIO_DEBUG_LOGGING`, then saved, then `false`).
+/// Opt-in verbose debug logging (`RUSTUDIO_DEBUG_LOGGING`, then saved, then `false`;
+/// defaults to `true` on Android early releases for detailed diagnostics).
 pub fn debug_logging() -> bool {
+    if cfg!(target_os = "android") {
+        return resolve_bool_on_default(
+            env("RUSTUDIO_DEBUG_LOGGING").as_deref(),
+            saved("debug_logging").as_ref(),
+        );
+    }
     resolve_bool_off_default(
         env("RUSTUDIO_DEBUG_LOGGING").as_deref(),
         saved("debug_logging").as_ref(),
     )
+}
+
+/// Early-release Android auto-upload of scrubbed diagnostics & perf heartbeats
+/// (`RUSTUDIO_AUTO_TELEMETRY`, then saved, defaulting to `true` on Android).
+pub fn android_auto_telemetry() -> bool {
+    if !cfg!(target_os = "android") {
+        return false;
+    }
+    resolve_bool_on_default(
+        env("RUSTUDIO_AUTO_TELEMETRY").as_deref(),
+        saved("android_auto_telemetry").as_ref(),
+    )
+}
+
+/// Whether the user has completed or skipped the first-run Setup Screen.
+pub fn setup_done() -> bool {
+    if std::env::var_os("RUSTUDIO_SKIP_SETUP").is_some() {
+        return true;
+    }
+    resolve_bool_off_default(None, saved("setup_done").as_ref())
+}
+
+pub fn set_setup_done(done: bool) {
+    set_bool("setup_done", done);
+    flush();
 }
 
 /// The solver: `RUSTUDIO_SOLVER` (as before: unset/empty/studio, rapier,
@@ -1121,6 +1174,27 @@ pub fn weak_gpu() -> bool {
 
 /// A Performance row's default when nothing is saved or set.
 fn choice_default(key: &str) -> Option<&'static str> {
+    if cfg!(target_os = "ios") {
+        return match key {
+            "resolution" => Some("75"),
+            "ssao" => Some("off"),
+            "shadows" => Some("reduced"),
+            "grass" => Some("reduced"),
+            "present" => Some("fifo"),
+            _ => None,
+        };
+    }
+    if cfg!(target_os = "android") {
+        return match key {
+            "quality" => Some("automatic"),
+            "resolution" => Some("50"),
+            "ssao" => Some("off"),
+            "shadows" => Some("reduced"),
+            "grass" => Some("reduced"),
+            "present" => Some("fifo"),
+            _ => None,
+        };
+    }
     (key == "quality" && weak_gpu()).then_some("automatic")
 }
 
@@ -1194,7 +1268,7 @@ pub fn bool_default(key: &str) -> bool {
     if key == "live_data" {
         return cfg!(target_arch = "wasm32");
     }
-    !matches!(key, "project_any_path" | "builtin_plugins" | "camera_invert_y" | "debug_logging")
+    !matches!(key, "project_any_path" | "builtin_plugins" | "camera_invert_y" | "debug_logging" | "setup_done")
 }
 
 /// The dialog writes a value: defaults are removed from the file.
@@ -1391,18 +1465,112 @@ pub fn set_addon_enabled(addon_id: &str, enabled: bool, default_enabled: bool) {
 }
 
 static MOBILE_UI_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=unset, 1=false, 2=true
+static MOBILE_UI_DEFAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=platform, 1=false, 2=true
 
-/// Opt-in touch-first Mobile Studio UI.
+/// Minimum Android `smallestScreenWidthDp` (`sw600dp` tablet breakpoint) that
+/// defaults to Desktop Studio layout instead of Mobile Touch layout.
+pub const ANDROID_DESKTOP_MIN_SW_DP: f32 = 600.0;
+
+/// Returns `true` when an Android device's smallest screen width in dp should
+/// default to Desktop Studio layout.
+#[inline]
+pub fn android_prefers_desktop_ui(smallest_width_dp: f32) -> bool {
+    smallest_width_dp >= ANDROID_DESKTOP_MIN_SW_DP
+}
+
+/// Default UI layout for this host device before any user override:
+/// - iPhones and Android phones (< 600dp smallest width): Mobile Touch (`true`)
+/// - iPads, Android tablets (>= 600dp smallest width), and desktops: Desktop Studio (`false`)
+/// - Web browsers: follows `set_default_mobile_ui(...)` when set during boot.
+pub fn default_mobile_ui() -> bool {
+    match MOBILE_UI_DEFAULT.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            #[cfg(target_os = "ios")]
+            {
+                !crate::ios_ffi::is_ipad()
+            }
+            #[cfg(target_os = "android")]
+            {
+                !android_prefers_desktop_ui(crate::android_ffi::smallest_screen_width_dp())
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                false
+            }
+        }
+    }
+}
+
+/// Overrides the detected default Mobile vs Desktop layout for this session
+/// (used on web after inspecting browser touch/tablet heuristics) without
+/// overwriting any saved user preference.
+pub fn set_default_mobile_ui(enabled: bool) {
+    MOBILE_UI_DEFAULT.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Opt-in touch-first Mobile Studio UI (persisted in `settings.json`).
 pub fn mobile_ui() -> bool {
     match MOBILE_UI_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => default_mobile_ui(),
+    }
+}
+
+/// True when the user has an explicitly saved/selected Mobile vs Desktop UI mode.
+pub fn has_mobile_ui_override() -> bool {
+    MOBILE_UI_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// Sets and persists the Mobile vs Desktop Studio UI mode.
+pub fn set_mobile_ui(enabled: bool) {
+    MOBILE_UI_OVERRIDE.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    set("mobile_ui", Some(Value::Bool(enabled)));
+    flush();
+}
+
+/// Sets the Mobile UI mode for the current session only (without overwriting
+/// the user's saved preference — used for automatic browser detection).
+pub fn set_mobile_ui_session(enabled: bool) {
+    MOBILE_UI_OVERRIDE.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+static TOUCH_DEVICE_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=unset, 1=false, 2=true
+
+/// True when the host device is touch-primary / has no fine mouse pointer
+/// (Android/iOS native or mobile/tablet web browser), independent of whether
+/// the user chose Mobile UI or Desktop UI.
+pub fn touch_device() -> bool {
+    match TOUCH_DEVICE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
         2 => true,
         _ => cfg!(any(target_os = "android", target_os = "ios")),
     }
 }
 
-pub fn set_mobile_ui(enabled: bool) {
-    MOBILE_UI_OVERRIDE.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+pub fn set_touch_device(enabled: bool) {
+    TOUCH_DEVICE_OVERRIDE.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+static DESKTOP_FLY_PAD_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=auto, 1=false, 2=true
+
+/// Shows the Edit-mode on-screen movement gizmos (fly joystick + altitude rocker)
+/// inside the Desktop UI 3D viewport. Defaults to on for touch-primary devices
+/// and off for mouse+keyboard desktops until toggled (persisted in `settings.json`).
+pub fn desktop_fly_pad() -> bool {
+    match DESKTOP_FLY_PAD_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => touch_device(),
+    }
+}
+
+pub fn set_desktop_fly_pad(enabled: bool) {
+    DESKTOP_FLY_PAD_OVERRIDE.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    set("desktop_fly_pad", Some(Value::Bool(enabled)));
+    flush();
 }
 
 static POINTER_LOCK_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -1414,6 +1582,58 @@ pub fn pointer_lock() -> bool {
 
 pub fn set_pointer_lock(enabled: bool) {
     POINTER_LOCK_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Number of simulated clients in Play (`--clients N` or `RUSTUDIO_CLIENTS`).
+/// 0 = unset (defaults to 1).
+static CLI_CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_clients(n: usize) {
+    CLI_CLIENTS.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn clients() -> usize {
+    let n = CLI_CLIENTS.load(std::sync::atomic::Ordering::Relaxed);
+    if n > 0 {
+        return n;
+    }
+    if let Ok(v) = std::env::var("RUSTUDIO_CLIENTS") {
+        if let Ok(parsed) = v.trim().parse::<usize>() {
+            if parsed >= 1 {
+                return parsed;
+            }
+        }
+    }
+    1
+}
+
+/// Simulated round-trip network latency in milliseconds (`--rtt MS` or
+/// `RUSTUDIO_RTT_MS`). Unset = 0 ms (instant in-process delivery).
+static CLI_RTT_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub fn set_rtt_ms(ms: f64) {
+    let clamped = if ms.is_finite() && ms > 0.0 { ms } else { 0.0 };
+    CLI_RTT_MS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+pub fn rtt_ms() -> f64 {
+    let bits = CLI_RTT_MS.load(Ordering::Relaxed);
+    if bits != u64::MAX {
+        return f64::from_bits(bits);
+    }
+    if let Ok(v) = std::env::var("RUSTUDIO_RTT_MS") {
+        if let Ok(ms) = v.trim().parse::<f64>() {
+            if ms.is_finite() && ms > 0.0 {
+                return ms;
+            }
+        }
+    }
+    0.0
+}
+
+/// One-way simulated replication & remote lag in seconds (`rtt_ms() / 2000.0`).
+pub fn one_way_lag_s() -> f64 {
+    rtt_ms() / 2000.0
 }
 
 #[cfg(test)]
@@ -1591,6 +1811,11 @@ mod tests {
         assert_eq!(saved("debug_logging"), Some(json!(true)));
         set_bool("debug_logging", false);
         assert_eq!(saved("debug_logging"), None);
+        assert!(!bool_default("setup_done"));
+        set_bool("setup_done", true);
+        assert_eq!(saved("setup_done"), Some(json!(true)));
+        set_bool("setup_done", false);
+        assert_eq!(saved("setup_done"), None);
     }
 
     #[test]
@@ -1695,5 +1920,53 @@ mod tests {
         set_addon_enabled("rustudio.luau-snippets", false, false);
         assert!(!addon_enabled("rustudio.luau-snippets", false));
         assert_eq!(saved("addons_enabled"), None);
+    }
+
+    #[test]
+    fn mobile_ui_state_persists_and_restores() {
+        let prev_mob = MOBILE_UI_OVERRIDE.load(Ordering::Relaxed);
+        let prev_fly = DESKTOP_FLY_PAD_OVERRIDE.load(Ordering::Relaxed);
+        set_mobile_ui(true);
+        assert!(mobile_ui());
+        assert_eq!(saved("mobile_ui"), Some(json!(true)));
+        set_mobile_ui(false);
+        assert!(!mobile_ui());
+        assert_eq!(saved("mobile_ui"), Some(json!(false)));
+
+        MOBILE_UI_OVERRIDE.store(0, Ordering::Relaxed);
+        let mut map = serde_json::Map::new();
+        map.insert("mobile_ui".into(), json!(true));
+        map.insert("desktop_fly_pad".into(), json!(false));
+        sync_cached_ui_flags(&map);
+        assert!(mobile_ui());
+        assert!(!desktop_fly_pad());
+
+        // Restore process-global state for any concurrent tests.
+        MOBILE_UI_OVERRIDE.store(prev_mob, Ordering::Relaxed);
+        DESKTOP_FLY_PAD_OVERRIDE.store(prev_fly, Ordering::Relaxed);
+        set("mobile_ui", None);
+        set("desktop_fly_pad", None);
+    }
+
+    #[test]
+    fn android_tablet_width_threshold_defaults_to_desktop() {
+        assert!(!android_prefers_desktop_ui(0.0));
+        assert!(!android_prefers_desktop_ui(412.0));
+        assert!(!android_prefers_desktop_ui(599.0));
+        assert!(android_prefers_desktop_ui(600.0));
+        assert!(android_prefers_desktop_ui(768.0));
+        assert!(android_prefers_desktop_ui(840.0));
+
+        let prev_def = MOBILE_UI_DEFAULT.load(Ordering::Relaxed);
+        let prev_ov = MOBILE_UI_OVERRIDE.load(Ordering::Relaxed);
+        MOBILE_UI_OVERRIDE.store(0, Ordering::Relaxed);
+        set_default_mobile_ui(true);
+        assert!(default_mobile_ui());
+        assert!(mobile_ui());
+        set_default_mobile_ui(false);
+        assert!(!default_mobile_ui());
+        assert!(!mobile_ui());
+        MOBILE_UI_DEFAULT.store(prev_def, Ordering::Relaxed);
+        MOBILE_UI_OVERRIDE.store(prev_ov, Ordering::Relaxed);
     }
 }

@@ -4,7 +4,23 @@
 //! submitting thread tens of milliseconds. A texture taken from here holds
 //! transparent black (all zero) in every mip level, as a new texture does.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+
+/// OpenGL (`wgpu::Backend::Gl`) serializes every call behind a single
+/// `AdapterContext` lock (`wglMakeCurrent` / `eglMakeCurrent`) whose Windows
+/// WGL timeout is 1 s ("Could not lock adapter context"). When set, GPU
+/// prewarming is skipped and GPU resource drops/destroys stay on the calling
+/// thread instead of contending from background threads.
+static SINGLE_THREAD_GPU: AtomicBool = AtomicBool::new(false);
+
+pub fn set_single_thread_gpu(single: bool) {
+    SINGLE_THREAD_GPU.store(single, Ordering::Release);
+}
+
+pub fn single_thread_gpu() -> bool {
+    SINGLE_THREAD_GPU.load(Ordering::Acquire)
+}
 
 /// What a pooled texture is (2D, one layer, one sample).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +58,9 @@ pub fn prewarm_once(device: &wgpu::Device, queue: &wgpu::Queue, key: Key) {
 }
 
 fn prewarm_inner(device: &wgpu::Device, queue: &wgpu::Queue, key: Key, once: bool) {
+    if single_thread_gpu() || device.adapter_info().backend == wgpu::Backend::Gl {
+        return;
+    }
     {
         let mut p = pool();
         if p.making.contains(&key) || p.ready.iter().any(|(k, _)| *k == key) || (once && p.served.contains(&key)) {
@@ -122,12 +141,12 @@ pub fn drop_except(keep: &[Key]) {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    drop_later(gone);
+    drop_gpu_later(gone);
 }
 
-/// Drops `value` (textures, views, bind groups no longer used) on a thread:
-/// freeing a large texture's memory can cost an integrated GPU's driver
-/// tens of milliseconds.
+/// Drops `value` (CPU data, or GPU objects on multi-threaded backends) on a
+/// thread: freeing a large allocation can cost tens of milliseconds on the
+/// main thread. For values owning `wgpu` handles, use [`drop_gpu_later`].
 pub fn drop_later<T: Send + 'static>(value: T) {
     type Job = Box<dyn Send>;
     static DROPPER: Mutex<Option<std::sync::mpsc::Sender<Job>>> = Mutex::new(None);
@@ -148,9 +167,21 @@ pub fn drop_later<T: Send + 'static>(value: T) {
     }
 }
 
+/// Like [`drop_later`], for values owning `wgpu` handles (textures, views,
+/// bind groups): drops on the calling thread when [`single_thread_gpu`] is
+/// active (OpenGL), so `"gpu-drop"` never contends on the GL context lock.
+pub fn drop_gpu_later<T: Send + 'static>(value: T) {
+    if single_thread_gpu() {
+        drop(value);
+    } else {
+        drop_later(value);
+    }
+}
+
 /// Destroys `textures` (and drops `rest`) on the drop thread: `destroy`
 /// frees the memory there, instead of when wgpu next collects resources on
 /// the thread that submits. Only for textures nothing will draw with again.
+/// On single-context backends (OpenGL), runs on the calling thread.
 pub fn destroy_later<T: Send + 'static>(textures: Vec<wgpu::Texture>, rest: T) {
     struct Destroy(Vec<wgpu::Texture>);
     impl Drop for Destroy {
@@ -160,7 +191,7 @@ pub fn destroy_later<T: Send + 'static>(textures: Vec<wgpu::Texture>, rest: T) {
             }
         }
     }
-    drop_later((Destroy(textures), rest));
+    drop_gpu_later((Destroy(textures), rest));
 }
 
 /// What the window painter runs before it touches the queue: rustudio's
@@ -175,5 +206,36 @@ pub fn set_before_paint(f: fn()) {
 pub(crate) fn before_paint() {
     if let Some(f) = BEFORE_PAINT.get() {
         f();
+    }
+}
+
+/// Secondary viewports whose content is unchanged on the current frame and
+/// should skip GPU render + swapchain present (retaining the compositor's last
+/// committed image while still draining any `textures_delta`).
+#[cfg(feature = "winit")]
+static SKIP_VIEWPORTS: Mutex<Vec<egui::ViewportId>> = Mutex::new(Vec::new());
+
+/// Requests that the next `paint_and_update_textures` call for `viewport_id`
+/// skip GPU rendering and swapchain presentation (non-root viewports only,
+/// after at least two frames have been presented at the current size).
+#[cfg(feature = "winit")]
+pub fn skip_viewport_present(viewport_id: egui::ViewportId) {
+    if viewport_id == egui::ViewportId::ROOT {
+        return;
+    }
+    let mut list = SKIP_VIEWPORTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !list.contains(&viewport_id) {
+        list.push(viewport_id);
+    }
+}
+
+#[cfg(feature = "winit")]
+pub(crate) fn take_skip_viewport_present(viewport_id: egui::ViewportId) -> bool {
+    let mut list = SKIP_VIEWPORTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = list.iter().position(|id| *id == viewport_id) {
+        list.swap_remove(pos);
+        true
+    } else {
+        false
     }
 }

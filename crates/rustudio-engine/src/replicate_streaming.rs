@@ -12,6 +12,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use rustudio_core::{
     doc::{self, Document},
     terrain::Voxels,
+    terrain_store,
 };
 
 use crate::runtime::RepOp;
@@ -28,6 +29,7 @@ const JOIN_TARGET_DELAY: f64 = 0.12;
 
 type CellKey = [i32; 3];
 
+#[derive(Clone)]
 pub struct StreamRequest {
     pub player: Ref,
     pub position: Vec3,
@@ -74,8 +76,19 @@ pub struct Streaming {
     terrain_dirty: bool,
     terrain_loaded: FxHashSet<CellKey>,
     terrain_outside_since: FxHashMap<CellKey, f64>,
-    pub terrain_blob: Option<Vec<u8>>,
+    /// The client's terrain: the server's chunks in `terrain_loaded`, kept
+    /// as a shared grid (`rustudio_core::terrain_store`) so a chunk streaming
+    /// in or out writes that chunk and the client's readers (physics, drawn
+    /// meshes, raycasts) copy only it, instead of the loaded set being
+    /// encoded and decoded whole each time.
+    terrain_shared: Option<Arc<terrain_store::Shared>>,
+    /// The SmoothGrid the client's Terrain takes next: the stand-in naming
+    /// `terrain_shared` at its new revision.
+    pub terrain_stand_in: Option<Vec<u8>>,
     pub paused: bool,
+    /// The join's GameplayPaused, held until the client is ready
+    /// (`pauses_at_join`).
+    pub join_hold: bool,
     paused_until: f64,
     pub ready: bool,
 }
@@ -149,8 +162,26 @@ pub fn enabled(d: &Document) -> bool {
     if *OFF.get_or_init(|| std::env::var_os("RUSTUDIO_NO_STREAMING").is_some_and(|v| v == "1")) {
         return false;
     }
-    d.workspace()
-        .is_some_and(|w| d.prop(w, "StreamingEnabled") == Some(Variant::Bool(true)))
+    // (StreamingEnabled, or AuthorityMode Server, which streams whatever
+    // the file says: rustudio_core::authority.)
+    rustudio_core::authority::effective(d).streaming
+}
+
+/// Workspace.StreamingIntegrityMode, or the older StreamingPauseMode when
+/// that one is higher (both: Default 0, Disabled 1, MinimumRadiusPause 2,
+/// PauseOutsideLoadedArea 3).
+fn integrity_mode(d: &Document, workspace: Ref) -> u32 {
+    enum_property(d, workspace, "StreamingIntegrityMode").max(enum_property(d, workspace, "StreamingPauseMode"))
+}
+
+/// Whether a joining player starts with Player.GameplayPaused set: a
+/// streaming server sets it in integrity modes MinimumRadiusPause and
+/// PauseOutsideLoadedArea, and the client clears it once it is ready (its
+/// first stream in; rustudio's ready point is an estimate)
+/// [verified: matches Roblox; the client's change replicates to the
+/// server].
+pub fn pauses_at_join(d: &Document) -> bool {
+    enabled(d) && d.workspace().is_some_and(|w| matches!(integrity_mode(d, w), 2 | 3))
 }
 
 fn enum_property(d: &Document, r: Ref, name: &str) -> u32 {
@@ -253,8 +284,10 @@ impl Streaming {
             terrain_dirty: true,
             terrain_loaded: FxHashSet::default(),
             terrain_outside_since: FxHashMap::default(),
-            terrain_blob: None,
+            terrain_shared: None,
+            terrain_stand_in: None,
             paused: false,
+            join_hold: false,
             paused_until: 0.0,
             ready: false,
         };
@@ -736,8 +769,7 @@ impl Streaming {
         if dirty {
             self.select(d, previous);
         }
-        let integrity = enum_property(d, self.workspace, "StreamingIntegrityMode")
-            .max(enum_property(d, self.workspace, "StreamingPauseMode"));
+        let integrity = integrity_mode(d, self.workspace);
         if entering_min
             && moved
             && jumped
@@ -757,14 +789,15 @@ impl Streaming {
         if dirty {
             self.terrain = Voxels::from_dom(&d.dom).and_then(Result::ok);
         }
-        let old = &self.terrain_loaded;
         let Some(terrain) = &self.terrain else {
             if dirty {
-                self.terrain_loaded.clear();
-                self.terrain_blob = Some(Voxels::empty().encode());
+                let shared = self.terrain_shared.get_or_insert_with(terrain_store::Shared::new);
+                shared.mirror(&Voxels::empty(), self.terrain_loaded.drain(), |_| false);
+                self.terrain_stand_in = Some(shared.stand_in());
             }
             return;
         };
+        let old = &self.terrain_loaded;
         let mut next: FxHashSet<_> = terrain
             .chunk_keys()
             .filter(|&key| {
@@ -799,10 +832,27 @@ impl Streaming {
             }
         }
         if dirty || *old != next {
-            let _scope = rustudio_core::bench::scope("rep_stream_terrain_encode");
-            self.terrain_blob = Some(terrain.encode_where(|key| next.contains(&key)));
+            let _scope = rustudio_core::bench::scope("rep_stream_terrain");
+            // Only the chunks streaming in or out change, unless the
+            // server's grid did: then any loaded chunk may have.
+            let keys: Vec<CellKey> = if dirty {
+                old.union(&next).copied().collect()
+            } else {
+                old.symmetric_difference(&next).copied().collect()
+            };
+            let fresh = self.terrain_shared.is_none();
+            let shared = self.terrain_shared.get_or_insert_with(terrain_store::Shared::new);
+            if shared.mirror(terrain, keys, |key| next.contains(&key)) || fresh {
+                self.terrain_stand_in = Some(shared.stand_in());
+            }
             self.terrain_loaded = next;
         }
+    }
+
+    /// The client's terrain as it stands (a copy of the shared grid).
+    #[cfg(test)]
+    fn client_terrain(&self) -> Option<Voxels> {
+        self.terrain_shared.as_ref().map(|s| s.snapshot().0)
     }
 
     pub fn initial_stream_delivered(&self) -> bool {
@@ -940,5 +990,78 @@ mod tests {
         state.focus_dirty = true;
         state.step(&doc, 3.0, Vec::new());
         assert!(state.allowed(target));
+    }
+
+    #[test]
+    fn streamed_terrain_by_chunk_is_a_full_rebuild() {
+        use rustudio_core::terrain::{self, dirty_solid_chunks, dirty_water_chunks};
+        use rustudio_core::terrain_store::{resolve, Update};
+        let rock = terrain::material_index("Rock").unwrap();
+        let water = terrain::material_index("Water").unwrap();
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let t = match doc.find_child(ws, "Terrain") {
+            Some(t) => t,
+            None => doc.dom.insert(ws, InstanceBuilder::new("Terrain").with_name("Terrain")),
+        };
+        let set_grid = |doc: &mut Document, v: &Voxels| {
+            let blob = rbx_dom_weak::types::BinaryString::from(v.encode());
+            doc.dom.get_by_ref_mut(t).unwrap().properties.insert(ustr("SmoothGrid"), Variant::BinaryString(blob));
+        };
+        // a road of rock 32 chunks long, with pools of water along it
+        let mut server = Voxels::empty();
+        server.fill_box([-512, 0, -16], [512, 2, 16], rock);
+        for x in (-500..500).step_by(96) {
+            server.fill_box([x, 2, -4], [x + 8, 3, 4], water);
+        }
+        set_grid(&mut doc, &server);
+        let ws_props = &mut doc.dom.get_by_ref_mut(ws).unwrap().properties;
+        ws_props.insert(ustr("StreamingMinRadius"), Variant::Int32(64));
+        ws_props.insert(ustr("StreamingTargetRadius"), Variant::Int32(256));
+        // Opportunistic: chunks left behind stream out after the grace
+        ws_props.insert(ustr("StreamOutBehavior"), Variant::Enum(Enum::from_u32(2)));
+
+        let mut state = Streaming::new(&doc);
+        state.memory_check_at = f64::INFINITY;
+        // a reader following the client's grid by chunk, as physics does
+        let mut reader: Option<(Voxels, u64)> = None;
+        let mut prev_full = Voxels::empty();
+        let mut writes = 0;
+        for i in 0..40 {
+            let time = 1.0 + i as f64;
+            state.spawn_focus = Some(Vec3::new(1800.0 - 100.0 * i as f32, 8.0, 0.0));
+            if i == 20 {
+                // the server's grid changes under loaded chunks and far away
+                let at = (1800.0 - 100.0 * i as f32) as i32 / 4;
+                server.fill_box([at - 6, 0, -6], [at + 6, 2, 6], 0);
+                server.fill_box([at - 2, 1, -2], [at + 2, 2, 2], water);
+                server.fill_box([400, 0, 400], [404, 2, 404], rock);
+                set_grid(&mut doc, &server);
+                state.changed(&doc, &[RepOp::Prop(t, "SmoothGrid".into())]);
+            }
+            state.step(&doc, time, Vec::new());
+            let full = Voxels::decode(&server.encode_where(|k| state.terrain_loaded.contains(&k))).unwrap();
+            let client = state.client_terrain().unwrap();
+            assert_eq!(client.encode(), full.encode(), "step {i}: the client's grid is the loaded chunks");
+            assert_eq!(client.count(), full.count());
+            if let Some(stand_in) = state.terrain_stand_in.take() {
+                writes += 1;
+                let shared = resolve(&stand_in).unwrap().unwrap();
+                match &mut reader {
+                    None => reader = Some(shared.snapshot()),
+                    Some((copy, synced)) => match shared.update(copy, synced) {
+                        Update::Chunks(changes) => {
+                            assert_eq!(changes.solid, dirty_solid_chunks(&prev_full, &full), "step {i}");
+                            assert_eq!(changes.water, dirty_water_chunks(&prev_full, &full), "step {i}");
+                        }
+                        other => panic!("step {i}: {other:?}"),
+                    },
+                }
+                assert_eq!(reader.as_ref().unwrap().0.encode(), full.encode());
+                prev_full = full;
+            }
+        }
+        assert!(writes > 10, "the road streamed in and out chunk by chunk ({writes} writes)");
+        assert!(prev_full.chunk_count() < server.chunk_count(), "chunks left behind streamed out");
     }
 }

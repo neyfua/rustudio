@@ -13,6 +13,8 @@ use rustudio_engine::theme;
 
 /// No data for this long during a step: say it may be stuck.
 const STALL: Duration = Duration::from_secs(20);
+/// Matchmaking longer than this: reassure the user Roblox is slow to allocate.
+const SLOW_MATCHMAKING: Duration = Duration::from_secs(30);
 
 pub struct JoinProgress {
     pub place: u64,
@@ -32,6 +34,7 @@ pub struct JoinProgress {
     last_data: Option<Instant>,
     pub error: Option<String>,
     failed_after: Option<Duration>,
+    total_failed_after: Option<Duration>,
 }
 
 impl JoinProgress {
@@ -53,6 +56,7 @@ impl JoinProgress {
             last_data: None,
             error: None,
             failed_after: None,
+            total_failed_after: None,
         }
     }
 
@@ -94,12 +98,18 @@ impl JoinProgress {
         self.last_data = Some(Instant::now());
     }
 
-    /// The open failed: the step under way stops its clock.
+    /// The open failed: the step under way and total elapsed clock both stop.
     pub fn fail(&mut self, e: String) {
         if self.error.is_none() {
             self.failed_after = Some(self.stage_started.elapsed());
+            self.total_failed_after = Some(self.started.elapsed());
             self.error = Some(e);
         }
+    }
+
+    /// Total time spent on this join attempt (frozen once failed).
+    pub fn total_elapsed(&self) -> Duration {
+        self.total_failed_after.unwrap_or_else(|| self.started.elapsed())
     }
 
     fn joining(&self) -> bool {
@@ -177,7 +187,10 @@ impl Editor {
     pub fn join_modal(&mut self, ctx: &egui::Context) {
         let Some(j) = &self.cloud.join else { return };
         let icon = self.cloud.icon(j.universe);
+        let is_failed = j.error.is_some();
+        let retry_place = j.place;
         let mut cancel = false;
+        let mut retry = false;
         egui::Modal::new(egui::Id::new("join_modal"))
             .frame(
                 egui::Frame::new()
@@ -265,7 +278,17 @@ impl Editor {
                             };
                             step_row(ui, s.label(), mark, detail.map(|d| (d, theme::text_dim())));
                         }
-                        if !failed && j.stage.is_some() && j.quiet() > STALL {
+                        if !failed && j.stage == Some(JoinStage::Matchmaking) && j.stage_started.elapsed() > SLOW_MATCHMAKING {
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("Roblox is taking longer than usual to allocate a Team Create server. Still waiting…")
+                                        .size(12.0)
+                                        .color(theme::warn()),
+                                )
+                                .wrap(),
+                            );
+                        } else if !failed && j.stage.is_some() && j.quiet() > STALL {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(format!(
@@ -285,17 +308,28 @@ impl Editor {
                 // Footer.
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Elapsed {}", secs(j.started.elapsed()))).size(12.0).color(theme::text_dim()));
+                    ui.label(RichText::new(format!("Elapsed {}", secs(j.total_elapsed()))).size(12.0).color(theme::text_dim()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let label = if j.error.is_some() { "Close" } else { "Cancel" };
                         if ui.add(egui::Button::new(label).min_size(egui::vec2(76.0, 26.0))).clicked() {
                             cancel = true;
                         }
+                        if j.error.is_some() && retry_place != 0 {
+                            ui.add_space(8.0);
+                            if ui.add(egui::Button::new("Retry").min_size(egui::vec2(76.0, 26.0))).clicked() {
+                                retry = true;
+                            }
+                        }
                     });
                 });
             });
-        ctx.request_repaint_after(Duration::from_millis(100));
-        if cancel {
+        if !is_failed {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if retry {
+            self.cloud.join = None;
+            self.perform_open_cloud(retry_place, None, false);
+        } else if cancel {
             self.cancel_join();
         }
     }
@@ -311,5 +345,23 @@ impl Editor {
             self.cloud.cancel_open();
             self.info("Cancelled opening the place");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fail_freezes_step_and_total_elapsed_clocks() {
+        let mut progress = JoinProgress::new(132617167100275);
+        progress.stage(JoinStage::Matchmaking);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        progress.fail("matchmaker never became ready".into());
+        let frozen_total = progress.total_elapsed();
+        let frozen_step = progress.failed_after.expect("failed_after set");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert_eq!(progress.total_elapsed(), frozen_total);
+        assert_eq!(progress.failed_after, Some(frozen_step));
     }
 }

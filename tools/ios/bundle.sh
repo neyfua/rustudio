@@ -48,6 +48,7 @@ mkdir -p "$STAGE/lib" "$STAGE/resources" "$STAGE/Assets.xcassets/AppIcon.appicon
 cp "$ROOT/target/$TARGET/release/librustudio_ios.a" "$STAGE/lib/librustudio_ios.a"
 cp -R "$ROOT/tools/ios/Sources" "$STAGE/Sources"
 cp "$ROOT/tools/ios/Info.plist" "$STAGE/Info.plist"
+cp "$ROOT/tools/ios/LaunchScreen.storyboard" "$STAGE/LaunchScreen.storyboard"
 cp "$ROOT/tools/ios/project.yml" "$STAGE/project.yml"
 
 # Bundled runtime resources (found by rustudio_core::paths::resource next to the executable).
@@ -99,6 +100,10 @@ xcodebuild \
 
 BUILT_APP="$DERIVED/Build/Products/Release-$SDK/Rustudio.app"
 test -d "$BUILT_APP"
+# Guard against xcodegen/xcodebuild stripping our Info.plist or LaunchScreen.
+plutil -p "$BUILT_APP/Info.plist" | grep -q "UILaunchStoryboardName"
+plutil -p "$BUILT_APP/Info.plist" | grep -q "CADisableMinimumFrameDurationOnPhone"
+test -d "$BUILT_APP/LaunchScreen.storyboardc"
 
 if [ "$SIM" = 1 ]; then
     SIM_APP="$OUT/Rustudio-sim.app"
@@ -110,6 +115,13 @@ else
     rm -rf "$PAYLOAD_DIR"
     mkdir -p "$PAYLOAD_DIR/Payload"
     cp -R "$BUILT_APP" "$PAYLOAD_DIR/Payload/Rustudio.app"
+    # Ad-hoc sign so the Mach-O carries an LC_CODE_SIGNATURE load command and
+    # _CodeSignature/CodeResources; zsign-based on-device signers (KSign,
+    # Feather, ESign) expect an existing signature slot when re-signing, while
+    # SideStore, AltStore, Sideloadly, TrollStore, and LiveContainer all accept
+    # and re-sign ad-hoc bundles cleanly.
+    codesign --force --sign - "$PAYLOAD_DIR/Payload/Rustudio.app"
+    codesign --verify --strict "$PAYLOAD_DIR/Payload/Rustudio.app"
 
     IPA="$OUT/rustudio-$VERSION-ios.ipa"
     rm -f "$IPA"

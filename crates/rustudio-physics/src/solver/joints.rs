@@ -829,7 +829,26 @@ impl JointList {
             (Some(Force::Rocket { firing: false, .. }) | None, instance::Class::RocketPropulsion { firing: true, .. })
         );
         let toggled = inst.in_world != desc.in_world;
+        // A motor or servo given a new speed, target or strength drives its
+        // mechanism again: a car settled asleep (a seated driver's chassis in
+        // state 4, its wheels out of the solver) started its motors and never
+        // moved, since nothing else wakes it [estimate: Roblox's motors start a
+        // sleeping car; the wake rule is inferred, not read from Studio].
+        let actuated = desc.in_world
+            && inst.in_world
+            && Self::actuation(&desc.class).is_some()
+            && inst.props.as_ref().map(Self::actuation) != Some(Self::actuation(&desc.class));
+        // A mover given new values wakes the assembly it pushes, as a server
+        // write to one does (physics.rs `wake_part` on its marks); this is the
+        // way in for a client-owned car's movers, read from the client's
+        // DataModel every frame with no mark on the server's (a seated
+        // driver's BodyForce set by its LocalScript started nothing).
+        let mover_edit = desc.in_world
+            && (11..=24).contains(&desc.class.id())
+            && inst.props.as_ref().is_some_and(|p| *p != desc.class);
         let wake = toggled
+            || actuated
+            || mover_edit
             || (rocket_started && desc.in_world)
             || (wake_for_edit && desc.in_world
                 && (!inst.in_world || frame_changed(inst.a, desc.a) || frame_changed(inst.b, desc.b)));
@@ -841,6 +860,20 @@ impl JointList {
         inst.apply(desc, next_key);
         inst.seen = true;
         wake_bodies
+    }
+
+    /// What drives an actuated joint (its actuator, speeds, targets and
+    /// strengths); None for a joint without one.
+    fn actuation(c: &instance::Class) -> Option<[f32; 7]> {
+        match *c {
+            instance::Class::Hinge { actuator, ang_speed, ang_vel, motor_max_acc, motor_max_torque, servo_max_torque, target, .. } if actuator != 0 => {
+                Some([actuator as f32, ang_speed, ang_vel, motor_max_acc, motor_max_torque, servo_max_torque, target])
+            }
+            instance::Class::Sliding { actuator, speed, velocity, motor_max_acc, motor_max_force, servo_max_force, target, .. } if actuator != 0 => {
+                Some([actuator as f32, speed, velocity, motor_max_acc, motor_max_force, servo_max_force, target])
+            }
+            _ => None,
+        }
     }
 
     fn alloc(&mut self, r: Ref, desc: &Desc) -> u32 {
