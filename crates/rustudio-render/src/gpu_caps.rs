@@ -1,8 +1,8 @@
 //! What the GPU can do and what rustudio asks of it: the device limits
 //! (only what the adapter offers), whether the renderer builds its reduced
 //! binding set (adapters under 24 sampled textures per stage, and OpenGL),
-//! weak-GPU mode (software adapters, OpenGL, old Intel graphics: start at
-//! the lowest Automatic quality level) and which adapter to pick.
+//! weak-GPU mode (software adapters, OpenGL, integrated GPUs, low-VRAM
+//! discrete GPUs: start at the lowest Automatic quality level) and which adapter to pick.
 
 use egui_wgpu::wgpu;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -321,6 +321,11 @@ impl GpuCaps {
             if old_intel(self.vendor, &self.name) {
                 return Some("pre-Skylake Intel graphics".into());
             }
+            if self.device_type == wgpu::DeviceType::IntegratedGpu
+                && !is_apple_silicon(self.vendor, self.backend, &self.name)
+            {
+                return Some(format!("integrated GPU ({})", self.name));
+            }
             if self.is_low_vram() {
                 return Some(format!("low VRAM ({} MiB)", self.vram_bytes.unwrap_or(0) >> 20));
             }
@@ -335,6 +340,12 @@ impl GpuCaps {
             None
         }
     }
+}
+
+fn is_apple_silicon(vendor: u32, backend: wgpu::Backend, name: &str) -> bool {
+    vendor == 0x106b
+        || (backend == wgpu::Backend::Metal
+            && name.to_ascii_lowercase().starts_with("apple"))
 }
 
 pub(crate) fn texture_vram_budget_for(
@@ -902,6 +913,49 @@ mod tests {
         assert!(rx9070.weak_reason().is_none());
         assert_eq!(rx9070.initial_texture_max_dim(), u32::MAX);
         assert!(texture_vram_budget_for(rx9070.device_type, rx9070.vram_bytes, false) > 4096 * MIB);
+    }
+
+    #[test]
+    fn integrated_gpu_triggers_weak_mode_even_with_shared_memory() {
+        const MIB: u64 = 1024 * 1024;
+        let renoir = GpuCaps {
+            name: "AMD Radeon Graphics (RADV RENOIR)".into(),
+            vendor: 0x1002,
+            backend: wgpu::Backend::Vulkan,
+            device_type: wgpu::DeviceType::IntegratedGpu,
+            limits: wgpu::Limits {
+                max_sampled_textures_per_shader_stage: FULL_SAMPLED_TEXTURES,
+                max_texture_dimension_2d: 8192,
+                ..wgpu::Limits::default()
+            },
+            features: wgpu::Features::empty(),
+            downlevel: wgpu::DownlevelFlags::compliant(),
+            r8_storage: true,
+            vram_bytes: Some(5619 * MIB),
+        };
+        assert!(!renoir.is_low_vram());
+        let reason = renoir.weak_reason().expect("integrated GPU should trigger weak-GPU mode");
+        assert!(reason.contains("integrated GPU"), "{reason}");
+        assert_eq!(renoir.initial_texture_max_dim(), u32::MAX);
+
+        // Apple Silicon Macs report IntegratedGpu on Metal (vendor 0x106b or 0)
+        // and should keep full quality by default.
+        let apple_m3 = GpuCaps {
+            name: "Apple M3 Max".into(),
+            vendor: 0x106b,
+            backend: wgpu::Backend::Metal,
+            vram_bytes: Some(24 * 1024 * MIB),
+            ..renoir.clone()
+        };
+        assert!(apple_m3.weak_reason().is_none());
+        let apple_m1_zero_vendor = GpuCaps {
+            name: "Apple M1".into(),
+            vendor: 0,
+            backend: wgpu::Backend::Metal,
+            vram_bytes: Some(10 * 1024 * MIB),
+            ..renoir
+        };
+        assert!(apple_m1_zero_vendor.weak_reason().is_none());
     }
 
     #[test]

@@ -293,6 +293,7 @@ struct LiveView {
     /// brought a Terrain without any (`saved_terrain`).
     saved_terrain: Option<std::sync::mpsc::Receiver<SavedPlaceTerrain>>,
     terrain_lods: HashMap<[i32; 3], u8>,
+    terrain_shared: Option<std::sync::Arc<rustudio_core::terrain_store::Shared>>,
 }
 
 pub struct CloudUi {
@@ -997,7 +998,7 @@ impl Editor {
                     session, model: rustudio_net::model::LiveModel::new(),
                     origin: self.cloud.live_origin.take(), place, universe, document_id: None, requested_document_id: self.game.doc.id,
                     owner_user: None, own_player: None, publish_service: None, save_pending: None, sync_failed: false, backlogged: false, initial_model_used: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, version_control_service: None, remote_cursor_service: None, collaborators_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(), live_ot_sessions: HashMap::new(), ot_by_session_id: HashMap::new(), next_ot_session_id: 1, remote_cursors: HashMap::new(), vc_script_editors: HashMap::new(), vc_editing_scripts: HashSet::new(), last_collab_status: None, last_remote_cursor_sent: HashMap::new(), deleted_drafts: HashMap::new(),
-                    last_presence: std::time::Instant::now(), last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), unsynced: Vec::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(),
+                    last_presence: std::time::Instant::now(), last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), unsynced: Vec::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(), terrain_shared: None,
                 });
                 self.info(format!("Joining live Team Create place {place}…"));
             }
@@ -2928,7 +2929,7 @@ impl Editor {
                         packets.filter(|(target, _)| *target == id).flat_map(|(_, chunks)| chunks),
                     );
                     let first_live_packet = live.terrain_lods.is_empty();
-                    let applied = write_live_terrain(inst, &mut live.terrain_lods, chunks);
+                    let applied = write_live_terrain(inst, &mut live.terrain_lods, &mut live.terrain_shared, chunks);
                     if applied != 0 {
                         if first_live_packet {
                             log::info!("Team Create terrain source is the live chunk stream (place={})", live.place);
@@ -3007,6 +3008,7 @@ impl Editor {
             }
         } else {
             self.fail_live_save(&mut live, "Team Create disconnected before confirming the save; check Version History before retrying");
+            rustudio_core::terrain_store::materialize(&mut self.game.doc.dom);
         }
     }
 
@@ -4439,48 +4441,72 @@ fn recent_list(ui: &mut egui::Ui, c: &CloudUi, todo: &mut Vec<PickerDo>) {
 fn write_live_terrain(
     inst: &mut rbx_dom_weak::Instance,
     lods: &mut HashMap<[i32; 3], u8>,
+    shared: &mut Option<std::sync::Arc<rustudio_core::terrain_store::Shared>>,
     chunks: impl IntoIterator<Item = rustudio_net::replicator::TerrainChunk>,
 ) -> usize {
     use rustudio_core::terrain::Voxels;
+    use rustudio_core::terrain_store::{stand_in_of, Shared};
+
     let property = rbx_dom_weak::ustr("SmoothGrid");
-    // Start an authoritative grid on the first update, replacing a saved
-    // fallback that arrived while the server stream was still pending.
-    let mut grid = if lods.is_empty() {
-        Voxels::empty()
-    } else {
-        match inst.properties.get(&property) {
-            Some(rbx_types::Variant::BinaryString(bytes)) =>
-                Voxels::decode(bytes.as_ref()).unwrap_or_else(|_| Voxels::empty()),
+    let had_lods = !lods.is_empty();
+    let inst_matches_shared = had_lods
+        && match (inst.properties.get(&property), shared.as_ref()) {
+            (Some(rbx_types::Variant::BinaryString(bytes)), Some(current)) => {
+                stand_in_of(bytes.as_ref()).is_some_and(|(id, _)| id == current.id())
+            }
+            _ => false,
+        };
+    let mut boxes = Vec::new();
+    let applied = collect_live_terrain_boxes(lods, chunks, &mut boxes);
+    if applied == 0 {
+        return 0;
+    }
+    // Start an authoritative grid on the first update (replacing a saved
+    // fallback), or re-seed if SmoothGrid was replaced locally since the
+    // last live packet. Keeping the terrain in `terrain_store::Shared`
+    // avoids re-decoding and re-encoding the full SmoothGrid on every chunk
+    // batch and lets the renderer and physics update only touched chunks.
+    let grid = if !had_lods {
+        shared.insert(Shared::new())
+    } else if !inst_matches_shared {
+        let existing = match inst.properties.get(&property) {
+            Some(rbx_types::Variant::BinaryString(bytes)) => {
+                Voxels::decode(bytes.as_ref()).unwrap_or_else(|_| Voxels::empty())
+            }
             _ => Voxels::empty(),
-        }
+        };
+        shared.insert(Shared::from_voxels(existing))
+    } else {
+        shared.get_or_insert_with(Shared::new)
     };
-    let applied = apply_live_terrain(&mut grid, lods, chunks);
-    if applied != 0 {
-        inst.properties.insert(property, rbx_types::Variant::BinaryString(grid.encode().into()));
+    let wrote = grid.write_boxes(boxes);
+    if !had_lods || !inst_matches_shared || wrote {
+        inst.properties.insert(property, rbx_types::Variant::BinaryString(grid.stand_in().into()));
     }
     applied
 }
 
-/// Apply received terrain chunks. Live edits (mode 2), non-streaming packets
-/// (`mode: None`), and empty clear chunks (e.g. `lod = 3, size_log2 = 1`
-/// clears sent after carving/cleanup) always overwrite the box; streamed
-/// non-empty chunks only overwrite if their LOD is at least as fine as the
-/// last applied LOD for that origin.
-fn apply_live_terrain(
-    grid: &mut rustudio_core::terrain::Voxels,
+/// Filters incoming terrain chunks by LOD/authority and collapses each
+/// run into world-space half-open voxel boxes `(lo, hi, raw)`. Live edits
+/// (mode 2), non-streaming packets (`mode: None`), and empty clear chunks
+/// (e.g. `lod = 3, size_log2 = 1` clears sent after carving/cleanup) always
+/// overwrite the box; streamed non-empty chunks only overwrite if their LOD
+/// is at least as fine as the last applied LOD for that origin.
+fn collect_live_terrain_boxes(
     lods: &mut HashMap<[i32; 3], u8>,
     chunks: impl IntoIterator<Item = rustudio_net::replicator::TerrainChunk>,
+    out: &mut Vec<([i32; 3], [i32; 3], (u8, u8, u16))>,
 ) -> usize {
     use rustudio_core::terrain::{material_name, WATER};
     use rustudio_net::replicator::TerrainRun;
 
     let mut applied = 0;
-    let cells = chunks.into_iter().flat_map(|mut chunk| {
+    for mut chunk in chunks {
         let authoritative = chunk.runs.is_empty() || matches!(chunk.mode, None | Some(2));
         let selected = (authoritative || lods.get(&chunk.origin).is_none_or(|lod| chunk.lod <= *lod))
             && chunk.runs.iter().all(|run| material_name(run.material) != "Unknown");
         if !selected {
-            return Vec::new();
+            continue;
         }
         lods.insert(chunk.origin, chunk.lod);
         applied += 1;
@@ -4492,30 +4518,74 @@ fn apply_live_terrain(
                 water: 0,
             });
         }
-        let edge = 1 << chunk.size_log2;
-        let scale = 1 << chunk.lod;
-        let mut index = 0;
-        let mut cells = Vec::with_capacity(4096);
+        let edge = 1i32 << chunk.size_log2;
+        let scale = 1i32 << chunk.lod;
+        let cells_total = edge * edge * edge;
+        let mut index = 0i32;
         for run in chunk.runs {
             let water = if run.material > WATER && run.occupancy != 255 { run.water } else { 0 };
-            for cell in index..index + i32::from(run.length) {
-                let x = (cell % edge) * scale;
-                let y = (cell / (edge * edge)) * scale;
-                let z = (cell / edge % edge) * scale;
-                for local in rustudio_core::terrain_region::each([x, y, z], [scale; 3]) {
-                    if chunk.boxes.is_empty() || chunk.boxes.iter().any(|(min, max)| {
-                        (0..3).all(|axis| (i32::from(min[axis])..i32::from(max[axis])).contains(&local[axis]))
-                    }) {
-                        let position = std::array::from_fn(|axis| chunk.origin[axis] + local[axis]);
-                        cells.push((position, (run.material, run.occupancy, water)));
+            let raw = if run.material == 0 { (0, 0, 0) } else { (run.material, run.occupancy, water) };
+            let mut rem = i32::from(run.length).min(cells_total.saturating_sub(index));
+            let mut pos = index;
+            while rem > 0 {
+                let x = pos % edge;
+                let y = pos / (edge * edge);
+                let z = (pos / edge) % edge;
+                let (l_lo, l_hi, step) = if x == 0 && z == 0 && rem >= edge * edge {
+                    let dy = (rem / (edge * edge)).min(edge - y);
+                    (
+                        [0, y * scale, 0],
+                        [edge * scale, (y + dy) * scale, edge * scale],
+                        dy * edge * edge,
+                    )
+                } else if x == 0 && rem >= edge {
+                    let dz = (rem / edge).min(edge - z);
+                    (
+                        [0, y * scale, z * scale],
+                        [edge * scale, (y + 1) * scale, (z + dz) * scale],
+                        dz * edge,
+                    )
+                } else {
+                    let dx = rem.min(edge - x);
+                    (
+                        [x * scale, y * scale, z * scale],
+                        [(x + dx) * scale, (y + 1) * scale, (z + 1) * scale],
+                        dx,
+                    )
+                };
+                if chunk.boxes.is_empty() {
+                    out.push((
+                        [chunk.origin[0] + l_lo[0], chunk.origin[1] + l_lo[1], chunk.origin[2] + l_lo[2]],
+                        [chunk.origin[0] + l_hi[0], chunk.origin[1] + l_hi[1], chunk.origin[2] + l_hi[2]],
+                        raw,
+                    ));
+                } else {
+                    for &(min, max) in &chunk.boxes {
+                        let c_lo = [
+                            l_lo[0].max(i32::from(min[0])),
+                            l_lo[1].max(i32::from(min[1])),
+                            l_lo[2].max(i32::from(min[2])),
+                        ];
+                        let c_hi = [
+                            l_hi[0].min(i32::from(max[0])),
+                            l_hi[1].min(i32::from(max[1])),
+                            l_hi[2].min(i32::from(max[2])),
+                        ];
+                        if c_lo[0] < c_hi[0] && c_lo[1] < c_hi[1] && c_lo[2] < c_hi[2] {
+                            out.push((
+                                [chunk.origin[0] + c_lo[0], chunk.origin[1] + c_lo[1], chunk.origin[2] + c_lo[2]],
+                                [chunk.origin[0] + c_hi[0], chunk.origin[1] + c_hi[1], chunk.origin[2] + c_hi[2]],
+                                raw,
+                            ));
+                        }
                     }
                 }
+                pos += step;
+                rem -= step;
             }
-            index += i32::from(run.length);
+            index = index.saturating_add(i32::from(run.length));
         }
-        cells
-    });
-    grid.set_raw_many(cells);
+    }
     applied
 }
 
@@ -4722,6 +4792,7 @@ mod saved_terrain_tests {
         let terrain = dom.insert(ws, InstanceBuilder::new("Terrain"));
         let mut decoder = Decoder::new();
         let mut lods = Default::default();
+        let mut shared = None;
         for (frame, expected) in [
             (before.as_slice(), 0),
             (after.as_slice(), material_index("CrackedLava").unwrap()),
@@ -4733,13 +4804,80 @@ mod saved_terrain_tests {
             };
             assert!(ops.is_empty());
             let inst = dom.get_by_ref_mut(terrain).unwrap();
-            assert_eq!(super::write_live_terrain(inst, &mut lods, chunks), 1);
+            assert_eq!(super::write_live_terrain(inst, &mut lods, &mut shared, chunks), 1);
             let grid = Voxels::from_dom(&dom).expect("Terrain has a SmoothGrid").unwrap();
             assert_eq!(grid.get_raw([11, 9, 11]).0, expected);
             if expected != 0 {
                 assert_eq!(grid.get_raw([11, 9, 11]), (expected, 255, 0));
             }
         }
+    }
+
+    #[test]
+    fn write_live_terrain_replaces_fallback_and_handles_lod_runs_and_boxes() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        use rustudio_core::terrain::{material_index, Voxels, WATER};
+        use rustudio_net::replicator::{TerrainChunk, TerrainRun};
+
+        let rock = material_index("Rock").unwrap();
+        let mut fallback = Voxels::empty();
+        fallback.set([0, 0, 0], rock, 1.0);
+
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let ws = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace"));
+        let terrain = dom.insert(
+            ws,
+            InstanceBuilder::new("Terrain")
+                .with_property("SmoothGrid", rbx_types::BinaryString::from(fallback.encode())),
+        );
+        let mut lods = Default::default();
+        let mut shared = None;
+
+        // First live batch replaces the saved fallback and spans rows, planes, sub-boxes, and LOD scaling.
+        let batch1 = vec![TerrainChunk {
+            mode: Some(0),
+            origin: [-16, 0, -16],
+            size_log2: 3, // edge = 8
+            lod: 1,       // scale = 2 => 16x16x16 world voxels
+            runs: vec![
+                TerrainRun { length: 64, material: rock, occupancy: 255, water: 0 }, // full y=0..2 plane
+                TerrainRun { length: 10, material: WATER, occupancy: 255, water: 0 }, // full z=0 row + 2 cells on z=1
+                TerrainRun { length: 1, material: rock, occupancy: 120, water: 42 },   // shoreline water voxel
+                TerrainRun { length: 8 * 8 * 8 - 75, material: 0, occupancy: 0, water: 0 },
+            ],
+            boxes: vec![([0, 0, 0], [16, 4, 16])],
+        }];
+        let inst = dom.get_by_ref_mut(terrain).unwrap();
+        assert_eq!(super::write_live_terrain(inst, &mut lods, &mut shared, batch1), 1);
+        let grid = Voxels::from_dom(&dom).unwrap().unwrap();
+        assert_eq!(grid.get_raw([0, 0, 0]), (0, 0, 0), "saved fallback is replaced on first live packet");
+        assert_eq!(grid.get_raw([-1, 0, -1]), (rock, 255, 0));
+        assert_eq!(grid.get_raw([-16, 2, -16]), (WATER, 255, 0));
+        assert_eq!(grid.get_raw([-12, 2, -14]), (rock, 120, 42));
+
+        // Coarser streaming packet for same origin is ignored; empty clear chunk is applied.
+        let ignored = vec![TerrainChunk {
+            mode: Some(0),
+            origin: [-16, 0, -16],
+            size_log2: 2,
+            lod: 2,
+            runs: vec![TerrainRun { length: 64, material: WATER, occupancy: 255, water: 0 }],
+            boxes: Vec::new(),
+        }];
+        let inst = dom.get_by_ref_mut(terrain).unwrap();
+        assert_eq!(super::write_live_terrain(inst, &mut lods, &mut shared, ignored), 0);
+
+        let clear = vec![TerrainChunk {
+            mode: Some(0),
+            origin: [-16, 0, -16],
+            size_log2: 1,
+            lod: 3,
+            runs: Vec::new(),
+            boxes: Vec::new(),
+        }];
+        let inst = dom.get_by_ref_mut(terrain).unwrap();
+        assert_eq!(super::write_live_terrain(inst, &mut lods, &mut shared, clear), 1);
+        assert_eq!(Voxels::from_dom(&dom).unwrap().unwrap().count(), 0);
     }
 
     #[test]

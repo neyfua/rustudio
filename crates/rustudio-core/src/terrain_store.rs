@@ -64,8 +64,13 @@ pub enum Update {
 
 impl Shared {
     pub fn new() -> Arc<Shared> {
+        Self::from_voxels(Voxels::empty())
+    }
+
+    /// Creates a shared grid initialized with `voxels`.
+    pub fn from_voxels(voxels: Voxels) -> Arc<Shared> {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let shared = Arc::new(Shared { id, voxels: RwLock::new(Voxels::empty()), log: Mutex::default() });
+        let shared = Arc::new(Shared { id, voxels: RwLock::new(voxels), log: Mutex::default() });
         REGISTRY.lock().unwrap().insert(id, Arc::downgrade(&shared));
         shared
     }
@@ -75,6 +80,17 @@ impl Shared {
     pub fn write(&self, cells: impl IntoIterator<Item = ([i32; 3], (u8, u8, u16))>) -> bool {
         let mut voxels = self.voxels.write().unwrap();
         let keys = voxels.write_raw_cells(cells);
+        self.log(keys)
+    }
+
+    /// Writes filled axis-aligned boxes (`Voxels::write_raw_boxes`); the
+    /// chunks that changed are listed under a new revision. Whether any did.
+    pub fn write_boxes(
+        &self,
+        boxes: impl IntoIterator<Item = ([i32; 3], [i32; 3], (u8, u8, u16))>,
+    ) -> bool {
+        let mut voxels = self.voxels.write().unwrap();
+        let keys = voxels.write_raw_boxes(boxes);
         self.log(keys)
     }
 
@@ -307,5 +323,13 @@ mod tests {
         assert_eq!(Voxels::decode(b.as_ref()).unwrap().encode(), shared.read(Voxels::encode));
         drop(shared);
         assert!(Voxels::decode(&stand_in).is_err(), "a stand-in for a dropped grid");
+    }
+
+    #[test]
+    fn write_boxes_logs_changed_chunks() {
+        let shared = Shared::new();
+        assert!(shared.write_boxes([([0, 0, 0], [8, 2, 8], (rock(), 255, 0))]));
+        assert!(!shared.write_boxes([([0, 0, 0], [8, 2, 8], (rock(), 255, 0))]));
+        assert_eq!(shared.read(|v| v.count()), 128);
     }
 }

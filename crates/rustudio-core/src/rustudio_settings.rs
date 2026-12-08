@@ -1162,8 +1162,8 @@ pub enum Shown {
 static WEAK_GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Weak-GPU mode (rustudio-render gpu_caps.rs: software adapters, OpenGL,
-/// old Intel graphics, RUSTUDIO_LOWEND=1): Graphics quality defaults to
-/// Automatic, which then starts at its lowest level.
+/// integrated GPUs, low-VRAM discrete GPUs, RUSTUDIO_LOWEND=1): Graphics quality
+/// defaults to Automatic, which then starts at its lowest level.
 pub fn set_weak_gpu(on: bool) {
     WEAK_GPU.store(on, std::sync::atomic::Ordering::Relaxed);
 }

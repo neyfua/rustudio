@@ -340,6 +340,81 @@ impl Chunk {
         }
     }
 
+    fn write_tracked(&mut self, mut i: usize, mut n: usize, mat: u8, occ: u8, water: u16) -> bool {
+        let mut changed = false;
+        while n > 0 {
+            let (y, s) = (i / LAYER, i % LAYER);
+            let len = n.min(LAYER - s);
+            let layer = &mut self.layers[y];
+            match layer {
+                Layer::Same(m, o, w) if (*m, *o, *w) == (mat, occ, water) => {}
+                Layer::Same(..) if len == LAYER => {
+                    *layer = Layer::Same(mat, occ, water);
+                    changed = true;
+                }
+                Layer::Mixed(l) if len == LAYER => {
+                    let same = l.mat.iter().all(|&m| m == mat)
+                        && l.occ.iter().all(|&o| o == occ)
+                        && l.water
+                            .as_ref()
+                            .map_or(water == 0, |lw| lw.iter().all(|&w| w == water));
+                    *layer = Layer::Same(mat, occ, water);
+                    changed |= !same;
+                }
+                Layer::Same(m, o, w) => {
+                    let mut l = Box::new(Mixed {
+                        mat: [*m; LAYER],
+                        occ: [*o; LAYER],
+                        water: (*w != 0 || water != 0).then(|| Box::new([*w; LAYER])),
+                    });
+                    l.mat[s..s + len].fill(mat);
+                    l.occ[s..s + len].fill(occ);
+                    if let Some(lw) = &mut l.water {
+                        lw[s..s + len].fill(water);
+                    }
+                    *layer = Layer::Mixed(l);
+                    changed = true;
+                }
+                Layer::Mixed(l) => {
+                    let water_changed = match &mut l.water {
+                        None if water == 0 => false,
+                        None => {
+                            let mut lw = Box::new([0; LAYER]);
+                            lw[s..s + len].fill(water);
+                            l.water = Some(lw);
+                            true
+                        }
+                        Some(lw) => {
+                            let diff = lw[s..s + len].iter().any(|&w| w != water);
+                            if diff {
+                                lw[s..s + len].fill(water);
+                            }
+                            diff
+                        }
+                    };
+                    let mat_diff = l.mat[s..s + len].iter().any(|&m| m != mat);
+                    let occ_diff = l.occ[s..s + len].iter().any(|&o| o != occ);
+                    if mat_diff {
+                        l.mat[s..s + len].fill(mat);
+                    }
+                    if occ_diff {
+                        l.occ[s..s + len].fill(occ);
+                    }
+                    changed |= mat_diff || occ_diff || water_changed;
+                }
+            }
+            i += len;
+            n -= len;
+        }
+        if changed {
+            if mat != 0 && (mat as u32) < 32 {
+                self.mat_mask |= 1u32 << mat;
+            }
+            self.water_bytes |= water != 0;
+        }
+        changed
+    }
+
     /// Recomputes `mat_mask` and `water_bytes`, folds layers that became
     /// uniform back into one value, and returns the number of non-Air voxels.
     fn recompute_meta(&mut self) -> usize {
@@ -1345,6 +1420,94 @@ impl Voxels {
                 self.chunks.remove(k);
             }
         }
+        keys
+    }
+
+    /// Writes half-open axis-aligned boxes `(lo, hi, (mat, occ, water))`
+    /// (`lo[a]..hi[a]`) by chunk slice/layer rather than voxel by voxel,
+    /// maintaining `self.count` and returning the sorted keys of chunks whose
+    /// stored voxels changed.
+    pub fn write_raw_boxes(
+        &mut self,
+        boxes: impl IntoIterator<Item = ([i32; 3], [i32; 3], (u8, u8, u16))>,
+    ) -> Vec<[i32; 3]> {
+        let mut touched: rustc_hash::FxHashMap<[i32; 3], (usize, bool)> = Default::default();
+        let cs = CS as i32;
+        for (lo, hi, (mat, occ, water)) in boxes {
+            if lo[0] >= hi[0] || lo[1] >= hi[1] || lo[2] >= hi[2] {
+                continue;
+            }
+            let (mat, occ, water) = if mat == 0 { (0, 0, 0) } else { (mat, occ, water) };
+            let c0 = lo.map(|v| v >> CHUNK_SHIFT);
+            let c1 = hi.map(|v| (v - 1) >> CHUNK_SHIFT);
+            for cx in c0[0]..=c1[0] {
+                let bx = cx * cs;
+                let lx0 = (lo[0] - bx).max(0) as usize;
+                let lx1 = (hi[0] - bx).min(cs) as usize;
+                for cy in c0[1]..=c1[1] {
+                    let by = cy * cs;
+                    let ly0 = (lo[1] - by).max(0) as usize;
+                    let ly1 = (hi[1] - by).min(cs) as usize;
+                    for cz in c0[2]..=c1[2] {
+                        let bz = cz * cs;
+                        let lz0 = (lo[2] - bz).max(0) as usize;
+                        let lz1 = (hi[2] - bz).min(cs) as usize;
+                        let key = [cx, cy, cz];
+                        if mat == 0 && !self.chunks.contains_key(&key) {
+                            continue;
+                        }
+                        let chunk = self.chunks.entry(key).or_insert_with(Chunk::new);
+                        let state = touched.entry(key).or_insert_with(|| (chunk.voxel_count(), false));
+                        if lx0 == 0 && lx1 == CS && lz0 == 0 && lz1 == CS {
+                            state.1 |= chunk.write_tracked(
+                                ly0 * LAYER,
+                                (ly1 - ly0) * LAYER,
+                                mat,
+                                occ,
+                                water,
+                            );
+                        } else if lx0 == 0 && lx1 == CS {
+                            for y in ly0..ly1 {
+                                state.1 |= chunk.write_tracked(
+                                    lidx(0, y, lz0),
+                                    (lz1 - lz0) * CS,
+                                    mat,
+                                    occ,
+                                    water,
+                                );
+                            }
+                        } else {
+                            for y in ly0..ly1 {
+                                for z in lz0..lz1 {
+                                    state.1 |= chunk.write_tracked(
+                                        lidx(lx0, y, z),
+                                        lx1 - lx0,
+                                        mat,
+                                        occ,
+                                        water,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut keys = Vec::new();
+        for (key, (old_count, did_change)) in touched {
+            if !did_change {
+                continue;
+            }
+            if let Some(chunk) = self.chunks.get_mut(&key) {
+                let new_count = chunk.recompute_meta();
+                self.count = self.count + new_count - old_count;
+                if new_count == 0 {
+                    self.chunks.remove(&key);
+                }
+            }
+            keys.push(key);
+        }
+        keys.sort_unstable();
         keys
     }
 }
@@ -3321,6 +3484,38 @@ mod tests {
         assert_eq!(mixed(&v), 0);
         assert!(!v.same_solid(&back), "the ground voxel became water");
         assert_eq!(dirty_solid_chunks(&back, &v).len(), 27);
+    }
+
+    #[test]
+    fn write_raw_boxes_matches_cell_writes_and_skips_unchanged() {
+        let mut by_box = Voxels::empty();
+        let mut by_cell = Voxels::empty();
+        let boxes = [
+            ([-32, -2, -32], [32, 2, 32], (2, 255, 0)),
+            ([-4, 0, -4], [4, 2, 4], (0, 0, 0)),
+            ([10, 2, 10], [18, 4, 14], (WATER, 255, 0)),
+            ([12, 2, 10], [16, 3, 12], (2, 100, 57)),
+            ([200, 10, 200], [232, 42, 232], (0, 0, 0)),
+        ];
+        let mut cells = Vec::new();
+        for &(lo, hi, raw) in &boxes {
+            for x in lo[0]..hi[0] {
+                for y in lo[1]..hi[1] {
+                    for z in lo[2]..hi[2] {
+                        cells.push(([x, y, z], raw));
+                    }
+                }
+            }
+        }
+        let changed = by_box.write_raw_boxes(boxes);
+        let expected_changed = by_cell.write_raw_cells(cells);
+        assert_eq!(changed, expected_changed);
+        assert_eq!(by_box.count(), by_cell.count());
+        assert_eq!(by_box.chunk_count(), by_cell.chunk_count());
+        assert_eq!(by_box.encode(), by_cell.encode());
+        // Writing the exact same boxes again reports no chunk changes.
+        assert!(by_box.write_raw_boxes([([12, 2, 10], [16, 3, 12], (2, 100, 57))]).is_empty());
+        assert!(by_box.write_raw_boxes([([-32, -2, -32], [32, 2, -4], (2, 255, 0))]).is_empty());
     }
 
     // The water mesh skips dry chunks without changing a byte of it.
