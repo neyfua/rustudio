@@ -1640,7 +1640,12 @@ impl Context {
                 SurrenderFocusOn::Never => false,
             };
 
-            let pointer_clicked_elsewhere = should_surrender_focus && !res.hovered();
+            // rustudio patch: never surrender focus when the click/interaction
+            // itself targeted this widget (`is_interacted_with`), even if mobile
+            // keyboard layout / `scroll_to_rect` shifted the widget out from
+            // under the finger between press and release.
+            let pointer_clicked_elsewhere =
+                should_surrender_focus && !res.hovered() && !is_interacted_with;
             if pointer_clicked_elsewhere && memory.has_focus(id) {
                 memory.surrender_focus(id);
             }
@@ -3216,6 +3221,11 @@ impl Context {
     /// [`crate::Area`]s and [`crate::Window`]s also do this automatically when being clicked on or interacted with.
     pub fn move_to_top(&self, layer_id: LayerId) {
         self.memory_mut(|mem| mem.areas_mut().move_to_top(layer_id));
+    }
+
+    /// Moves the given area to the bottom in its [`Order`].
+    pub fn move_to_bottom(&self, layer_id: LayerId) {
+        self.memory_mut(|mem| mem.areas_mut().move_to_bottom(layer_id));
     }
 
     /// Mark the `child` layer as a sublayer of `parent`.

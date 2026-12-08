@@ -807,7 +807,9 @@ fn vs_particle(v: ParticleIn, @builtin(vertex_index) vi: u32) -> VOut {
     let t = fx_transmit(v.centre, v.glass);
     // Unpremultiplied vertex colour; glass dims alpha only (ParticleCustomFS).
     o.color = vec4<f32>(v.color.rgb, v.color.a * t);
-    o.dist = length(p - tone.cam.xyz);
+    // Precompute fog keep factor (1 - fog) per vertex so particle fragment
+    // shaders avoid running exp2() on every pixel of huge close-up quads.
+    o.dist = 1.0 - fog_amount(length(p - tone.cam.xyz));
     o.world = p;
     o.beam_sun = vec3<f32>(0.0);
     o.beam_grid = 0.0;
@@ -850,7 +852,7 @@ fn vs_sparkles(v: ParticleIn, @builtin(vertex_index) vi: u32) -> VOut {
     o.soft = vec2<f32>(v.soft, select(0.0, v.zoffset, v.soft > 0.0));
     let t = fx_transmit(v.centre, v.glass);
     o.color = vec4<f32>(v.color.rgb, v.color.a * t);
-    o.dist = length(p - tone.cam.xyz);
+    o.dist = 1.0 - fog_amount(length(p - tone.cam.xyz));
     o.world = p;
     o.beam_sun = vec3<f32>(0.0);
     o.beam_grid = 0.0;
@@ -1034,22 +1036,30 @@ fn fs_fx_strip(in: VOut) -> @location(0) vec4<f32> {
 // R10G10B10A2 scene encoding.
 @fragment
 fn fs_fx_particle(in: VOut) -> @location(0) vec4<f32> {
-    let f0 = textureSample(tex, samp, in.uv);
-    let f1 = textureSample(tex, samp, in.uv2);
-    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
+    let dx = dpdx(in.uv);
+    let dy = dpdy(in.uv);
+    let f0 = textureSampleGrad(tex, samp, in.uv, dx, dy);
+    var f1 = f0;
+    if (in.blend > 0.0) {
+        f1 = textureSampleGrad(tex, samp, in.uv2, dx, dy);
+    }
     let tex_a = mix(f0.a, f1.a, in.blend);
-    if (in.color.a * tex_a <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+    var v_a = in.color.a * in.dist;
+    if (v_a * tex_a <= 1e-4) {
         discard;
     }
-    let c = mix(f0.rgb * f0.a, f1.rgb * f1.a, in.blend) * in.color.rgb;
-    let lin = c * c * in.light;
-    let enc = sqrt(clamp(max(lin, vec3<f32>(0.0)) * tone.fog_rgb.w, vec3<f32>(0.0), vec3<f32>(1.0)));
-    var v_a = in.color.a * (1.0 - fog_amount(in.dist));
+    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
+    if (in.pos.z < s * (1.0 - 0.0015)) {
+        discard;
+    }
     if (in.soft.x > 0.0) {
         let sd = select(SOFT_DEPTH_MAX, min(tone.e_on.z / max(s, 1e-9), SOFT_DEPTH_MAX), s > 0.0);
         let pd = min(in.vw - in.soft.y, SOFT_DEPTH_MAX - 1.0 / in.soft.x);
         v_a *= clamp(abs(sd - pd) * in.soft.x, 0.0, 1.0);
     }
+    let c = mix(f0.rgb * f0.a, f1.rgb * f1.a, in.blend) * in.color.rgb;
+    let lin = c * c * in.light;
+    let enc = sqrt(clamp(max(lin, vec3<f32>(0.0)) * tone.fog_rgb.w, vec3<f32>(0.0), vec3<f32>(1.0)));
     return vec4<f32>(enc * v_a, v_a * tex_a * in.alpha_mul);
 }
 
@@ -1060,9 +1070,12 @@ fn fs_fx_particle(in: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_fx_sparkles(in: VOut) -> @location(0) vec4<f32> {
     let f0 = textureSample(tex, samp, in.uv);
-    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
     let f2 = f0.a;
-    if (in.color.a * f2 <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+    if (in.color.a * f2 <= 1e-4) {
+        discard;
+    }
+    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
+    if (in.pos.z < s * (1.0 - 0.0015)) {
         discard;
     }
     let f1 = in.light;
@@ -1070,7 +1083,7 @@ fn fs_fx_sparkles(in: VOut) -> @location(0) vec4<f32> {
     let f7 = select(mix(f1, f0.rgb, vec3<f32>(f3 - 1.0)), f1 * f3, f2 < 0.5);
     let f11 = f7 * in.color.a;
     let f15 = sqrt(clamp((f11 * f11) * tone.fog_rgb.w, vec3<f32>(0.0), vec3<f32>(1.0)));
-    let f19 = 1.0 - fog_amount(in.dist);
+    let f19 = in.dist;
     return vec4<f32>(f15 * f19, (in.alpha_mul * f2) * (in.color.a * f19));
 }
 
@@ -1082,9 +1095,12 @@ fn fs_fx_sparkles(in: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_fx_curve_add(in: VOut) -> @location(0) vec4<f32> {
     let f0 = textureSample(tex, samp, in.uv);
+    var a = f0.a * in.color.a * in.dist;
+    if (a <= 1e-4) {
+        discard;
+    }
     let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    var a = f0.a * in.color.a * (1.0 - fog_amount(in.dist));
-    if (a <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+    if (in.pos.z < s * (1.0 - 0.0015)) {
         discard;
     }
     if (in.soft.x > 0.0) {
@@ -1106,9 +1122,12 @@ fn fs_fx_curve_add(in: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_fx_curve_crazy(in: VOut) -> @location(0) vec4<f32> {
     let f0 = textureSample(tex, samp, in.uv);
+    var a = f0.a * in.color.a * in.dist;
+    if (a <= 1e-4) {
+        discard;
+    }
     let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    var a = f0.a * in.color.a * (1.0 - fog_amount(in.dist));
-    if (a <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+    if (in.pos.z < s * (1.0 - 0.0015)) {
         discard;
     }
     if (in.soft.x > 0.0) {
@@ -1128,9 +1147,12 @@ fn fs_fx_curve_crazy(in: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_fx_curve_modulate(in: VOut) -> @location(0) vec4<f32> {
     let f0 = textureSample(tex, samp, in.uv);
+    var a = f0.a * in.color.a * in.dist;
+    if (a <= 1e-4) {
+        discard;
+    }
     let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    var a = f0.a * in.color.a * (1.0 - fog_amount(in.dist));
-    if (a <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+    if (in.pos.z < s * (1.0 - 0.0015)) {
         discard;
     }
     if (in.soft.x > 0.0) {
@@ -1180,32 +1202,43 @@ fn fs_hdr_strip(in: VOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_hdr_particle(in: VOut) -> @location(0) vec4<f32> {
-    let f0 = textureSample(tex, samp, in.uv);
-    let f1 = textureSample(tex, samp, in.uv2);
-    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
+    let dx = dpdx(in.uv);
+    let dy = dpdy(in.uv);
+    let f0 = textureSampleGrad(tex, samp, in.uv, dx, dy);
+    var f1 = f0;
+    if (in.blend > 0.0) {
+        f1 = textureSampleGrad(tex, samp, in.uv2, dx, dy);
+    }
     let tex_a = mix(f0.a, f1.a, in.blend);
-    if (in.color.a * tex_a <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+    var v_a = in.color.a * in.dist;
+    if (v_a * tex_a <= 1e-4) {
         discard;
     }
-    let c = mix(f0.rgb * f0.a, f1.rgb * f1.a, in.blend) * in.color.rgb;
-    let lin = c * c * in.light;
-    let cap = 1.0 / max(tone.fog_rgb.w, 1e-6);
-    let out_c = clamp(lin, vec3<f32>(0.0), vec3<f32>(cap));
-    var v_a = in.color.a * (1.0 - fog_amount(in.dist));
+    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
+    if (in.pos.z < s * (1.0 - 0.0015)) {
+        discard;
+    }
     if (in.soft.x > 0.0) {
         let sd = select(SOFT_DEPTH_MAX, min(tone.e_on.z / max(s, 1e-9), SOFT_DEPTH_MAX), s > 0.0);
         let pd = min(in.vw - in.soft.y, SOFT_DEPTH_MAX - 1.0 / in.soft.x);
         v_a *= clamp(abs(sd - pd) * in.soft.x, 0.0, 1.0);
     }
+    let c = mix(f0.rgb * f0.a, f1.rgb * f1.a, in.blend) * in.color.rgb;
+    let lin = c * c * in.light;
+    let cap = 1.0 / max(tone.fog_rgb.w, 1e-6);
+    let out_c = clamp(lin, vec3<f32>(0.0), vec3<f32>(cap));
     return vec4<f32>(out_c * v_a, v_a * tex_a * in.alpha_mul);
 }
 
 @fragment
 fn fs_hdr_sparkles(in: VOut) -> @location(0) vec4<f32> {
     let f0 = textureSample(tex, samp, in.uv);
-    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
     let f2 = f0.a;
-    if (in.color.a * f2 <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+    if (in.color.a * f2 <= 1e-4) {
+        discard;
+    }
+    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
+    if (in.pos.z < s * (1.0 - 0.0015)) {
         discard;
     }
     let f1 = in.light;
@@ -1214,16 +1247,19 @@ fn fs_hdr_sparkles(in: VOut) -> @location(0) vec4<f32> {
     let f11 = f7 * in.color.a;
     let cap = 1.0 / max(tone.fog_rgb.w, 1e-6);
     let out_c = clamp(f11 * f11, vec3<f32>(0.0), vec3<f32>(cap));
-    let f19 = 1.0 - fog_amount(in.dist);
+    let f19 = in.dist;
     return vec4<f32>(out_c * f19, (in.alpha_mul * f2) * (in.color.a * f19));
 }
 
 @fragment
 fn fs_hdr_curve_add(in: VOut) -> @location(0) vec4<f32> {
     let f0 = textureSample(tex, samp, in.uv);
+    var a = f0.a * in.color.a * in.dist;
+    if (a <= 1e-4) {
+        discard;
+    }
     let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    var a = f0.a * in.color.a * (1.0 - fog_amount(in.dist));
-    if (a <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+    if (in.pos.z < s * (1.0 - 0.0015)) {
         discard;
     }
     if (in.soft.x > 0.0) {
@@ -1241,9 +1277,12 @@ fn fs_hdr_curve_add(in: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_hdr_curve_crazy(in: VOut) -> @location(0) vec4<f32> {
     let f0 = textureSample(tex, samp, in.uv);
+    var a = f0.a * in.color.a * in.dist;
+    if (a <= 1e-4) {
+        discard;
+    }
     let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    var a = f0.a * in.color.a * (1.0 - fog_amount(in.dist));
-    if (a <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+    if (in.pos.z < s * (1.0 - 0.0015)) {
         discard;
     }
     if (in.soft.x > 0.0) {
@@ -1260,9 +1299,12 @@ fn fs_hdr_curve_crazy(in: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_hdr_curve_modulate(in: VOut) -> @location(0) vec4<f32> {
     let f0 = textureSample(tex, samp, in.uv);
+    var a = f0.a * in.color.a * in.dist;
+    if (a <= 1e-4) {
+        discard;
+    }
     let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    var a = f0.a * in.color.a * (1.0 - fog_amount(in.dist));
-    if (a <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+    if (in.pos.z < s * (1.0 - 0.0015)) {
         discard;
     }
     if (in.soft.x > 0.0) {

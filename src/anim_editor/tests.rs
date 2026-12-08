@@ -2340,3 +2340,387 @@ fn periodic_autosave_debounces_and_keeps_place_undo_clean() {
     // Periodic autosave replacing "Automatic Save" must never pollute the place undo stack.
     assert_eq!(doc.undo_len(), 0);
 }
+
+#[test]
+fn toast_with_wall_clock_timestamp_expires_on_egui_time() {
+    let ctx = egui::Context::default();
+    let mut state = EditorState::default();
+    // Simulate a bad UNIX_EPOCH wall-clock timestamp (~1.8e9 s) vs egui uptime (~10 s).
+    state.toast.show_notice("Published animation to Roblox", 1_796_678_000.0);
+
+    let mut raw1 = default_raw_input();
+    raw1.time = Some(10.0);
+    run_panel_frame(&ctx, raw1, &mut state, false, 1.0 / 60.0);
+    assert!(state.toast.active.is_some(), "toast must remain visible right after stamping");
+
+    let mut raw2 = default_raw_input();
+    raw2.time = Some(14.0);
+    run_panel_frame(&ctx, raw2, &mut state, false, 1.0 / 60.0);
+    assert!(state.toast.active.is_none(), "toast must expire after show_secs");
+}
+
+#[test]
+fn time_edit_commits_when_focus_surrendered_externally() {
+    use crate::anim_editor::constants::TICK_FREQUENCY;
+    let ctx = egui::Context::default();
+    let theme = crate::anim_editor::theme::AceTheme::for_dark_mode(true);
+    let mut state = EditorState::default();
+    ops::create_new_animation(&mut state, "Clip".to_string());
+    state.settings.timeline_unit = crate::anim_editor::state::TimelineUnit::Seconds;
+    state.playback.editing_length = TICK_FREQUENCY * 10; // 10s
+
+    let mut end_id = egui::Id::NULL;
+    // Frame 0: discover the exact widget Id created inside show_control_panel.
+    let mut out0 = ctx.run_ui(default_raw_input(), |ui| {
+        ui.push_id("test_ctrl", |ui| {
+            end_id = ui.id().with("time_display_end");
+            crate::anim_editor::ui_control_panel::show_control_panel(ui, &mut state, &theme);
+        });
+    });
+    out0.textures_delta.clear();
+    let buf_id = end_id.with("buf");
+
+    // Frame 1: user has focused the editing-length field and typed "12".
+    ctx.memory_mut(|m| m.request_focus(end_id));
+    ctx.data_mut(|d| d.insert_temp(buf_id, "12".to_string()));
+    let mut out1 = ctx.run_ui(default_raw_input(), |ui| {
+        ui.push_id("test_ctrl", |ui| {
+            crate::anim_editor::ui_control_panel::show_control_panel(ui, &mut state, &theme);
+        });
+    });
+    out1.textures_delta.clear();
+
+    // Frame 2: mobile Hide Keyboard surrenders focus BEFORE show_control_panel runs.
+    ctx.memory_mut(|m| m.surrender_focus(end_id));
+    let mut act = crate::anim_editor::ui_control_panel::ControlPanelAction::None;
+    let mut out2 = ctx.run_ui(default_raw_input(), |ui| {
+        ui.push_id("test_ctrl", |ui| {
+            act = crate::anim_editor::ui_control_panel::show_control_panel(ui, &mut state, &theme);
+        });
+    });
+    out2.textures_delta.clear();
+    assert_eq!(
+        act,
+        crate::anim_editor::ui_control_panel::ControlPanelAction::EditingLengthChanged(
+            TICK_FREQUENCY * 12
+        )
+    );
+    assert_eq!(state.playback.editing_length, TICK_FREQUENCY * 12);
+}
+
+#[test]
+fn compatible_place_anims_filters_by_rig_and_excludes_own_saves_and_autosaves() {
+    let (mut doc, rig_ref) = build_r15_rig_document();
+    let root = doc.dom.root_ref();
+    let rs = doc.insert(root, InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"));
+    let anims_folder = doc.insert(rs, InstanceBuilder::new("Folder").with_name("Animations"));
+
+    let make_kfs = |doc: &mut Document, parent: Ref, name: &str, joints: &[&str]| -> Ref {
+        let mut root_pose = InstanceBuilder::new("Pose")
+            .with_name("HumanoidRootPart")
+            .with_property("Weight", Variant::Float32(0.0));
+        for &j in joints {
+            root_pose = root_pose.with_child(
+                InstanceBuilder::new("Pose")
+                    .with_name(j)
+                    .with_property("Weight", Variant::Float32(1.0)),
+            );
+        }
+        let kf = InstanceBuilder::new("Keyframe")
+            .with_name("Keyframe")
+            .with_property("Time", Variant::Float32(0.0))
+            .with_child(root_pose);
+        doc.insert(
+            parent,
+            InstanceBuilder::new("KeyframeSequence")
+                .with_name(name)
+                .with_child(kf),
+        )
+    };
+
+    // 1. Compatible R15 KeyframeSequence in ReplicatedStorage.Animations
+    let r15_att5 = make_kfs(
+        &mut doc,
+        anims_folder,
+        "att5",
+        &["LowerTorso", "UpperTorso", "Head", "RightUpperArm", "RightLowerArm"],
+    );
+
+    // 2. Compatible R15 CurveAnimation in ReplicatedStorage.Animations
+    let r15_curve = doc.insert(
+        anims_folder,
+        InstanceBuilder::new("CurveAnimation")
+            .with_name("att6_curve")
+            .with_child(
+                InstanceBuilder::new("Folder")
+                    .with_name("UpperTorso")
+                    .with_child(InstanceBuilder::new("RotationCurve").with_name("Rotation")),
+            ),
+    );
+
+    // 3. Compatible single-joint Head animation
+    let head_nod = make_kfs(&mut doc, anims_folder, "HeadNod", &["Head"]);
+
+    // 4. Incompatible full R6 animation (shares HumanoidRootPart + Head only)
+    let _r6_full = make_kfs(
+        &mut doc,
+        anims_folder,
+        "R6Walk",
+        &["Torso", "Head", "Left Arm", "Right Arm", "Left Leg", "Right Leg"],
+    );
+
+    // 5. Incompatible 2-joint R6 clip (Torso + Head: only 1/2 matches R15)
+    let _r6_two = make_kfs(&mut doc, anims_folder, "R6TorsoHead", &["Torso", "Head"]);
+
+    // 6. Empty KeyframeSequence elsewhere in place (no animated poses -> excluded)
+    let _empty = doc.insert(
+        anims_folder,
+        InstanceBuilder::new("KeyframeSequence").with_name("EmptyClip"),
+    );
+
+    // 7. Another rig's "Automatic Save" (excluded even though compatible)
+    let _other_auto = make_kfs(
+        &mut doc,
+        anims_folder,
+        AUTOMATIC_SAVE_NAME,
+        &["LowerTorso", "UpperTorso"],
+    );
+
+    // 8. Save one clip directly to this rig's own AnimSaves (must NOT duplicate in place list)
+    let mut cache = rig::build_rig_cache(&doc, rig_ref);
+    let mut own_data = crate::anim_editor::model::AnimationData::new("OwnSavedClip");
+    own_data.metadata.end_tick = 1200;
+    let own_ref = rig::save_clip_to_anim_saves(&mut doc, &mut cache, &own_data, "OwnSavedClip")
+        .expect("save_clip_to_anim_saves should succeed");
+    rig::refresh_rig_clip_lists(&doc, &mut cache);
+
+    assert!(cache.anim_saves.iter().any(|e| e.anim_ref == own_ref));
+
+    let found_names: Vec<&str> = cache
+        .compatible_place_anims
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(found_names, vec!["att5", "att6_curve", "HeadNod"]);
+    assert_eq!(cache.compatible_place_anims[0].anim_ref, r15_att5);
+    assert_eq!(cache.compatible_place_anims[0].location, "ReplicatedStorage.Animations");
+    assert!(!cache.compatible_place_anims[0].is_curve);
+    assert_eq!(cache.compatible_place_anims[1].anim_ref, r15_curve);
+    assert!(cache.compatible_place_anims[1].is_curve);
+    assert_eq!(cache.compatible_place_anims[2].anim_ref, head_nod);
+}
+
+#[test]
+fn clip_selector_dropdown_opens_renders_and_closes_on_click_outside() {
+    let (_doc, _rig, mut state) = make_populated_state();
+    let ctx = egui::Context::default();
+
+    // Populate rig saves (named + Automatic Save) and a compatible place clip.
+    let ref_att5 = Ref::new();
+    let ref_auto = Ref::new();
+    let ref_place = Ref::new();
+    state.rig_cache.anim_saves = vec![
+        crate::anim_editor::state::RigAnimSaveEntry {
+            anim_ref: ref_att5,
+            name: "att5".to_string(),
+            is_legacy_anim_saves: false,
+            timestamp_tag: Some(200),
+        },
+        crate::anim_editor::state::RigAnimSaveEntry {
+            anim_ref: ref_auto,
+            name: AUTOMATIC_SAVE_NAME.to_string(),
+            is_legacy_anim_saves: false,
+            timestamp_tag: Some(100),
+        },
+    ];
+    state.rig_cache.compatible_place_anims = vec![crate::anim_editor::state::PlaceAnimEntry {
+        anim_ref: ref_place,
+        name: "PlaceSlash".to_string(),
+        location: "ReplicatedStorage.Combat".to_string(),
+        is_curve: false,
+    }];
+    state.active_clip_ref = Some(ref_att5);
+
+    // Open selector popup and verify it stays open on idle frame with filter active.
+    state.menus.show_clip_selector = true;
+    state.menus.clip_selector_filter = "att".to_string();
+    let (_, shapes) = run_panel_frame(&ctx, default_raw_input(), &mut state, false, 1.0 / 60.0);
+    assert!(shapes > 0);
+    assert!(
+        state.menus.show_clip_selector,
+        "Clip selector dropdown should remain open on idle frame"
+    );
+
+    // Click far outside the popup and verify it closes and resets filter.
+    let mut click_down = default_raw_input();
+    click_down.events.push(Event::PointerMoved(Pos2::new(1100.0, 350.0)));
+    click_down.events.push(Event::PointerButton {
+        pos: Pos2::new(1100.0, 350.0),
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = run_panel_frame(&ctx, click_down, &mut state, false, 1.0 / 60.0);
+
+    let mut click_up = default_raw_input();
+    click_up.events.push(Event::PointerMoved(Pos2::new(1100.0, 350.0)));
+    click_up.events.push(Event::PointerButton {
+        pos: Pos2::new(1100.0, 350.0),
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = run_panel_frame(&ctx, click_up, &mut state, false, 1.0 / 60.0);
+    assert!(
+        !state.menus.show_clip_selector,
+        "Clip selector dropdown must close on click outside"
+    );
+    assert!(
+        state.menus.clip_selector_filter.is_empty(),
+        "Clip selector filter should reset when closed"
+    );
+}
+
+#[test]
+fn curve_editor_context_menu_stays_closed_until_right_click() {
+    let (_doc, _rig, mut state) = make_populated_state();
+    ops::promote_to_curves(&mut state);
+    state.editor_mode = EditorMode::Curves;
+    let ctx = egui::Context::default();
+
+    // Idle frame in Curve Editor: context menu must NOT open spontaneously.
+    let mut out = ctx.run_ui(default_raw_input(), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let _ = show_animation_editor_panel(ui, &mut state, false, 1.0 / 60.0);
+        });
+    });
+    out.textures_delta.clear();
+    assert!(
+        !egui::Popup::is_any_open(&ctx),
+        "Curve Editor context menu must not be open without a right-click"
+    );
+    let has_ctx_menu_layer = out.shapes.iter().any(|cs| {
+        matches!(&cs.shape, egui::epaint::Shape::Text(t) if t.galley.text().contains("Delete Selected"))
+    });
+    assert!(
+        !has_ctx_menu_layer,
+        "Curve Editor context menu must not render on an idle frame"
+    );
+
+    // Right-click inside the Curve Editor canvas -> context menu opens.
+    let rc_pos = Pos2::new(700.0, 200.0);
+    let mut rc_down = default_raw_input();
+    rc_down.events.push(Event::PointerMoved(rc_pos));
+    rc_down.events.push(Event::PointerButton {
+        pos: rc_pos,
+        button: PointerButton::Secondary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = run_panel_frame(&ctx, rc_down, &mut state, false, 1.0 / 60.0);
+
+    let mut rc_up = default_raw_input();
+    rc_up.events.push(Event::PointerMoved(rc_pos));
+    rc_up.events.push(Event::PointerButton {
+        pos: rc_pos,
+        button: PointerButton::Secondary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = run_panel_frame(&ctx, rc_up, &mut state, false, 1.0 / 60.0);
+    assert!(
+        egui::Popup::is_any_open(&ctx),
+        "Right-clicking the Curve Editor canvas must open its context menu"
+    );
+
+    // Left-click far outside the menu -> context menu closes cleanly.
+    let outside = Pos2::new(50.0, 350.0);
+    let mut out_down = default_raw_input();
+    out_down.events.push(Event::PointerMoved(outside));
+    out_down.events.push(Event::PointerButton {
+        pos: outside,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = run_panel_frame(&ctx, out_down, &mut state, false, 1.0 / 60.0);
+
+    let mut out_up = default_raw_input();
+    out_up.events.push(Event::PointerMoved(outside));
+    out_up.events.push(Event::PointerButton {
+        pos: outside,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = run_panel_frame(&ctx, out_up, &mut state, false, 1.0 / 60.0);
+    assert!(
+        !egui::Popup::is_any_open(&ctx),
+        "Clicking outside must close the Curve Editor context menu"
+    );
+}
+
+#[test]
+fn dynamic_horizontal_zoom_is_multiplicative_cursor_anchored_and_reaches_subframe_detail() {
+    use crate::anim_editor::ui_timeline::{
+        apply_horizontal_wheel_zoom, compute_ruler_ticks, TimelineMetrics,
+    };
+
+    let (_doc, _rig, mut state) = make_populated_state();
+    // 10-second animation (24,000 ticks)
+    if let Some(anim) = state.animation_data.as_mut() {
+        anim.metadata.end_tick = 24_000;
+    }
+    state.playback.editing_length = 24_000;
+    state.curve_editor.view.horizontal_zoom = 0.0;
+    state.curve_editor.view.horizontal_scroll = 0.0;
+
+    let rect = egui::Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(800.0, 22.0));
+    let rel_x = 0.35_f32;
+
+    let m0 = TimelineMetrics::from_state(rect, &state);
+    let span0 = (m0.end_tick - m0.start_tick) as f64;
+    let anchor_tick0 = m0.start_tick as f64 + (rel_x as f64) * span0;
+
+    // Step 1: zoom in 1 wheel notch (+50px)
+    apply_horizontal_wheel_zoom(&mut state, 50.0, rel_x);
+    let m1 = TimelineMetrics::from_state(rect, &state);
+    let span1 = (m1.end_tick - m1.start_tick) as f64;
+    let anchor_tick1 = m1.start_tick as f64 + (rel_x as f64) * span1;
+    let ratio1 = span1 / span0;
+
+    // Step 2: zoom in a second wheel notch (+50px) -> must shrink by same multiplicative ratio
+    apply_horizontal_wheel_zoom(&mut state, 50.0, rel_x);
+    let m2 = TimelineMetrics::from_state(rect, &state);
+    let span2 = (m2.end_tick - m2.start_tick) as f64;
+    let anchor_tick2 = m2.start_tick as f64 + (rel_x as f64) * span2;
+    let ratio2 = span2 / span1;
+
+    assert!(
+        (ratio1 - ratio2).abs() < 0.02,
+        "zoom must be multiplicative (ratio1={ratio1:.4}, ratio2={ratio2:.4})"
+    );
+    assert!(
+        (anchor_tick1 - anchor_tick0).abs() <= 2.0 && (anchor_tick2 - anchor_tick0).abs() <= 2.0,
+        "cursor anchor tick must stay locked under rel_x ({anchor_tick0} -> {anchor_tick1} -> {anchor_tick2})"
+    );
+
+    // Step 3: zooming in deeply reaches sub-frame precision (< 1 frame = 80 ticks at 30fps)
+    for _ in 0..40 {
+        apply_horizontal_wheel_zoom(&mut state, 50.0, rel_x);
+    }
+    let m_deep = TimelineMetrics::from_state(rect, &state);
+    let deep_span = m_deep.end_tick - m_deep.start_tick;
+    assert!(
+        deep_span <= 40,
+        "deep zoom should reach sub-frame precision, got {deep_span} ticks"
+    );
+
+    // Sub-frame ruler ticks must subdivide finely at deep zoom instead of stalling at 1 frame.
+    let ticks = compute_ruler_ticks(&m_deep, 30, crate::anim_editor::state::TimelineUnit::Seconds);
+    assert!(
+        ticks.len() >= 10,
+        "deep zoom should produce fine sub-frame ruler ticks, got {}",
+        ticks.len()
+    );
+}

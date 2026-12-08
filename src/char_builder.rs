@@ -1685,7 +1685,7 @@ mod web_characters {
             }
         };
 
-        for (_idx, id, name, kind, bytes_res, head_mp) in fetched {
+        for (idx, id, name, kind, bytes_res, head_mp) in fetched {
             let bytes = match bytes_res {
                 Ok(b) => b,
                 Err(e) => {
@@ -1750,6 +1750,8 @@ mod web_characters {
                     collect_dom_assets(&dom, &mut prefetch_ids);
                     look.accessories.push(bytes);
                     look.accessory_ids.push((kind, id));
+                    look.accessory_meta
+                        .push(info.assets.get(idx).map(|a| a.meta.clone()).unwrap_or_default());
                 }
             }
         }

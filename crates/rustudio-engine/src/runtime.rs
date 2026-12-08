@@ -8639,7 +8639,17 @@ impl Runtime {
         g.set("__rs_call_action", Value::Nil)?;
         g.set("__rs_get_script_owner", Value::Nil)?;
         // UserGameSettings' values, for its property hooks (domains/services).
-        lua.set_named_registry_value("rs_user_game_settings", g.get::<Table>("__rs_user_game_settings")?)?;
+        let ugs_tbl: Table = g.get("__rs_user_game_settings")?;
+        if rustudio_core::rustudio_settings::classic_thumbstick() {
+            if let Ok(enums) = g.get::<Table>("Enum") {
+                if let Ok(tmm) = enums.get::<Table>("TouchMovementMode") {
+                    if let Ok(thumb) = tmm.get::<Value>("Thumbstick") {
+                        let _ = ugs_tbl.set("TouchMovementMode", thumb);
+                    }
+                }
+            }
+        }
+        lua.set_named_registry_value("rs_user_game_settings", ugs_tbl)?;
         editable::install(lua)?;
         domains::install(lua)?;
         crate::dtmeta::install_all(lua)?;
@@ -9068,6 +9078,48 @@ impl Runtime {
             },
         };
         m.and_then(|r| inst_value(lua, r).ok()).unwrap_or(Value::Nil)
+    }
+
+    /// Creates a fresh per-equip `PlayerMouse` for `Tool.Equipped(mouse)`,
+    /// disconnecting any previous equipped tool's mouse first.
+    pub fn begin_tool_mouse(&self) -> Value {
+        self.end_tool_mouse();
+        let lua = &self.lua;
+        let m = match ext::create_any(lua, "PlayerMouse") {
+            Ok(m) => {
+                if let Ok(mut w) = world(lua) {
+                    w.input.tool_mouse = Some(m);
+                }
+                Some(m)
+            }
+            Err(_) => None,
+        };
+        m.and_then(|r| inst_value(lua, r).ok()).unwrap_or(Value::Nil)
+    }
+
+    /// Disconnects and clears the active `Tool.Equipped` mouse so handlers
+    /// bound to it (e.g. classic Gears' `mouse.Button1Down`) stop firing once
+    /// the tool is unequipped or dropped.
+    pub fn end_tool_mouse(&self) {
+        let lua = &self.lua;
+        let prev = world(lua).ok().and_then(|mut w| w.input.tool_mouse.take());
+        let Some(m) = prev else { return };
+        if let Ok(mut s) = signals(lua) {
+            if let Some(names) = s.conn_names.remove(&m) {
+                for name in names {
+                    let key = (m, name);
+                    if let Some(v) = s.conns.remove(&key) {
+                        for conn in v {
+                            s.forget_connection(&key, conn.owner);
+                        }
+                    }
+                }
+            }
+            s.waiters.retain(|k, _| k.0 != m);
+        }
+        if let Ok(mut w) = world(lua) {
+            w.listening.remove(&m);
+        }
     }
 
     /// Re-anchors pending timers' wall-clock timestamps to now so synchronous
@@ -13999,6 +14051,7 @@ mod weld_offset_tests {
                 ("ShoulderAccessory".into(), 2003),
                 ("BackAccessory".into(), 2004),
             ],
+            accessory_meta: Vec::new(),
             accessories: Vec::new(),
             body_parts: Vec::new(),
             head: Vec::new(),
@@ -15054,5 +15107,54 @@ mod weld_offset_tests {
         assert!(w.output.iter().all(|(l, _)| *l != Level::Error), "{:?}", w.output);
         assert_eq!(line(&w.output, "HUM"), "1 2 35 0 0", "{:?}", w.output);
         assert_eq!(w.died, vec![hum]);
+    }
+
+    #[test]
+    fn inspect_player_from_user_id_with_ctx_fires_request_or_falls_back() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let sss = d.dom.insert(root, InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService"));
+        let script = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("Test").with_property(
+                "Source",
+                r#"
+                local GuiService = game:GetService("GuiService")
+                local got_id, got_ctx, got_close = 0, "", 0
+                local c1 = GuiService.InspectPlayerFromUserIdWithCtxRequest:Connect(function(uid, ctx)
+                    got_id = uid
+                    got_ctx = ctx
+                end)
+                local c2 = GuiService.CloseInspectMenuRequest:Connect(function()
+                    got_close += 1
+                end)
+                GuiService:InspectPlayerFromUserIdWithCtx(12345, "playerList")
+                GuiService:CloseInspectMenu()
+                task.wait()
+                print("REQ", got_id, got_ctx, got_close)
+                c1:Disconnect()
+                c2:Disconnect()
+
+                -- Without a CoreScript listener, InspectPlayerFromUserIdWithCtx opens the built-in fallback.
+                GuiService:InspectPlayerFromUserIdWithCtx(12345, "playerList")
+                local open_after = GuiService.MenuIsOpen
+                GuiService:CloseInspectMenu()
+                local closed_after = GuiService.MenuIsOpen
+                print("FALLBACK", open_after, closed_after)
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script_as(script, security::CORE);
+        for _ in 0..4 {
+            rt.step(1.0 / 60.0);
+        }
+        let w = rt.leave();
+        assert!(w.output.iter().all(|(l, _)| *l != Level::Error), "{:?}", w.output);
+        assert_eq!(line(&w.output, "REQ"), "12345 playerList 1", "{:?}", w.output);
+        assert_eq!(line(&w.output, "FALLBACK"), "true false", "{:?}", w.output);
     }
 }

@@ -423,6 +423,36 @@ local function attach(char, acc, a)
 	if handle and handle:IsA("BasePart") then
 		handle.Anchored = false
 		handle.CanCollide = false
+		if a and not a.IsLayered and typeof(a.Scale) == "Vector3" then
+			local sx = math.clamp(a.Scale.X, 0.1, 4.0)
+			local sy = math.clamp(a.Scale.Y, 0.1, 4.0)
+			local sz = math.clamp(a.Scale.Z, 0.1, 4.0)
+			if math.abs(sx - 1) > 1e-4 or math.abs(sy - 1) > 1e-4 or math.abs(sz - 1) > 1e-4 then
+				local f = Vector3.new(sx, sy, sz)
+				if not handle:FindFirstChild("OriginalSize") then
+					local orig = Instance.new("Vector3Value")
+					orig.Name = "OriginalSize"
+					orig.Value = handle.Size
+					orig.Parent = handle
+				end
+				handle.Size = handle.Size * f
+				for _, child in handle:GetChildren() do
+					if child:IsA("Attachment") then
+						if not child:FindFirstChild("OriginalPosition") then
+							local op = Instance.new("Vector3Value")
+							op.Name = "OriginalPosition"
+							op.Value = child.CFrame.Position
+							op.Parent = child
+						end
+						local p = child.CFrame.Position * f
+						child.CFrame = CFrame.new(p) * (child.CFrame - child.CFrame.Position)
+					elseif child:IsA("DataModelMesh") then
+						child.Scale = child.Scale * f
+						child.Offset = child.Offset * f
+					end
+				end
+			end
+		end
 		for _, att in handle:GetChildren() do
 			if att:IsA("Attachment") then
 				for _, part in char:GetChildren() do

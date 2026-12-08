@@ -315,7 +315,10 @@ pub fn asset_ref(content: &str) -> Option<AssetRef> {
 }
 
 fn strip_rbxasset_prefix(s: &str) -> Option<&str> {
-    if s.len() >= 11 && s[..11].eq_ignore_ascii_case("rbxasset://") {
+    if s.as_bytes()
+        .get(..11)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"rbxasset://"))
+    {
         Some(&s[11..])
     } else {
         None
@@ -1764,6 +1767,66 @@ impl AssetDownloads {
 const MAX_BATCH_RESOLVE: usize = 100;
 #[cfg(not(target_arch = "wasm32"))]
 const BATCH_COALESCE_WINDOW: Duration = Duration::from_millis(8);
+
+/// How long batch resolution stays off after the batch endpoint answers 429.
+/// Asset delivery's `POST /v2/assets/batch` can refuse a caller outright
+/// (`x-ratelimit-limit: 0`, measured 2026-12-07 for anonymous requests, and
+/// a signed-in session got only 429s for 30+ minutes): asking again every
+/// few seconds only keeps every download paused, while the single-asset
+/// endpoints still answer.
+#[cfg(not(target_arch = "wasm32"))]
+const BATCH_COOLDOWN: Duration = Duration::from_secs(600);
+
+/// Whether batch resolution is worth trying: closed for [`BATCH_COOLDOWN`]
+/// after the endpoint rate-limits, so downloads go one by one meanwhile.
+#[cfg(not(target_arch = "wasm32"))]
+struct BatchGate(Mutex<Option<Instant>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BatchGate {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn open(&self) -> bool {
+        let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.is_none_or(|until| Instant::now() >= until)
+    }
+
+    fn close(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + BATCH_COOLDOWN);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static AUTH_BATCH_GATE: BatchGate = BatchGate::new();
+#[cfg(not(target_arch = "wasm32"))]
+static PUBLIC_BATCH_GATE: BatchGate = BatchGate::new();
+
+/// Resolves `a` through `batcher` while `gate` is open. `Ok(Some)` is a CDN
+/// location; `Ok(None)` means fall back to single-asset delivery (batching
+/// rate-limited, a server error, or an unexpected answer); a refusal
+/// (private, deleted, moderated) is final.
+#[cfg(not(target_arch = "wasm32"))]
+fn batch_location(
+    gate: &BatchGate,
+    batcher: &LocationBatcher,
+    a: AssetRef,
+    fetch_batch: impl FnMut(&[(u64, Option<u64>)]) -> Result<Vec<Result<String, AssetDownloadError>>, AssetDownloadError>,
+) -> Result<Option<String>, AssetDownloadError> {
+    if !gate.open() {
+        return Ok(None);
+    }
+    match batcher.resolve(a, fetch_batch) {
+        Ok(loc) => Ok(Some(loc)),
+        Err(e @ AssetDownloadError::Refused(_)) => Err(e),
+        Err(AssetDownloadError::Transient { status: 429, .. }) => {
+            gate.close();
+            Ok(None)
+        }
+        Err(_) => Ok(None),
+    }
+}
 #[cfg(not(target_arch = "wasm32"))]
 const LOCATION_CACHE_TTL: Duration = Duration::from_secs(300);
 #[cfg(not(target_arch = "wasm32"))]
@@ -1835,66 +1898,6 @@ static RESOLVED_LOCATIONS: LazyLock<LocationCache> = LazyLock::new(LocationCache
 #[cfg(not(target_arch = "wasm32"))]
 fn current_place_context() -> u64 {
     rustudio_account::session::PLACE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// How long batch resolution stays off after the batch endpoint answers 429.
-/// Asset delivery's `POST /v2/assets/batch` can refuse a caller outright
-/// (`x-ratelimit-limit: 0`, measured 2026-12-07 for anonymous requests, and
-/// a signed-in session got only 429s for 30+ minutes): asking again every
-/// few seconds only keeps every download paused, while the single-asset
-/// endpoints still answer.
-#[cfg(not(target_arch = "wasm32"))]
-const BATCH_COOLDOWN: Duration = Duration::from_secs(600);
-
-/// Whether batch resolution is worth trying: closed for [`BATCH_COOLDOWN`]
-/// after the endpoint rate-limits, so downloads go one by one meanwhile.
-#[cfg(not(target_arch = "wasm32"))]
-struct BatchGate(Mutex<Option<Instant>>);
-
-#[cfg(not(target_arch = "wasm32"))]
-impl BatchGate {
-    const fn new() -> Self {
-        Self(Mutex::new(None))
-    }
-
-    fn open(&self) -> bool {
-        let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        g.is_none_or(|until| Instant::now() >= until)
-    }
-
-    fn close(&self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + BATCH_COOLDOWN);
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-static AUTH_BATCH_GATE: BatchGate = BatchGate::new();
-#[cfg(not(target_arch = "wasm32"))]
-static PUBLIC_BATCH_GATE: BatchGate = BatchGate::new();
-
-/// Resolves `a` through `batcher` while `gate` is open. `Ok(Some)` is a CDN
-/// location; `Ok(None)` means fall back to single-asset delivery (batching
-/// rate-limited, a server error, or an unexpected answer); a refusal
-/// (private, deleted, moderated) is final.
-#[cfg(not(target_arch = "wasm32"))]
-fn batch_location(
-    gate: &BatchGate,
-    batcher: &LocationBatcher,
-    a: AssetRef,
-    fetch_batch: impl FnMut(&[(u64, Option<u64>)]) -> Result<Vec<Result<String, AssetDownloadError>>, AssetDownloadError>,
-) -> Result<Option<String>, AssetDownloadError> {
-    if !gate.open() {
-        return Ok(None);
-    }
-    match batcher.resolve(a, fetch_batch) {
-        Ok(loc) => Ok(Some(loc)),
-        Err(e @ AssetDownloadError::Refused(_)) => Err(e),
-        Err(AssetDownloadError::Transient { status: 429, .. }) => {
-            gate.close();
-            Ok(None)
-        }
-        Err(_) => Ok(None),
-    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2259,12 +2262,14 @@ pub fn prescan_document_assets(doc: &crate::doc::Document) {
                             .and_then(|g| g.as_ref().map(|cl| cl.session.downloader()))
                     });
                     let authed = downloader.is_some();
+                    let gate = if authed { &AUTH_BATCH_GATE } else { &PUBLIC_BATCH_GATE };
                     let place_ctx = if authed { current_place_context() } else { 0 };
                     let mut resolved_ok = 0usize;
                     let mut batches = 0usize;
                     for chunk in assets.chunks(MAX_BATCH_RESOLVE) {
                         if PRESCAN_GEN.load(std::sync::atomic::Ordering::Acquire) != gen
                             || offline()
+                            || !gate.open()
                         {
                             break;
                         }
@@ -2286,10 +2291,10 @@ pub fn prescan_document_assets(doc: &crate::doc::Document) {
                         }
                         let keys: Vec<(u64, Option<u64>)> =
                             pending.iter().map(|a| (a.id, a.version)).collect();
-                        let res = ASSET_DOWNLOADS.retry_typed(|| match &downloader {
+                        let res = match &downloader {
                             Some(d) => d.resolve_asset_batch(&keys),
                             None => public_asset_batch(&keys),
-                        });
+                        };
                         batches += 1;
                         match res {
                             Ok(list) => {
@@ -2306,6 +2311,10 @@ pub fn prescan_document_assets(doc: &crate::doc::Document) {
                                         resolved_ok += 1;
                                     }
                                 }
+                            }
+                            Err(AssetDownloadError::Transient { status: 429, .. }) => {
+                                gate.close();
+                                break;
                             }
                             Err(_) => {
                                 // Stop pre-scanning on persistent transient error; on-demand
@@ -2712,8 +2721,79 @@ enum ThumbAnswer {
     Failed(String),
 }
 
+/// Whether `uri` is a thumbnail URI (`rbxthumb://...` or a legacy
+/// `https://www.roblox.com/*-thumbnail/image?...` / `Thumbs/*.ashx?...` URL
+/// used by older Roblox plugins like Load Character Lite).
+fn is_thumb_uri(uri: &str) -> bool {
+    uri.starts_with("rbxthumb://") || parse_legacy_roblox_thumb(uri).is_some()
+}
+
+/// Parses Roblox's legacy web thumbnail URLs (e.g.
+/// `https://www.roblox.com/bust-thumbnail/image?userId=24243319&width=420&height=420&format=png`)
+/// into a `ThumbRequest` for `thumbnails.roblox.com/v1/batch`.
+fn parse_legacy_roblox_thumb(uri: &str) -> Option<ThumbRequest> {
+    let rest = uri
+        .strip_prefix("https://")
+        .or_else(|| uri.strip_prefix("http://"))?;
+    let (authority, path_and_query) = rest.split_once('/')?;
+    if authority.contains('@') {
+        return None;
+    }
+    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    if host != "roblox.com" && host != "www.roblox.com" && host != "web.roblox.com" {
+        return None;
+    }
+    let (raw_path, query) = path_and_query.split_once('?')?;
+    let query = query.split('#').next().unwrap_or(query);
+    let path = raw_path.trim_matches('/').to_ascii_lowercase();
+    let kind = match path.as_str() {
+        "bust-thumbnail/image" => "AvatarBust",
+        "headshot-thumbnail/image" => "AvatarHeadShot",
+        "avatar-thumbnail/image" | "thumbs/avatar.ashx" => "Avatar",
+        "asset-thumbnail/image" | "thumbs/asset.ashx" => "Asset",
+        "outfit-thumbnail/image" => "Outfit",
+        _ => return None,
+    };
+    let mut id: u64 = 0;
+    let mut w: u32 = 150;
+    let mut h: u32 = 150;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else { continue };
+        match k.to_ascii_lowercase().as_str() {
+            "userid" | "assetid" | "useroutfitid" | "id" => {
+                if let Ok(parsed) = v.trim().parse::<u64>() {
+                    id = parsed;
+                }
+            }
+            "width" | "w" | "x" => {
+                if let Ok(parsed) = v.trim().parse::<u32>() {
+                    w = parsed;
+                }
+            }
+            "height" | "h" | "y" => {
+                if let Ok(parsed) = v.trim().parse::<u32>() {
+                    h = parsed;
+                }
+            }
+            _ => {}
+        }
+    }
+    if id == 0 {
+        return None;
+    }
+    Some(ThumbRequest {
+        kind: kind.to_string(),
+        id,
+        w: w.max(1),
+        h: h.max(1),
+    })
+}
+
 impl ThumbRequest {
     fn parse(uri: &str) -> Result<ThumbRequest, String> {
+        if let Some(req) = parse_legacy_roblox_thumb(uri) {
+            return Ok(req);
+        }
         let rest = uri.strip_prefix("rbxthumb://").ok_or("not an rbxthumb uri")?;
         let mut req = ThumbRequest { kind: String::new(), id: 0, w: 150, h: 150 };
         for pair in rest.split('&') {
@@ -3402,7 +3482,7 @@ impl AssetStore {
         if let Some(b) = crate::studio_vfs::read_uri(id) {
             return Fetch::Ready(b);
         }
-        if id.starts_with("rbxthumb://") {
+        if is_thumb_uri(id) {
             return fetch_rbxthumb(id);
         }
         if rbx_cdn_url(id) {
@@ -4111,7 +4191,7 @@ impl TextureCache {
             None => match store.texture_content(id, doc_dir) {
                 Fetch::Pending => return None,
                 Fetch::Unavailable(why) => {
-                    if !id.starts_with("rbxthumb://") {
+                    if !is_thumb_uri(id) {
                         self.messages
                             .push(format!("Texture {id} not loaded ({why})"));
                     }
@@ -4302,7 +4382,7 @@ impl TextureCache {
             None => match store.texture_content(id, doc_dir) {
                 Fetch::Pending => return None,
                 Fetch::Unavailable(why) => {
-                    if !id.starts_with("rbxthumb://") {
+                    if !is_thumb_uri(id) {
                         self.messages.push(format!("Texture {id} not loaded ({why})"));
                     }
                     self.reasons.insert(id.to_string(), format!("not fetched: {why}"));
@@ -5956,6 +6036,27 @@ mod tests {
         assert_eq!(ThumbRequest::parse("rbxthumb://type=AvatarHeadShot&id=1&w=100&h=100").unwrap().fallback_size(), "100x100");
         assert!(ThumbRequest::parse("rbxthumb://type=Asset&w=150&h=150").is_err());
         assert!(ThumbRequest::parse("rbxthumb://id=5").is_err());
+
+        // Legacy Roblox web thumbnail URLs (e.g. AlreadyPro Load Character Lite).
+        let bust = ThumbRequest::parse(
+            "https://www.roblox.com/bust-thumbnail/image?userId=24243319&width=420&height=420&format=png",
+        )
+        .unwrap();
+        assert_eq!(bust, ThumbRequest { kind: "AvatarBust".into(), id: 24243319, w: 420, h: 420 });
+        assert!(is_thumb_uri(
+            "https://www.roblox.com/bust-thumbnail/image?userId=24243319&width=420&height=420&format=png"
+        ));
+        let head = ThumbRequest::parse(
+            "https://roblox.com/headshot-thumbnail/image?userId=1&width=150&height=150&format=png",
+        )
+        .unwrap();
+        assert_eq!(head.kind, "AvatarHeadShot");
+        let ashx = ThumbRequest::parse(
+            "http://www.roblox.com/Thumbs/Avatar.ashx?x=180&y=180&Format=Png&userId=156",
+        )
+        .unwrap();
+        assert_eq!(ashx, ThumbRequest { kind: "Avatar".into(), id: 156, w: 180, h: 180 });
+        assert!(!is_thumb_uri("https://evilroblox.com/bust-thumbnail/image?userId=1&width=420&height=420"));
     }
 
     #[test]

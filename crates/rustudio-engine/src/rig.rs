@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use glam::{Mat3, Vec3};
-use rbx_dom_weak::types::{CFrame, Color3uint8, Enum, Ref, Variant, Vector3};
+use rbx_dom_weak::types::{CFrame, Color3, Color3uint8, Enum, Ref, Variant, Vector3};
 use rbx_dom_weak::{ustr, InstanceBuilder};
 
 use rustudio_core::body::{joint_frames, limb_of, Limb};
@@ -639,40 +639,15 @@ pub fn build_default(
     let humanoid = humanoid
         .with_property("HipHeight", hip_height)
         .with_property("RigType", Enum::from_u32(rig_type));
+    let bc = |c: [u8; 3]| Color3::new(c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
     let body_colors = InstanceBuilder::new("BodyColors")
         .with_name("Body Colors")
-        .with_property(
-            "HeadColor3",
-            Color3uint8::new(colors.head[0], colors.head[1], colors.head[2]),
-        )
-        .with_property(
-            "TorsoColor3",
-            Color3uint8::new(colors.torso[0], colors.torso[1], colors.torso[2]),
-        )
-        .with_property(
-            "LeftArmColor3",
-            Color3uint8::new(colors.left_arm[0], colors.left_arm[1], colors.left_arm[2]),
-        )
-        .with_property(
-            "RightArmColor3",
-            Color3uint8::new(
-                colors.right_arm[0],
-                colors.right_arm[1],
-                colors.right_arm[2],
-            ),
-        )
-        .with_property(
-            "LeftLegColor3",
-            Color3uint8::new(colors.left_leg[0], colors.left_leg[1], colors.left_leg[2]),
-        )
-        .with_property(
-            "RightLegColor3",
-            Color3uint8::new(
-                colors.right_leg[0],
-                colors.right_leg[1],
-                colors.right_leg[2],
-            ),
-        );
+        .with_property("HeadColor3", bc(colors.head))
+        .with_property("TorsoColor3", bc(colors.torso))
+        .with_property("LeftArmColor3", bc(colors.left_arm))
+        .with_property("RightArmColor3", bc(colors.right_arm))
+        .with_property("LeftLegColor3", bc(colors.left_leg))
+        .with_property("RightLegColor3", bc(colors.right_leg));
     let mut model = InstanceBuilder::new("Model")
         .with_name(name)
         .with_property("PrimaryPart", Variant::Ref(refs["HumanoidRootPart"]))
@@ -991,7 +966,7 @@ fn studio_character(
             set(dom, p, "Color", Color3uint8::new(c[0], c[1], c[2]));
         }
     }
-    let bc = |c: [u8; 3]| Color3uint8::new(c[0], c[1], c[2]);
+    let bc = |c: [u8; 3]| Color3::new(c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
     dom.insert(
         m,
         InstanceBuilder::new("BodyColors")

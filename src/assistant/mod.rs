@@ -3161,7 +3161,8 @@ fn summarize_tool_content(content: &[J]) -> String {
     }
     let joined = parts.join("\n");
     if joined.len() > 2400 {
-        format!("{}… ({} chars)", &joined[..2400], joined.len())
+        let end = joined.floor_char_boundary(2400);
+        format!("{}… ({} chars)", &joined[..end], joined.len())
     } else {
         joined
     }

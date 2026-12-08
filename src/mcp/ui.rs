@@ -14,9 +14,9 @@ use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, V
 use rustudio_engine::theme;
 
 use super::clip_text;
-use super::settings::{Confirm, Group};
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg(not(target_arch = "wasm32"))]
 use super::settings::DEFAULT_PORT;
+use super::settings::{Confirm, Group};
 use crate::app::Editor;
 
 const SIDEBAR_WIDTH: f32 = 192.0;
@@ -150,19 +150,34 @@ impl Editor {
                 let n = self.mcp.confirm.len();
                 return (theme::warn(), "Waiting for OK", format!("{n} call(s) waiting for your OK"));
             }
+            let local_port = self.mcp.port();
             let Some(web) = &self.mcp.web else {
+                if let Some(p) = local_port {
+                    return (STUDIO_GREEN, "Listening", format!("Listening on 127.0.0.1:{p}"));
+                }
                 return (theme::text_dim(), "Off", "Server is turned off".into());
             };
+            let local_suffix = local_port.map(|p| format!(" · 127.0.0.1:{p}")).unwrap_or_default();
             match web.state() {
-                super::web_transport::WebState::Connecting => (theme::warn(), "Connecting", "Connecting to MCP relay…".into()),
+                super::web_transport::WebState::Connecting => {
+                    if let Some(p) = local_port {
+                        (STUDIO_GREEN, "Listening", format!("127.0.0.1:{p} · connecting to relay…"))
+                    } else {
+                        (theme::warn(), "Connecting", "Connecting to MCP relay…".into())
+                    }
+                }
                 super::web_transport::WebState::Reconnecting { attempt, reason } => {
-                    (theme::warn(), "Reconnecting", format!("Reconnecting (#{attempt}): {reason}"))
+                    if let Some(p) = local_port {
+                        (STUDIO_GREEN, "Listening", format!("127.0.0.1:{p} · relay reconnecting (#{attempt})"))
+                    } else {
+                        (theme::warn(), "Reconnecting", format!("Reconnecting (#{attempt}): {reason}"))
+                    }
                 }
                 super::web_transport::WebState::Error(e) => (theme::error(), "Relay Error", format!("Relay error: {e}")),
                 super::web_transport::WebState::Connected => {
                     let clients = self.mcp.clients();
                     if clients.is_empty() {
-                        (STUDIO_GREEN, "Connected", "Connected to relay · no clients yet".into())
+                        (STUDIO_GREEN, "Connected", format!("Connected to relay{local_suffix} · no clients yet"))
                     } else {
                         let names: Vec<String> = clients.iter().map(|c| c.name.clone()).collect();
                         (STUDIO_BLUE, "Active", format!("{} client(s): {}", clients.len(), names.join(", ")))
@@ -670,16 +685,19 @@ impl Editor {
         section_heading(ui, "Transport");
         ui.add_space(8.0);
         setting_row(ui, narrow, "Protocol", |ui| {
-            #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+            #[cfg(target_arch = "wasm32")]
             ui.label(RichText::new("Streamable HTTP (WebSocket relay + OAuth 2.1)").size(12.5).color(theme::text()));
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            ui.label(RichText::new("Streamable HTTP (Local 127.0.0.1 + Cloud Relay)").size(12.5).color(theme::text()));
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             ui.label(RichText::new("Streamable HTTP (127.0.0.1)").size(12.5).color(theme::text()));
         });
         ui.add_space(8.0);
 
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(target_arch = "wasm32"))]
         {
-            setting_row(ui, narrow, "Port", |ui| {
+            let port_label = if cfg!(any(target_os = "ios", target_os = "android")) { "Local Port" } else { "Port" };
+            setting_row(ui, narrow, port_label, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let mut port = self.mcp.settings.port;
                     if ui.add(egui::DragValue::new(&mut port).range(1024..=65535)).changed() {
@@ -701,6 +719,8 @@ impl Editor {
                     }
                 });
             });
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            ui.add_space(8.0);
         }
 
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -891,7 +911,25 @@ impl Editor {
         let token = self.mcp.settings.require_token.then_some(self.mcp.settings.token.as_str());
         let sn = snippets(&url, token);
 
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let local_url = self.mcp.local_url();
+            let local_sn = snippets(&local_url, token);
+            snippet_card(ui, "Local Streamable HTTP Endpoint (Termux / On-Device / adb forward)", &local_url, 1);
+            ui.add_space(10.0);
+            snippet_card(ui, "Local Streamable HTTP JSON", &local_sn.json_http, 7);
+            ui.add_space(10.0);
+            snippet_card(ui, "Remote Relay Endpoint URL", &url, 1);
+            ui.add_space(10.0);
+            snippet_card(ui, "Remote Streamable HTTP JSON", &sn.json_http, 7);
+            if let Some(t) = token {
+                ui.add_space(10.0);
+                let hdr = format!("Authorization: Bearer {t}");
+                snippet_card(ui, "Authorization Header", &hdr, 1);
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
         {
             snippet_card(ui, "MCP Endpoint URL", &url, 1);
             ui.add_space(10.0);
@@ -1243,12 +1281,16 @@ fn snippet_card(ui: &mut egui::Ui, title: &str, text: &str, rows: usize) {
                 .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(text).monospace().size(11.5).color(theme::text()),
-                        )
-                        .wrap(),
-                    );
+                    egui::ScrollArea::horizontal()
+                        .id_salt(("mcp_snippet_hscroll", title))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(text).monospace().size(11.5).color(theme::text()),
+                                )
+                                .extend(),
+                            );
+                        });
                 });
         } else {
             let mut t = text.to_string();

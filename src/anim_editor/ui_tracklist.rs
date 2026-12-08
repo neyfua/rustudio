@@ -10,7 +10,7 @@ use egui::{
 use crate::anim_editor::constants::{
     ARROW_SIZE, EULER_ANGLES_ORDER, INDENT_PADDING, NUMBERBOX_DRAG_MULTIPLIER,
     NUMBERBOX_FACS_DRAG_MULTIPLIER, NUMBERBOX_WIDTH, NUMBER_FACS_PRECISION, NUMBER_PRECISION,
-    PROP_POSITION, PROP_ROTATION, PROP_X, PROP_Y, PROP_Z, SUMMARY_TRACK_HEIGHT, TIMELINE_HEIGHT,
+    PROP_POSITION, PROP_ROTATION, PROP_X, PROP_Y, PROP_Z, SUMMARY_TRACK_HEIGHT,
     TRACKLIST_BUTTON_SIZE, TRACKLIST_RIGHT_PADDING,
 };
 use crate::anim_editor::model::{KeyframeValue, RotationOrder, Track, TrackPath, TrackType};
@@ -99,20 +99,32 @@ fn push_entry_rows(
 }
 
 /// Renders the complete left-hand TrackList panel.
+///
+/// When `show_mode_bar` is `true` (narrow panels), the `header_height` row
+/// renders the mode/tool pills directly; otherwise (wide panels where the pills
+/// live in the top toolbar strip), it renders a compact `Joints (N)` header
+/// aligned 1:1 with the timeline ruler.
 pub fn show_track_list(
     ui: &mut egui::Ui,
     state: &mut EditorState,
     theme: &AceTheme,
     row_height: f32,
+    header_height: f32,
+    show_mode_bar: bool,
 ) -> TrackListAction {
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut action = TrackListAction::None;
     let width = ui.available_width().max(96.0);
 
-    // 1. Header toolbar row (TIMELINE_HEIGHT)
-    let hdr_action = draw_header_toolbar(ui, width, state, theme);
-    if hdr_action != TrackListAction::None {
-        action = hdr_action;
+    // 1. Header row (aligned with timeline ruler)
+    if show_mode_bar {
+        let hdr_action =
+            show_mode_toolbar(ui, width, header_height, theme.track_title_bg, state, theme);
+        if hdr_action != TrackListAction::None {
+            action = hdr_action;
+        }
+    } else {
+        draw_joints_header_row(ui, width, header_height, state, theme);
     }
 
     // 2. AnimationEventsTrack header row (when show_events && animation_data)
@@ -139,10 +151,8 @@ pub fn show_track_list(
     state.top_track_index = state.top_track_index.clamp(1, max_top);
     if list_resp.hovered() {
         let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll_y.abs() > 0.5 && !ui.input(|i| i.modifiers.ctrl || i.modifiers.command) {
-            let step = if scroll_y > 0.0 { -1isize } else { 1isize };
-            let cur = state.top_track_index.max(1) as isize;
-            state.top_track_index = (cur + step).clamp(1, max_top as isize) as usize;
+        if scroll_y != 0.0 && !ui.input(|i| i.modifiers.ctrl || i.modifiers.command) {
+            state.apply_vertical_scroll(scroll_y, row_height, max_top);
         }
     }
 
@@ -205,16 +215,50 @@ pub fn show_track_list(
     action
 }
 
-fn draw_header_toolbar(
+fn draw_joints_header_row(
     ui: &mut egui::Ui,
     width: f32,
+    height: f32,
+    state: &EditorState,
+    theme: &AceTheme,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::ZERO, theme.track_title_bg);
+    painter.line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1.0, theme.border),
+    );
+
+    let joint_count = state.rig_cache.joints_by_part.len();
+    let label = if joint_count > 0 {
+        format!("Joints ({joint_count})")
+    } else {
+        "Tracks".to_string()
+    };
+    painter.with_clip_rect(rect).text(
+        Pos2::new(rect.min.x + 8.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(theme.font_size_track - 2.0),
+        theme.dimmed_text,
+    );
+}
+
+/// Renders the mode/tool/viewport-overlay toolbar strip (`DopeSheet`, `Curves`,
+/// `IK`, `Move`/`Rotate`, `Face`, `Bones`, `Grid`).
+pub fn show_mode_toolbar(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    bg: Color32,
     state: &mut EditorState,
     theme: &AceTheme,
 ) -> TrackListAction {
     let mut action = TrackListAction::None;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, TIMELINE_HEIGHT), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::ZERO, theme.track_title_bg);
+    painter.rect_filled(rect, CornerRadius::ZERO, bg);
     painter.line_segment(
         [rect.left_bottom(), rect.right_bottom()],
         Stroke::new(1.0, theme.border),
@@ -270,6 +314,38 @@ fn draw_header_toolbar(
         action = TrackListAction::ToggleIk;
     }
     x = ik_rect.max.x + if compact { 2.0 } else { 4.0 };
+
+    // Transform gizmo mode toggle (Move / Rotate, synced with Studio ribbon & R key)
+    {
+        use crate::anim_editor::state::ToolMode;
+        let is_move = state.viewport_dragger.tool == ToolMode::Move;
+        let tool_w = if compact { 28.0 } else { 46.0 };
+        let tool_lbl = if is_move {
+            if compact { "Mv" } else { "Move" }
+        } else if compact {
+            "Rot"
+        } else {
+            "Rotate"
+        };
+        if x + tool_w <= rect.max.x - 46.0 {
+            let tool_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(tool_w, btn_h));
+            if draw_toolbar_pill(
+                ui,
+                tool_rect,
+                tool_lbl,
+                is_move,
+                theme,
+                "Switch Gizmo Tool: Move / Rotate (R, or Studio Move/Rotate)",
+            ) {
+                state.viewport_dragger.tool = if is_move {
+                    ToolMode::Rotate
+                } else {
+                    ToolMode::Move
+                };
+            }
+            x = tool_rect.max.x + if compact { 2.0 } else { 4.0 };
+        }
+    }
 
     // Face Controls toggle (shown if rig has FaceControls)
     if state.rig_cache.has_face_controls() {

@@ -713,6 +713,21 @@ pub fn forget_part(part: Ref) -> Vec<u32> {
     freed
 }
 
+/// Drops all per-part skinning lookups, cached palettes, and deformed GPU mesh
+/// slot bindings (called when switching to a new place and resetting the
+/// renderer's mesh pool).
+pub fn clear_slots() {
+    if let Ok(mut m) = LOOKUPS.lock() {
+        m.clear();
+    }
+    if let Ok(mut m) = LAST.lock() {
+        m.clear();
+    }
+    if let Ok(mut s) = SLOTS.lock() {
+        s.clear();
+    }
+}
+
 /// FACS offsets (bone name → local frame) from the part's FaceControls.
 fn facs_offsets(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> HashMap<String, Xform> {
     let mut out = HashMap::new();

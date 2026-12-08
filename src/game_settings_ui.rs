@@ -1502,6 +1502,47 @@ impl Editor {
                         .layout(egui::Layout::top_down(egui::Align::LEFT)),
                     |ui| {
                         ui.set_clip_rect(content_outer);
+                        if compact {
+                            if let Some(Err(err)) = self.game_settings.save_status.clone() {
+                                let mut dismiss = false;
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgba_unmultiplied(180, 48, 48, 36))
+                                    .stroke(Stroke::new(1.0, theme::error().gamma_multiply(0.7)))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width((content_inner.width() - 20.0).max(160.0));
+                                        ui.horizontal_top(|ui| {
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("×").size(14.0).color(theme::error()),
+                                                        )
+                                                        .frame(false),
+                                                    )
+                                                    .on_hover_text("Dismiss")
+                                                    .clicked()
+                                                {
+                                                    dismiss = true;
+                                                }
+                                                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&err).size(12.0).color(theme::error()),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                });
+                                            });
+                                        });
+                                    });
+                                ui.add_space(8.0);
+                                if dismiss {
+                                    self.game_settings.save_status = None;
+                                }
+                            }
+                        }
                         egui::ScrollArea::vertical()
                             .id_salt(("gs_scroll", self.game_settings.page))
                             .auto_shrink([false, false])
@@ -1908,7 +1949,9 @@ impl Editor {
                         ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(STUDIO_GREEN)).truncate());
                     }
                     Err(err) => {
-                        ui.add(egui::Label::new(RichText::new(err).size(12.0).color(theme::error())).truncate());
+                        let txt = if narrow { "Save failed" } else { err.as_str() };
+                        ui.add(egui::Label::new(RichText::new(txt).size(12.0).color(theme::error())).truncate())
+                            .on_hover_text(err);
                     }
                 }
             } else if self.game_settings.is_dirty() {

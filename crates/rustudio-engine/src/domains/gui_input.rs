@@ -710,6 +710,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    g.set(
+        "has_handler",
+        lua.create_function(|lua, (inst, name): (Value, String)| {
+            let Some(r) = opt_inst(&inst) else {
+                return Ok(false);
+            };
+            Ok(has_any_handler(lua, r, &[name.as_str()]))
+        })?,
+    )?;
     // Studio's error / warning lines (Output) without throwing.
     g.set(
         "log",
@@ -975,6 +984,16 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, ()| {
             // (The World borrow ends before inst_value borrows it again.)
             let m = world(lua)?.input.mouse;
+            match m {
+                Some(m) => inst_value(lua, m),
+                None => Ok(Value::Nil),
+            }
+        })?,
+    )?;
+    g.set(
+        "tool_mouse",
+        lua.create_function(|lua, ()| {
+            let m = world(lua)?.input.tool_mouse;
             match m {
                 Some(m) => inst_value(lua, m),
                 None => Ok(Value::Nil),

@@ -363,6 +363,15 @@ impl TerrainEditor {
         self.stroke.is_some() || self.region_drag.is_some()
     }
 
+    /// Clears the active tool, brush stroke, region drag, and hover state
+    /// (used when closing the mobile Terrain drawer or starting Play).
+    pub fn clear_active_tool(&mut self) {
+        self.tool = None;
+        self.stroke = None;
+        self.region_drag = None;
+        self.hover = None;
+    }
+
     /// Plane Lock Manual's plane: PlaneTransform = CFrame.Angles(π/2, 0, 0)
     /// (normal +Y) turned by the Rotation row, at the Position row.
     pub fn manual_plane(&self) -> (Vec3, Vec3) {
@@ -384,12 +393,12 @@ fn snap4(v: f32) -> f32 {
 // ------------------------------------------------------------ editor glue
 
 impl Editor {
-    fn terrain_ref(&self) -> Option<Ref> {
+    pub(crate) fn terrain_ref(&self) -> Option<Ref> {
         self.game.doc.workspace().and_then(|ws| self.game.doc.find_child(ws, "Terrain"))
     }
 
     /// The voxels as the document holds them now.
-    fn terrain_voxels(&self) -> Voxels {
+    pub(crate) fn terrain_voxels(&self) -> Voxels {
         match Voxels::from_dom(&self.game.doc.dom) {
             Some(Ok(v)) => v,
             _ => Voxels::empty(),
@@ -435,7 +444,8 @@ impl Editor {
         let mut action: Option<&'static str> = None;
         let sel_before = self.terrain_ed.selection;
         let tool_before = self.terrain_ed.tool;
-        let has_terrain = self.game.terrain_drawn.as_ref().is_some_and(|(_, _, v)| v.count() > 0)
+        let has_terrain = self.game.terrain_brushed.as_ref().is_some_and(|(v, _, _)| v.count() > 0)
+            || self.game.terrain_drawn.as_ref().is_some_and(|(_, _, v)| v.count() > 0)
             || self.terrain_voxels().count() > 0;
         ui.spacing_mut().item_spacing.y = 0.0;
         let te = &mut self.terrain_ed;
@@ -461,7 +471,9 @@ impl Editor {
                 if let Some(tool) = te.tool {
                     action = settings_panel(ui, te, tool, has_terrain);
                 }
-                ui.add_space(12.0);
+                let mobile_pad = cfg!(target_os = "android")
+                    || rustudio_core::rustudio_settings::mobile_ui();
+                ui.add_space(if mobile_pad { 56.0 } else { 12.0 });
             });
         });
         if self.terrain_ed.tool != tool_before {
@@ -695,9 +707,31 @@ impl Editor {
             self.terrain_ed.hover = None;
             return false;
         };
-        let (ctrl, shift, down, b_held, delta) = ctx.input(|i| {
-            (i.modifiers.command, i.modifiers.shift, i.pointer.primary_down(), i.key_down(egui::Key::B), i.pointer.delta())
+        let (ctrl, shift, down, primary_pressed, b_held, delta, multi_touch) = ctx.input(|i| {
+            (
+                i.modifiers.command,
+                i.modifiers.shift,
+                i.pointer.primary_down(),
+                i.pointer.primary_pressed(),
+                i.key_down(egui::Key::B),
+                i.pointer.delta(),
+                i.multi_touch().is_some(),
+            )
         });
+        let on_pad = self.mobile_ui.joystick_active
+            || self.mobile_ui.joystick_touch.is_some()
+            || self.mobile_ui.altitude_touch.is_some()
+            || pointer.is_some_and(|p| {
+                self.mobile_ui.joystick_zone_rect.contains(p)
+                    || self.mobile_ui.altitude_zone_rect.contains(p)
+            });
+        // Yield to 2-finger camera pan/zoom and the mobile Fly Pad whenever no
+        // brush stroke is currently active so mobile users can navigate freely
+        // while the Terrain drawer is open.
+        if (multi_touch || on_pad) && self.terrain_ed.stroke.is_none() {
+            self.terrain_ed.hover = None;
+            return false;
+        }
         // B held: drag sideways to resize (Shift: strength), as Studio's
         // ShortcutController.onBrushChanged (ΔX / 10 per move).
         if b_held && rect.contains(pointer.unwrap_or_default()) {
@@ -743,6 +777,7 @@ impl Editor {
                 .stroke
                 .as_ref()
                 .and_then(|s| s.snapshot.as_ref())
+                .or(self.game.terrain_brushed.as_ref().map(|(v, _, _)| v))
                 .or(self.game.terrain_drawn.as_ref().map(|(_, _, v)| v));
             let mut best = v.and_then(|v| ray_voxels(v, ray.origin, ray.dir, 10000.0, te.ignore_water));
             if !te.ignore_parts {
@@ -761,11 +796,13 @@ impl Editor {
         if let (Some((c, _)), Some((p, _))) = (self.terrain_ed.hover, hit) {
             self.paint_brush_gizmo(rect, painter, c, p, &params);
         }
+        let in_viewport = pointer.is_some_and(|p| rect.contains(p));
         let pressed = resp.drag_started_by(egui::PointerButton::Primary)
             || resp.clicked_by(egui::PointerButton::Primary)
-            || (resp.is_pointer_button_down_on() && down && self.terrain_ed.stroke.is_none());
+            || (in_viewport && (primary_pressed || (down && resp.is_pointer_button_down_on())));
         let editing_plane = op != BrushOp::Flatten && self.terrain_ed.plane_lock == PlaneLock::Manual && self.terrain_ed.editing_plane;
-        if pressed && self.terrain_ed.stroke.is_none() && resp.hovered() && !b_held && !editing_plane {
+        let just_started = pressed && self.terrain_ed.stroke.is_none() && in_viewport && !b_held && !editing_plane;
+        if just_started {
             let before = self.terrain_ref().and_then(|t| self.game.doc.prop(t, "SmoothGrid"));
             // Plane Lock Auto: the plane through the click, facing the
             // camera's nearest axis (frozen for the stroke).
@@ -777,7 +814,13 @@ impl Editor {
             };
             // (decoded from the grid before the stroke; skipped for very
             // large terrains, where it would stall the click)
-            let small = self.game.terrain_drawn.as_ref().is_some_and(|(_, _, v)| v.count() < 2_000_000);
+            let small = self
+                .game
+                .terrain_brushed
+                .as_ref()
+                .map(|(v, _, _)| v.count() < 2_000_000)
+                .or_else(|| self.game.terrain_drawn.as_ref().map(|(_, _, v)| v.count() < 2_000_000))
+                .unwrap_or(true);
             let snapshot = (op == BrushOp::Draw && self.terrain_ed.plane_lock == PlaneLock::Off && small)
                 .then(|| grid_of(before.as_ref()));
             self.terrain_ed.stroke = Some(BrushStroke {
@@ -792,16 +835,48 @@ impl Editor {
                 applied: false,
             });
         }
-        let Some(stroke) = self.terrain_ed.stroke.as_mut() else {
-            return resp.hovered();
+        let fallback_terrain = if (down || just_started)
+            && self.game.terrain_brushed.is_none()
+            && self.game.terrain_drawn.is_none()
+        {
+            self.terrain_ref().map(|r| (self.game.doc.id, r, self.terrain_voxels()))
+        } else {
+            None
         };
-        if down {
+        let Some(stroke) = self.terrain_ed.stroke.as_mut() else {
+            return in_viewport;
+        };
+        if down || just_started {
             let ticks = (stroke.last.elapsed().as_secs_f32() / brush::INTERVAL_S).floor().min(4.0) as usize;
+            let ticks = if just_started { ticks.max(1) } else { ticks };
             if let (true, Some((p, _))) = (ticks > 0, hit) {
                 stroke.last = rustudio_core::time::Instant::now();
                 params.plane_y = stroke.plane_y;
                 let steps = if op == BrushOp::Flatten { ticks * brush::FLATTEN_STEPS_PER_FRAME } else { ticks.min(1) };
-                if let Some((id, r, mut v)) = self.game.terrain_drawn.take() {
+                if let Some((mut v, mut prev_dirty, prev_water)) = self.game.terrain_brushed.take() {
+                    let mut changed: Option<([i32; 3], [i32; 3])> = None;
+                    for _ in 0..steps {
+                        if let Some((lo, hi)) = brush::step(&mut v, &params, p, &mut stroke.state) {
+                            changed = Some(match changed {
+                                None => (lo, hi),
+                                Some((a, b)) => ([0, 1, 2].map(|k| a[k].min(lo[k])), [0, 1, 2].map(|k| b[k].max(hi[k]))),
+                            });
+                        }
+                    }
+                    if let Some((lo, hi)) = changed {
+                        stroke.applied = true;
+                        let water = prev_water || params.material == WATER || !params.ignore_water;
+                        for chunk in rustudio_core::terrain::dirty_box(lo, hi) {
+                            if !prev_dirty.contains(&chunk) {
+                                prev_dirty.push(chunk);
+                            }
+                        }
+                        self.game.terrain_brushed = Some((v, prev_dirty, water));
+                        self.game.scene.terrain_dirty = true;
+                    } else {
+                        self.game.terrain_brushed = Some((v, prev_dirty, prev_water));
+                    }
+                } else if let Some((id, r, mut v)) = self.game.terrain_drawn.take().or(fallback_terrain) {
                     let mut changed: Option<([i32; 3], [i32; 3])> = None;
                     for _ in 0..steps {
                         if let Some((lo, hi)) = brush::step(&mut v, &params, p, &mut stroke.state) {
@@ -822,14 +897,22 @@ impl Editor {
                     }
                 }
             }
-            ctx.request_repaint();
-            return true;
+            if down {
+                ctx.request_repaint();
+                return true;
+            }
         }
-        // Released: the stroke becomes one undo step (the operation's
-        // OnFinish waypoint: "Draw", "Sculpt", …).
+        // Released (or single-frame tap completed): the stroke becomes one undo
+        // step (the operation's OnFinish waypoint: "Draw", "Sculpt", …).
         let stroke = self.terrain_ed.stroke.take().expect("stroke");
         if stroke.applied {
-            if let (Some(t), Some((_, _, v))) = (self.terrain_ref(), self.game.terrain_drawn.as_ref()) {
+            let voxels = self
+                .game
+                .terrain_brushed
+                .as_ref()
+                .map(|(v, _, _)| v)
+                .or_else(|| self.game.terrain_drawn.as_ref().map(|(_, _, v)| v));
+            if let (Some(t), Some(v)) = (self.terrain_ref(), voxels) {
                 let after = Variant::BinaryString(BinaryString::from(v.encode()));
                 if let Some(i) = self.game.doc.dom.get_by_ref_mut(t) {
                     i.properties.insert(ustr("SmoothGrid"), after.clone());
@@ -1199,7 +1282,11 @@ fn brush_rows(ui: &mut egui::Ui, te: &mut TerrainEditor, tool: Tool) {
         if te.height_locked && te.height != before_h {
             te.size = te.height;
         }
-        tui::row(ui, "Lock Size", tui::ROW_H, |ui| tui::checkbox(ui, &mut te.height_locked, None));
+        if tui::row(ui, "Lock Size", tui::ROW_H, |ui| tui::checkbox(ui, &mut te.height_locked, None))
+            && te.height_locked
+        {
+            te.height = te.size;
+        }
     }
     if matches!(tool, Tool::Sculpt | Tool::Smooth | Tool::Flatten) {
         tui::row(ui, "Strength", tui::ROW_H, |ui| tui::slider(ui, "te_strength", &mut te.strength, (brush::STRENGTH_MIN, 1.0), 0.01, 2));
@@ -1320,7 +1407,7 @@ pub fn place(v: &mut Voxels, content: &Region, from: Option<RegionBox>, rot: &Ro
 }
 
 /// The handle under a screen point.
-fn region_handle_at(handles: &[(RegionHandle, Vec<Pos2>)], p: Pos2) -> Option<RegionHandle> {
+fn region_handle_at(handles: &[(RegionHandle, Vec<Pos2>)], p: Pos2, hit_px: f32) -> Option<RegionHandle> {
     let mut best: Option<(f32, RegionHandle)> = None;
     for (h, pts) in handles {
         let d = match h {
@@ -1331,7 +1418,7 @@ fn region_handle_at(handles: &[(RegionHandle, Vec<Pos2>)], p: Pos2) -> Option<Re
             }
             RegionHandle::Ring(_) => pts.windows(2).map(|w| dist_to_segment(p, w[0], w[1])).fold(f32::MAX, f32::min),
         };
-        if d < rustudio_core::mech::GIZMO_HIT_PX && best.is_none_or(|(bd, _)| d < bd) {
+        if d < hit_px && best.is_none_or(|(bd, _)| d < bd) {
             best = Some((d, *h));
         }
     }
@@ -1597,8 +1684,25 @@ impl Editor {
             return false;
         };
         let sea = tool == Tool::SeaLevel;
+        let touch_ui = cfg!(target_os = "android")
+            || rustudio_core::rustudio_settings::mobile_ui()
+            || rustudio_core::rustudio_settings::touch_device()
+            || ctx.input(|i| i.has_touch_screen());
+        let hit_px = if touch_ui { 28.0 } else { rustudio_core::mech::GIZMO_HIT_PX };
+        let multi_touch = ctx.input(|i| i.multi_touch().is_some());
+        let on_pad = self.mobile_ui.joystick_active
+            || self.mobile_ui.joystick_touch.is_some()
+            || self.mobile_ui.altitude_touch.is_some()
+            || pointer.is_some_and(|p| {
+                self.mobile_ui.joystick_zone_rect.contains(p)
+                    || self.mobile_ui.altitude_zone_rect.contains(p)
+            });
         let handles = self.region_handles(rect, tool);
-        let hovered = pointer.and_then(|p| region_handle_at(&handles, p));
+        let hovered = if multi_touch || on_pad {
+            None
+        } else {
+            pointer.and_then(|p| region_handle_at(&handles, p, hit_px))
+        };
         if let Some(b) = self.tool_box(tool) {
             // Studio's region: a translucent blue box with white edges.
             let fill = if tool == Tool::Transform {
@@ -1646,10 +1750,14 @@ impl Editor {
             }
         }
         // Press: a handle, else a new box from the ground.
+        // Yield to 2-finger pan/zoom and the Fly Pad when no handle drag is active.
+        if (multi_touch || on_pad) && self.terrain_ed.region_drag.is_none() {
+            return false;
+        }
         if resp.drag_started_by(egui::PointerButton::Primary) && self.terrain_ed.region_drag.is_none() {
             let start = ctx.input(|i| i.pointer.press_origin()).or(pointer);
             if let (Some(p), true) = (start, rect.contains(start.unwrap_or_default())) {
-                let h = region_handle_at(&handles, p);
+                let h = region_handle_at(&handles, p, hit_px);
                 let ground = self.region_ground(rect, p);
                 let drag = match (h, self.tool_box(tool)) {
                     (Some(h), Some(b)) => {
@@ -1699,7 +1807,7 @@ impl Editor {
             }
         }
         let Some(mut drag) = self.terrain_ed.region_drag.take() else {
-            return resp.hovered() && hovered.is_some();
+            return pointer.is_some_and(|p| rect.contains(p)) && hovered.is_some();
         };
         // Held: the box follows the mouse in whole voxels.
         let mut turn_k = 0;

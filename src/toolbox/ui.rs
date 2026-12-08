@@ -352,8 +352,22 @@ impl Editor {
         });
         // Header: ≡ Creator Store (collapse while typing in compact landscape IME view
         // so the search box and results remain visible above the soft keyboard).
-        let compact_ime_header =
+        // Lock collapse state while a touch/pointer is down or releasing so the Search
+        // box never shifts out from under a lifting tap.
+        let pointer_down = ui.ctx().input(|i| {
+            i.any_touches() || i.pointer.any_down() || i.pointer.any_released()
+        });
+        let want_compact_ime_header =
             ui.available_height() < 165.0 && (self.toolbox.ui.search_focused || pointer_in_suggest);
+        let compact_hdr_id = ui.id().with("tb_compact_ime_hdr");
+        let compact_ime_header = if pointer_down {
+            ui.ctx()
+                .data(|d| d.get_temp::<bool>(compact_hdr_id))
+                .unwrap_or(want_compact_ime_header)
+        } else {
+            ui.ctx().data_mut(|d| d.insert_temp(compact_hdr_id, want_compact_ime_header));
+            want_compact_ime_header
+        };
         let mut ham_clicked = false;
         let ham_anchor = if compact_ime_header {
             ui.cursor().left_top()
@@ -1820,9 +1834,9 @@ impl Editor {
                         f.audio_min_s = (lo > 0).then_some(lo);
                         f.audio_max_s = (hi < 600).then_some(hi.max(lo));
                         ui.label(egui::RichText::new("Artist").font(bold(13.0)).color(theme::text()));
-                        ui.add(egui::TextEdit::singleline(&mut f.artist).hint_text("Artist").desired_width(f32::INFINITY));
+                        ui.add(egui::TextEdit::singleline(&mut f.artist).id(ui.id().with("tb_filter_artist")).hint_text("Artist").desired_width(f32::INFINITY));
                         ui.label(egui::RichText::new("Album").font(bold(13.0)).color(theme::text()));
-                        ui.add(egui::TextEdit::singleline(&mut f.album).hint_text("Album").desired_width(f32::INFINITY));
+                        ui.add(egui::TextEdit::singleline(&mut f.album).id(ui.id().with("tb_filter_album")).hint_text("Album").desired_width(f32::INFINITY));
                     } else {
                         ui.label(egui::RichText::new("Price").font(bold(13.0)).color(theme::text()));
                         price_editor(ui, &mut f);

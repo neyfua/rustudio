@@ -34,10 +34,22 @@ use templates::{Kind, Source, TemplateInfo};
 
 mod builtin;
 mod group_cache;
+mod mobile;
 pub mod template_prefs;
 #[cfg(test)]
 mod studio_diff;
 pub mod templates;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum MobileTab {
+    #[default]
+    Recent,
+    Templates,
+    Mine,
+    Shared,
+    Files,
+    Groups,
+}
 
 type Listing = Option<Result<Vec<Experience>, String>>;
 
@@ -81,7 +93,7 @@ pub struct StartPage {
     search: String,
     url: String,
     url_error: Option<String>,
-    open_error: Option<String>,
+    pub(crate) open_error: Option<String>,
     open_log_cursor: Option<usize>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -124,6 +136,14 @@ pub struct StartPage {
     tpl_note: Option<(String, bool)>,
     /// Custom thumbnails by file.
     tpl_thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    /// Active primary section in the mobile Start Page.
+    mobile_tab: MobileTab,
+    /// Optional selected group inside the mobile Groups tab (`None` = all).
+    mobile_group: Option<u64>,
+    /// Landscape mobile modal for "Open by Place ID or URL".
+    mobile_url_sheet: bool,
+    /// Progressive scroll-revealed card counts per section key on mobile.
+    mobile_revealed: HashMap<String, usize>,
 }
 
 impl StartPage {
@@ -133,6 +153,7 @@ impl StartPage {
         self.lists.clear();
         self.groups = None;
         self.loaded_signed_in = false;
+        self.mobile_revealed.clear();
         self.gen += 1;
     }
 }
@@ -175,12 +196,16 @@ impl Default for StartPage {
             tpl_remove: None,
             tpl_note: None,
             tpl_thumbs: HashMap::new(),
+            mobile_tab: MobileTab::Recent,
+            mobile_group: None,
+            mobile_url_sheet: false,
+            mobile_revealed: HashMap::new(),
         }
     }
 }
 
 /// What a click on the page asks for (applied after drawing).
-enum Do {
+pub(super) enum Do {
     Jump(String),
     Toggle(String),
     ShowAll(String),
@@ -343,16 +368,33 @@ impl StartPage {
         find(&self.templates).or_else(|| find(&templates::measured())).expect("Baseplate is in the measured list")
     }
 
-    /// RUSTUDIO_START_PAGE=recent|mine|shared|files|group:<id>: start
-    /// scrolled there.
+    /// RUSTUDIO_START_PAGE=recent|mine|shared|files|groups|group:<id>: start
+    /// scrolled there (desktop) or open that tab (mobile).
     pub fn open_page(&mut self, name: &str) {
         if matches!(name, "recent" | "mine" | "shared" | "files") || group_id(name).is_some() {
             self.jump = Some(name.to_string());
         }
+        match name {
+            "recent" => self.mobile_tab = MobileTab::Recent,
+            "mine" => self.mobile_tab = MobileTab::Mine,
+            "shared" => self.mobile_tab = MobileTab::Shared,
+            "files" => self.mobile_tab = MobileTab::Files,
+            "groups" => {
+                self.mobile_tab = MobileTab::Groups;
+                self.mobile_group = None;
+            }
+            "templates" | "home" => self.mobile_tab = MobileTab::Templates,
+            _ => {
+                if let Some(id) = group_id(name) {
+                    self.mobile_tab = MobileTab::Groups;
+                    self.mobile_group = Some(id);
+                }
+            }
+        }
     }
 }
 
-fn signed_out() -> String {
+pub(super) fn signed_out() -> String {
     "Sign in to Roblox to list your experiences.".into()
 }
 
@@ -475,7 +517,7 @@ impl Editor {
         }
     }
 
-    fn start_icons(&mut self, ids: Vec<u64>) {
+    pub(super) fn start_icons(&mut self, ids: Vec<u64>) {
         let ids: Vec<u64> = ids.into_iter().filter(|i| self.start.icons_asked.insert(*i)).collect();
         if ids.is_empty() {
             return;
@@ -488,7 +530,7 @@ impl Editor {
             for (id, url) in urls {
                 let Ok(bytes) = a.image(&url) else { continue };
                 let Ok(img) = image::load_from_memory(&bytes) else { continue };
-                let img = img.thumbnail(150, 150).to_rgba8();
+                let img = img.thumbnail(256, 256).to_rgba8();
                 let size = [img.width() as usize, img.height() as usize];
                 let _ = tx.send(Msg::Icon(id, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
             }
@@ -502,7 +544,7 @@ impl Editor {
                 for (id, url) in urls {
                     let Ok(bytes) = a.image_async(&url).await else { continue };
                     let Ok(img) = image::load_from_memory(&bytes) else { continue };
-                    let img = img.thumbnail(150, 150).to_rgba8();
+                    let img = img.thumbnail(256, 256).to_rgba8();
                     let size = [img.width() as usize, img.height() as usize];
                     let _ = tx.send(Msg::Icon(id, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
                 }
@@ -831,53 +873,47 @@ impl Editor {
         let screen = ctx.content_rect();
         let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
         let ime_h = crate::android_bridge::ime_height_dp(ctx.pixels_per_point());
-        let touch = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let touch = cfg!(any(target_os = "android", target_os = "ios")) || rustudio_core::rustudio_settings::mobile_ui();
         let narrow = screen.width() < 680.0;
 
-        let clamp_i8 = |v: f32| v.clamp(0.0, 120.0).round() as i8;
-        let top_inset = insets[1].clamp(0.0, 120.0);
-        let top_h = if touch { 52.0 } else { 48.0 } + top_inset;
-        let top_side = if narrow { 12.0 } else { 16.0 };
+        if touch || narrow {
+            self.start_mobile_ui(ui, screen, insets, ime_h, &mut todo);
+        } else {
+            let clamp_i8 = |v: f32| v.clamp(0.0, 120.0).round() as i8;
+            let top_inset = insets[1].clamp(0.0, 120.0);
+            let top_h = 48.0 + top_inset;
+            let top_side = 16.0;
 
-        egui::Panel::top("start_top")
-            .exact_size(top_h)
-            .frame(egui::Frame::new().fill(theme::menu_bar()).inner_margin(egui::Margin {
-                left: clamp_i8(insets[0].max(top_side)),
-                right: clamp_i8(insets[2].max(top_side)),
-                top: clamp_i8(top_inset),
-                bottom: 0,
-            }))
-            .show(ui, |ui| self.start_top(ui, touch, narrow, &mut todo));
-        if !narrow {
+            egui::Panel::top("start_top")
+                .exact_size(top_h)
+                .frame(egui::Frame::new().fill(theme::menu_bar()).inner_margin(egui::Margin {
+                    left: clamp_i8(insets[0].max(top_side)),
+                    right: clamp_i8(insets[2].max(top_side)),
+                    top: clamp_i8(top_inset),
+                    bottom: 0,
+                }))
+                .show(ui, |ui| self.start_top(ui, false, false, &mut todo));
             let nav_left = insets[0].max(10.0);
-            let nav_w = if touch { 196.0 + insets[0] } else { 220.0 };
             egui::Panel::left("start_nav")
-                .exact_size(nav_w)
+                .exact_size(220.0)
                 .resizable(false)
                 .frame(egui::Frame::new().fill(theme::panel_dark()).inner_margin(egui::Margin {
                     left: clamp_i8(nav_left),
                     right: 10,
-                    top: if touch { 12 } else { 14 },
+                    top: 14,
                     bottom: clamp_i8(insets[3].max(14.0)),
                 }))
-                .show(ui, |ui| self.start_nav(ui, touch, &mut todo));
+                .show(ui, |ui| self.start_nav(ui, false, &mut todo));
+            let body_right = insets[2].max(20.0);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin {
+                    left: 28,
+                    right: clamp_i8(body_right),
+                    top: 20,
+                    bottom: 12,
+                }))
+                .show(ui, |ui| self.start_body(ui, false, false, insets[3], ime_h, &mut todo));
         }
-        let body_left = if narrow {
-            insets[0].max(12.0)
-        } else if touch {
-            20.0
-        } else {
-            28.0
-        };
-        let body_right = insets[2].max(if narrow { 12.0 } else { 20.0 });
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin {
-                left: clamp_i8(body_left),
-                right: clamp_i8(body_right),
-                top: if touch { 12 } else { 20 },
-                bottom: if touch { 8 } else { 12 },
-            }))
-            .show(ui, |ui| self.start_body(ui, touch, narrow, insets[3], ime_h, &mut todo));
 
         for d in todo {
             match d {
@@ -895,7 +931,10 @@ impl Editor {
                         self.start.expanded.insert(k);
                     }
                 }
-                Do::Refresh => self.start_load_all(),
+                Do::Refresh => {
+                    self.start.mobile_revealed.clear();
+                    self.start_load_all();
+                }
                 Do::More(src) => self.start_load_page(src),
                 Do::Template(t) => self.start_open_template(t),
                 Do::TemplateTab(k) => {
@@ -1088,6 +1127,7 @@ impl Editor {
                 };
                 ui.add(
                     egui::TextEdit::singleline(&mut self.start.search)
+                        .id(egui::Id::new("start_page_search"))
                         .hint_text("🔍  Search")
                         .margin(egui::Margin::symmetric(8, if touch { 6 } else { 4 }))
                         .desired_width(search_w),
@@ -1213,77 +1253,6 @@ impl Editor {
         });
     }
 
-    /// Compact mobile navigation bar (used instead of the 220px left sidebar
-    /// on narrow/portrait screens): quick actions row + scrollable jump pills.
-    fn start_narrow_nav(&mut self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
-        let gap = 8.0;
-        let w = ui.available_width();
-        let btn_w = ((w - gap * 2.0) / 3.0).floor().max(80.0);
-        let btn_h = 38.0;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            if ui
-                .add_sized(
-                    [btn_w, btn_h],
-                    egui::Button::new(RichText::new("+ New").color(theme::text_on(theme::accent())).strong())
-                        .fill(theme::accent())
-                        .corner_radius(CornerRadius::same(8)),
-                )
-                .clicked()
-            {
-                todo.push(Do::Template(self.start.default_template()));
-            }
-            if ui
-                .add_sized(
-                    [btn_w, btn_h],
-                    egui::Button::new(RichText::new("Open File…").color(theme::text()))
-                        .fill(theme::panel_alt())
-                        .corner_radius(CornerRadius::same(8)),
-                )
-                .clicked()
-            {
-                todo.push(Do::OpenFile(None));
-            }
-            if ui
-                .add_sized(
-                    [btn_w, btn_h],
-                    egui::Button::new(RichText::new("Folder…").color(theme::text()))
-                        .fill(theme::panel_alt())
-                        .corner_radius(CornerRadius::same(8)),
-                )
-                .clicked()
-            {
-                todo.push(Do::OpenFolder);
-            }
-        });
-        ui.add_space(8.0);
-        let entries = self.start_nav_entries();
-        egui::ScrollArea::horizontal()
-            .id_salt("start_jump_pills")
-            .scroll_source(egui::scroll_area::ScrollSource::ALL)
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    for (key, label, _indent) in entries {
-                        let short = match key.as_str() {
-                            "files" => "Files".to_string(),
-                            "shared" => "Shared".to_string(),
-                            _ => label,
-                        };
-                        let btn = egui::Button::new(RichText::new(short).size(13.5).color(theme::text()))
-                            .fill(theme::panel_dark())
-                            .corner_radius(CornerRadius::same(16))
-                            .min_size(Vec2::new(0.0, 32.0));
-                        if ui.add(btn).clicked() {
-                            todo.push(Do::Jump(key));
-                        }
-                    }
-                });
-            });
-        ui.add_space(6.0);
-    }
-
     fn start_body(&mut self, ui: &mut egui::Ui, touch: bool, narrow: bool, bottom_inset: f32, ime_h: f32, todo: &mut Vec<Do>) {
         // The open-by-ID row sits at the bottom, as in File > Open from Roblox.
         egui::Panel::bottom("start_url")
@@ -1302,10 +1271,6 @@ impl Editor {
                     ui.add_space(extra_bottom);
                 }
             });
-
-        if narrow {
-            self.start_narrow_nav(ui, todo);
-        }
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("Home").size(if touch { 23.0 } else { 22.0 }).strong().color(theme::text()));
@@ -1386,6 +1351,7 @@ impl Editor {
                 };
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.start.url)
+                        .id(egui::Id::new("start_page_url"))
                         .hint_text(hint)
                         .margin(egui::Margin::symmetric(8, if touch { 7 } else { 4 }))
                         .desired_width(edit_w),
@@ -1455,14 +1421,14 @@ impl Editor {
     }
 
     /// How many of a listing's experiences pass the search (None while loading / failed).
-    fn listing_count(&self, src: ExperienceSource) -> Option<usize> {
+    pub(super) fn listing_count(&self, src: ExperienceSource) -> Option<usize> {
         match self.start.lists.get(&src).and_then(|p| p.list.as_ref()) {
             Some(Ok(v)) if !v.is_empty() => Some(v.iter().filter(|e| self.matches(&e.name)).count()),
             _ => None,
         }
     }
 
-    fn matches(&self, text: &str) -> bool {
+    pub(super) fn matches(&self, text: &str) -> bool {
         let q = self.start.search.trim().to_lowercase();
         q.is_empty() || text.to_lowercase().contains(&q)
     }
@@ -1767,7 +1733,7 @@ impl Editor {
     }
 
     /// Place files dropped on the Start Page become templates.
-    fn start_template_drops(&mut self, ui: &egui::Ui) {
+    pub(super) fn start_template_drops(&mut self, ui: &egui::Ui) {
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         for p in dropped {
             self.start_template_file(&crate::file_dialog::Purpose::TemplateAdd, p);
@@ -1776,6 +1742,11 @@ impl Editor {
 
     /// A custom template's thumbnail, loaded once.
     fn template_thumb(&mut self, ctx: &egui::Context, path: &PathBuf) -> Option<egui::TextureId> {
+        self.template_thumb_sized(ctx, path).map(|(id, _)| id)
+    }
+
+    /// A custom template's thumbnail texture ID and natural pixel size.
+    pub(super) fn template_thumb_sized(&mut self, ctx: &egui::Context, path: &PathBuf) -> Option<(egui::TextureId, Vec2)> {
         self.start
             .tpl_thumbs
             .entry(path.clone())
@@ -1786,7 +1757,7 @@ impl Editor {
                 Some(ctx.load_texture(format!("tpl_thumb_{}", path.display()), ci, egui::TextureOptions::LINEAR))
             })
             .as_ref()
-            .map(|t| t.id())
+            .map(|t| (t.id(), t.size_vec2()))
     }
 
     /// One template card: click opens it, drag reorders; on hover the eye
@@ -2188,18 +2159,18 @@ impl Editor {
     }
 }
 
-fn creator(e: &Experience) -> String {
+pub(super) fn creator(e: &Experience) -> String {
     format!("{}{}", if e.creator_type == CreatorKind::User { "@" } else { "" }, e.creator_name)
 }
 
-fn unix_now() -> u64 {
+pub(super) fn unix_now() -> u64 {
     rustudio_core::time::SystemTime::now()
         .duration_since(rustudio_core::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-fn ago(now: u64, then: u64) -> String {
+pub(super) fn ago(now: u64, then: u64) -> String {
     let s = now.saturating_sub(then);
     match s {
         0..60 => "just now".into(),
@@ -2336,7 +2307,7 @@ fn add_card(ui: &mut egui::Ui, cs: CardSize) -> egui::Response {
     resp
 }
 
-fn dashed_rect(p: &egui::Painter, r: Rect, col: Color32) {
+pub(super) fn dashed_rect(p: &egui::Painter, r: Rect, col: Color32) {
     let s = Stroke::new(1.5, col);
     let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
     for w in corners.windows(2) {
@@ -2402,7 +2373,7 @@ fn custom_thumb(p: &egui::Painter, r: Rect, tex: Option<egui::TextureId>, full: 
     p.text(ir.center(), egui::Align2::CENTER_CENTER, initials, egui::FontId::proportional(32.0), Color32::WHITE);
 }
 
-fn elide(p: &egui::Painter, s: &str, font: &egui::FontId, max: f32) -> String {
+pub(super) fn elide(p: &egui::Painter, s: &str, font: &egui::FontId, max: f32) -> String {
     let width = |t: &str| p.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x;
     if width(s) <= max {
         return s.to_string();
@@ -2415,7 +2386,7 @@ fn elide(p: &egui::Painter, s: &str, font: &egui::FontId, max: f32) -> String {
 }
 
 /// The group of a "group:<id>" list key.
-fn group_id(key: &str) -> Option<u64> {
+pub(super) fn group_id(key: &str) -> Option<u64> {
     key.strip_prefix("group:")?.parse().ok()
 }
 

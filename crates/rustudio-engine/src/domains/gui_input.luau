@@ -23,6 +23,8 @@ local LM = __rs_lua_methods -- library methods this domain takes over
 -- A service, or nil when the DataModel's copy is gone (GetService can
 -- hand back a destroyed one on a live client).
 local function svc(name)
+    if game == nil then refresh_game() end
+    if game == nil then return nil end
     local ok, s = pcall(game.GetService, game, name)
     if ok and s and pcall(function() return s.Parent end) then return s end
     return game:FindFirstChildOfClass(name)
@@ -293,7 +295,7 @@ for _, n in {
     "SetHardwareSafeAreaInsets", "SetPurchasePromptIsShown", "SetSafeZoneOffsets", "SetUIScaleMultiplier",
     "SetUiMessage", "ToggleGuiIsVisibleForCaptures", "ToggleGuiIsVisibleIfAllowed",
     "OnNotificationDisplayed", "OnNotificationInteraction", "OpenBrowserWindow", "OpenNativeOverlay",
-    "SendUIOcclusionMetricsForQueryRegion", "InspectPlayerFromUserIdWithCtx",
+    "SendUIOcclusionMetricsForQueryRegion",
 } do
     methods["GuiService." .. n] = function() end
 end
@@ -444,9 +446,7 @@ local function open_inspect(title_fn, desc_fn)
         G.inspect_set({ title = tostring(title) .. "'s Avatar", robux = total, items = items, loading = false })
     end)
 end
-methods["GuiService.InspectPlayerFromUserId"] = function(_, id)
-    id = tonumber(id)
-    if id == nil or id <= 0 then error("GuiService:InspectPlayerFromUserId - Got invalid userId.", 0) end
+local function open_inspect_for_user(id)
     local players = svc("Players")
     open_inspect(function()
         local p = players:GetPlayerByUserId(id)
@@ -467,11 +467,43 @@ methods["GuiService.InspectPlayerFromUserId"] = function(_, id)
         return ids
     end)
 end
+methods["GuiService.InspectPlayerFromUserIdWithCtx"] = function(_, id, ctx)
+    id = tonumber(id)
+    if id == nil or id <= 0 then error("GuiService:InspectPlayerFromUserIdWithCtx - Got invalid userId.", 0) end
+    local gs = svc("GuiService")
+    local ctx_str = ctx ~= nil and tostring(ctx) or ""
+    if gs and G.has_handler(gs, "InspectPlayerFromUserIdWithCtxRequest") then
+        fire(gs, "InspectPlayerFromUserIdWithCtxRequest", math.floor(id), ctx_str)
+    else
+        open_inspect_for_user(id)
+    end
+end
+methods["GuiService.InspectPlayerFromUserId"] = function(_, id)
+    id = tonumber(id)
+    if id == nil or id <= 0 then error("GuiService:InspectPlayerFromUserId - Got invalid userId.", 0) end
+    local gs = svc("GuiService")
+    if gs and G.has_handler(gs, "InspectPlayerFromUserIdWithCtxRequest") then
+        fire(gs, "InspectPlayerFromUserIdWithCtxRequest", math.floor(id), "developer")
+    else
+        open_inspect_for_user(id)
+    end
+end
 methods["GuiService.InspectPlayerFromHumanoidDescription"] = function(_, desc, name)
     if not isa(desc, "HumanoidDescription") then error("Unable to cast value to Object", 0) end
-    open_inspect(function() return tostring(name) end, function() return desc end)
+    local gs = svc("GuiService")
+    if gs and G.has_handler(gs, "InspectPlayerFromHumanoidDescriptionRequest") then
+        fire(gs, "InspectPlayerFromHumanoidDescriptionRequest", desc, tostring(name))
+    else
+        open_inspect(function() return tostring(name) end, function() return desc end)
+    end
 end
-methods["GuiService.CloseInspectMenu"] = function() close_inspect() end
+methods["GuiService.CloseInspectMenu"] = function()
+    local gs = svc("GuiService")
+    if gs and G.has_handler(gs, "CloseInspectMenuRequest") then
+        fire(gs, "CloseInspectMenuRequest")
+    end
+    close_inspect()
+end
 get["GuiService.MenuIsOpen"] = function() return next(gs_state.open_menus) ~= nil or gs_state.inspect_open or G.menu_open() end
 local function step_inspect()
     if G.inspect_closed() then close_inspect() end
@@ -2811,6 +2843,11 @@ local mouse_moved = false
 local prompt_key
 local function on_input(state, uit, key, x, y, z, gpe, dx, dy, pointer)
     local mouse = G.mouse()
+    local tool_mouse = G.tool_mouse()
+    local function fire_mice(ev, ...)
+        if mouse then fire(mouse, ev, ...) end
+        if tool_mouse and tool_mouse ~= mouse then fire(tool_mouse, ev, ...) end
+    end
     if uit == "Keyboard" then
         local kc = Enum.KeyCode[key]
         if kc and (state == "Begin" or state == "End") then
@@ -2822,10 +2859,10 @@ local function on_input(state, uit, key, x, y, z, gpe, dx, dy, pointer)
                 if prompt_key then prompt_key(kc, down) end
             end
         end
-        if mouse and not gpe and (state == "Begin" or state == "End") then
+        if (mouse or tool_mouse) and not gpe and (state == "Begin" or state == "End") then
             local kc2 = Enum.KeyCode[key]
             local ch = kc2 and kc2.Value < 256 and string.char(kc2.Value):lower() or key:lower()
-            fire(mouse, state == "Begin" and "KeyDown" or "KeyUp", ch)
+            fire_mice(state == "Begin" and "KeyDown" or "KeyUp", ch)
         end
         if key == "Space" and state == "Begin" and not gpe then
             fire(svc("UserInputService"), "JumpRequest")
@@ -2843,13 +2880,13 @@ local function on_input(state, uit, key, x, y, z, gpe, dx, dy, pointer)
         last_device = "Keyboard"
     elseif uit == "MouseMovement" then
         mouse_moved = true
-        if mouse then fire(mouse, "Move") end
+        fire_mice("Move")
         if not gpe then
             analog_input("MousePosition", x, y)
             if (dx or 0) ~= 0 or (dy or 0) ~= 0 then analog_input("MouseDelta", dx, dy) end
         end
     elseif uit == "MouseWheel" then
-        if mouse then fire(mouse, (z or 0) > 0 and "WheelForward" or "WheelBackward") end
+        fire_mice((z or 0) > 0 and "WheelForward" or "WheelBackward")
         -- (InputActions get the wheel as PointerAction does, half of Position.Z
         -- a notch: an estimate kept from before the two were told apart.)
         if not gpe and (z or 0) ~= 0 then analog_input("MouseWheel", pointer or z, 0) end
@@ -3005,7 +3042,11 @@ end
 
 local function step_mouse()
     local mouse = G.mouse()
-    if mouse and not mouse_moved then fire(mouse, "Idle") end
+    local tool_mouse = G.tool_mouse()
+    if not mouse_moved then
+        if mouse then fire(mouse, "Idle") end
+        if tool_mouse and tool_mouse ~= mouse then fire(tool_mouse, "Idle") end
+    end
     mouse_moved = false
 end
 

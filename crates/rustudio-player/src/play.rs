@@ -3845,9 +3845,9 @@ impl Game {
         }
         self.with_side(Side::Server, |rt, _, _| {
             for (name, f) in &changed {
-                rt.apply_prop(seat, name, Variant::Float32(*f));
+                rt.apply_prop_from_client(seat, name, Variant::Float32(*f));
                 let int = if *name == "ThrottleFloat" { "Throttle" } else { "Steer" };
-                rt.apply_prop(seat, int, Variant::Int32(vehicle_seat_int(*f)));
+                rt.apply_prop_from_client(seat, int, Variant::Int32(vehicle_seat_int(*f)));
             }
             rt.dispatch();
         });
@@ -5212,12 +5212,15 @@ impl Game {
             let uis_icon = cd
                 .find_child(cd.dom.root_ref(), "UserInputService")
                 .and_then(|u| content(u, "MouseIcon"));
-            let mouse = s
+            let (mouse, tool_mouse) = s
                 .client
                 .as_ref()
                 .and_then(|c| c.world.as_ref())
-                .and_then(|w| w.input.mouse);
-            s.cursor_image = uis_icon.or_else(|| mouse.and_then(|m| content(m, "Icon")));
+                .map(|w| (w.input.mouse, w.input.tool_mouse))
+                .unwrap_or((None, None));
+            s.cursor_image = uis_icon
+                .or_else(|| tool_mouse.and_then(|m| content(m, "Icon")))
+                .or_else(|| mouse.and_then(|m| content(m, "Icon")));
         }
         if let Some(c) = s.client.as_ref() {
             let rot: Option<String> = c
@@ -6653,8 +6656,9 @@ impl Game {
             self.check_server_tool();
         }
         // Loose Workspace Tool touch pickup (Roblox TouchInterest / TouchTransmitter
-        // auto-equip on character touch).
+        // auto-equip on character touch) and SpawnLocation team checkpoints.
         self.process_workspace_tool_pickups(&phase.part_touches);
+        self.process_spawn_location_touches(&phase.part_touches);
         if client_count > 1 {
             self.swap_client(0);
         }
@@ -8123,10 +8127,19 @@ impl Game {
                 }
             }
         }
-        // Workspace loose Tool handles: Roblox auto-equips loose Workspace Tools on
-        // character touch even when no Lua script connected `Handle.Touched`.
+        // Workspace loose Tool handles and team-changing SpawnLocations:
+        // Roblox handles both on character touch even when no Lua script
+        // connected `Touched`.
         if let Some(ws) = self.doc.workspace() {
             for inst in self.doc.dom.descendants_of(ws) {
+                if inst.class == "SpawnLocation"
+                    && !matches!(self.doc.prop(inst.referent(), "Enabled"), Some(Variant::Bool(false)))
+                    && matches!(self.doc.prop(inst.referent(), "AllowTeamChangeOnTouch"), Some(Variant::Bool(true)))
+                    && matches!(self.doc.prop(inst.referent(), "Neutral"), Some(Variant::Bool(false)))
+                {
+                    parts.insert(inst.referent());
+                    continue;
+                }
                 if !doc::is_a(&inst.class, "Tool") {
                     continue;
                 }
@@ -10330,6 +10343,12 @@ mod respawn_gui_tests {
         assert_eq!(
             game.run_luau(Side::Client, r#"
                 local seat = workspace.DriveSeat
+                _G.changed_props = {}
+                seat.Changed:Connect(function(p)
+                    if p == "Throttle" or p == "Steer" then
+                        table.insert(_G.changed_props, p .. "=" .. tostring(seat[p]))
+                    end
+                end)
                 -- after the PlayerModule's VehicleController, which writes
                 -- the seat each render step from the (idle) keys
                 game:GetService("RunService"):BindToRenderStep("Drive", Enum.RenderPriority.Last.Value, function()
@@ -10346,6 +10365,10 @@ mod respawn_gui_tests {
                 local hum = game:GetService("Players").LocalPlayer.Character.Humanoid
                 assert(hum.SeatPart == seat, "client SeatPart " .. tostring(hum.SeatPart))
                 assert(math.abs(seat.ThrottleFloat - 0.7) < 1e-4, "client ThrottleFloat " .. seat.ThrottleFloat)
+                assert(seat.Throttle == 1, "client Throttle must couple immediately: " .. seat.Throttle)
+                assert(seat.Steer == 0, "client Steer must couple immediately: " .. seat.Steer)
+                assert(#_G.changed_props >= 1 and _G.changed_props[1] == "Throttle=1",
+                    "client Changed('Throttle') must fire for LocalCarScript: " .. table.concat(_G.changed_props, ","))
             "#),
             None
         );

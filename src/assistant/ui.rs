@@ -1884,7 +1884,11 @@ impl Editor {
                                     if presp.hovered() {
                                         pill_hover()
                                     } else if self.assistant.byok.provider.is_byok() {
-                                        Color32::from_rgb(36, 46, 62)
+                                        if theme::is_dark() {
+                                            Color32::from_rgb(36, 46, 62)
+                                        } else {
+                                            Color32::from_rgb(219, 232, 248)
+                                        }
                                     } else {
                                         pill_bg()
                                     },
@@ -1924,6 +1928,7 @@ impl Editor {
                                                 egui::TextEdit::singleline(
                                                     &mut self.assistant.model_filter,
                                                 )
+                                                .id(egui::Id::new("assistant_model_filter"))
                                                 .hint_text("Filter models…"),
                                             );
                                             if icon_btn(
@@ -3278,12 +3283,27 @@ fn model_picker_row(
     resp.clicked()
 }
 
-/// Converts raw Roblox HTTP/Pydantic errors into a concise human-readable line.
+/// Converts raw Roblox/BYOK HTTP or JSON errors into a concise human-readable line.
 fn friendly_error_text(raw: &str) -> String {
     if let Some(json_start) = raw.find('{') {
+        let prefix = raw[..json_start].trim().trim_end_matches(':').trim();
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw[json_start..]) {
             if let Some(msg) = v.get("error").and_then(|s| s.as_str()) {
                 return msg.to_string();
+            }
+            if let Some(msg) = v
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|s| s.as_str())
+            {
+                let clean = msg.trim();
+                if !clean.is_empty() {
+                    return if prefix.is_empty() {
+                        truncate_label(clean, 220)
+                    } else {
+                        truncate_label(&format!("{prefix}: {clean}"), 220)
+                    };
+                }
             }
             if let Some(arr) = v.get("detail").and_then(|d| d.as_array()) {
                 if let Some(first) = arr.first() {
@@ -4289,5 +4309,19 @@ mod tests {
         let id2 = egui::Id::new("test_assistant_paste_single");
         assert!(paste_text_into_edit(&ctx, id2, &mut single, " a\nb", true));
         assert_eq!(single, "prefix a b");
+    }
+
+    #[test]
+    fn friendly_error_text_unwraps_nested_provider_errors() {
+        let anthropic = r#"Anthropic HTTP 400: {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#;
+        assert_eq!(
+            friendly_error_text(anthropic),
+            "Anthropic HTTP 400: Your credit balance is too low to access the Anthropic API."
+        );
+        let gemini = r#"Gemini HTTP 503: {"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}"#;
+        assert_eq!(
+            friendly_error_text(gemini),
+            "Gemini HTTP 503: This model is currently experiencing high demand."
+        );
     }
 }

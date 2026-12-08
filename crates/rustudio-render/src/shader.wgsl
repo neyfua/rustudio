@@ -1027,7 +1027,14 @@ fn brdf_ab(rough: f32, nv: f32) -> vec2<f32> {
 /// the skylight (HQ part FS).
 fn env_reflect(r: vec3<f32>, rough: f32, sky: f32, sharp: bool) -> vec3<f32> {
     let m = select(rough * ENV_SPEC_MIP_PER_ROUGHNESS, 0.0, sharp);
-    let tint = mix(g.sky_grad[1].rgb, g.sky_grad[0].rgb, clamp(r.y * ENV_REFLECT_UP_GAIN, 0.0, 1.0));
+    // When Atmosphere is active (`atmos_glare.w > 0.5`), `render.rs` already
+    // bakes `sky_grad` (`c0`/`c1`) into the prefiltered Atmosphere cubemap
+    // mips, so don't multiply by `tint` a second time.
+    let tint = select(
+        mix(g.sky_grad[1].rgb, g.sky_grad[0].rgb, clamp(r.y * ENV_REFLECT_UP_GAIN, 0.0, 1.0)),
+        vec3<f32>(1.0),
+        g.atmos_glare.w > 0.5,
+    );
     let outside = env_sky_lod(r, m) * tint;
 //#if STANDARD_BINDINGS
     let top_i = f32(textureNumLevels(indoor_tex)) - 1.0;

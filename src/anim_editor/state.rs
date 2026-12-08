@@ -769,6 +769,8 @@ pub enum ActiveDialog {
 #[derive(Debug, Clone, Default)]
 pub struct MenuState {
     pub show_clip_menu: bool,
+    pub show_clip_selector: bool,
+    pub clip_selector_filter: String,
     pub show_settings_menu: bool,
     pub show_track_menu: bool,
     pub show_timeline_menu: bool,
@@ -1009,6 +1011,14 @@ pub struct RigAnimSaveEntry {
     pub timestamp_tag: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceAnimEntry {
+    pub anim_ref: Ref,
+    pub name: String,
+    pub location: String,
+    pub is_curve: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RigCache {
     pub root_ref: Option<Ref>,
@@ -1038,6 +1048,7 @@ pub struct RigCache {
     pub initial_part_cframes: HashMap<Ref, Xform>,
     pub anim_saves: Vec<RigAnimSaveEntry>,
     pub legacy_anim_saves: Vec<RigAnimSaveEntry>,
+    pub compatible_place_anims: Vec<PlaceAnimEntry>,
     pub has_humanoid: bool,
     pub humanoid_walkspeed: Option<f32>,
     pub validation_issues: Vec<RigValidationIssue>,
@@ -1083,6 +1094,10 @@ pub struct EditorState {
     // Layout & scrolling
     pub track_list_width: f32,
     pub top_track_index: usize,
+    /// Fractional vertical scroll accumulator (logical px) so slow touch
+    /// drags accumulate cleanly across frames instead of dropping sub-threshold
+    /// deltas.
+    pub scroll_accum_y: f32,
 
     // Track list & selection
     pub tracks: Vec<TrackListEntry>,
@@ -1107,6 +1122,7 @@ pub struct EditorState {
 
     // Document, undo/redo, notifications, dialogs, menus
     pub animation_data: Option<AnimationData>,
+    pub active_clip_ref: Option<Ref>,
     pub history: HistoryState,
     pub notifications: NotificationsState,
     pub toast: ToastState,
@@ -1151,6 +1167,7 @@ impl Default for EditorState {
 
             track_list_width: TRACK_LIST_START_WIDTH,
             top_track_index: 1,
+            scroll_accum_y: 0.0,
 
             tracks: Vec::new(),
             unused_tracks: Vec::new(),
@@ -1171,6 +1188,7 @@ impl Default for EditorState {
             right_click_context: RightClickContextInfo::default(),
 
             animation_data: None,
+            active_clip_ref: None,
             history: HistoryState::default(),
             notifications: NotificationsState::default(),
             toast: ToastState::default(),
@@ -1246,5 +1264,50 @@ impl EditorState {
                 }
             }
         }
+    }
+
+    /// Accumulates vertical scroll pixels (from mouse wheel or slow touch drag)
+    /// and advances `top_track_index` whenever the accumulated delta reaches a
+    /// row step, so slow finger drags (< 0.5 px/frame) never get dropped.
+    pub fn apply_vertical_scroll(&mut self, scroll_y: f32, row_height: f32, max_top: usize) {
+        if scroll_y == 0.0 || !scroll_y.is_finite() {
+            return;
+        }
+        if self.scroll_accum_y != 0.0 && self.scroll_accum_y.signum() != scroll_y.signum() {
+            self.scroll_accum_y = 0.0;
+        }
+        self.scroll_accum_y += scroll_y;
+        let step_px = (row_height * 0.65).max(12.0);
+        let steps = (self.scroll_accum_y / step_px).trunc() as isize;
+        if steps != 0 {
+            self.scroll_accum_y -= (steps as f32) * step_px;
+            let cur = self.top_track_index.max(1) as isize;
+            let next = (cur - steps).clamp(1, max_top.max(1) as isize) as usize;
+            if next == self.top_track_index {
+                self.scroll_accum_y = 0.0;
+            }
+            self.top_track_index = next;
+        }
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::*;
+
+    #[test]
+    fn slow_subpixel_touch_drags_accumulate_into_row_steps() {
+        let mut st = EditorState::new();
+        assert_eq!(st.top_track_index, 1);
+        // Simulate a slow finger dragging upward at 0.4 px/frame (previously dropped by > 0.5 guard).
+        for _ in 0..45 {
+            st.apply_vertical_scroll(-0.4, 24.0, 20);
+        }
+        assert_eq!(st.top_track_index, 2, "45 * 0.4 = 18 px should advance 1 row");
+        // Reversing direction clears leftover remainder and scrolls back cleanly.
+        for _ in 0..45 {
+            st.apply_vertical_scroll(0.4, 24.0, 20);
+        }
+        assert_eq!(st.top_track_index, 1);
     }
 }

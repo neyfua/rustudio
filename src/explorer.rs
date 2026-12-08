@@ -541,7 +541,7 @@ impl Editor {
                         });
                     if esc {
                         cancel = true;
-                    } else if enter || clicked_out {
+                    } else if enter || (!grace && (edit.lost_focus() || clicked_out)) {
                         commit = true;
                     }
                 }
@@ -619,7 +619,11 @@ impl Editor {
                 rows
             }
         };
-        if self.explorer.focused && self.explorer.renaming.is_none() && !ui.ctx().egui_wants_keyboard_input() {
+        if self.explorer.focused
+            && self.explorer.renaming.is_none()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && !self.plugin_ui.has_text_focus()
+        {
             self.explorer_keys(ui, &rows);
         }
         // show_rows spaces rows by row height + item spacing: zero the
@@ -1536,6 +1540,10 @@ impl Editor {
                 actions.push(RowAction::Action("focus"));
                 ui.close();
             }
+            if item(ui, "Add Comment…", true) {
+                actions.push(RowAction::OpenComments(r));
+                ui.close();
+            }
             item(ui, "Show Orientation Indicator", false);
             ui.separator();
             item(ui, "Convert to Package", false);
@@ -1754,6 +1762,10 @@ impl Editor {
                 self.bytecode_panel.inspect_script(r, false);
                 self.ui.panel_requests.push((crate::app::Tab::Bytecode, Some(true)));
             }
+            RowAction::OpenComments(r) => {
+                self.part_comments.open_composer(r);
+                self.switch_to_viewport = true;
+            }
             RowAction::ToggleShowDevelopmentGui => {
                 let next = !self.starter_gui_shown();
                 self.set_starter_gui_shown(next);
@@ -1794,6 +1806,7 @@ enum RowAction {
     SelectChildren(Ref),
     OpenScript(Ref),
     ViewBytecode(Ref),
+    OpenComments(Ref),
     ToggleShowDevelopmentGui,
     AddonContextAction(String, Ref, Vec<Ref>),
 }

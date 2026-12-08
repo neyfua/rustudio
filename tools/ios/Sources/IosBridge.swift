@@ -30,6 +30,488 @@ private typealias OrigCanPerformImp = @convention(c) (
     UnsafeMutableRawPointer?
 ) -> Bool
 
+private typealias OrigBoolNoArgImp = @convention(c) (
+    UnsafeMutableRawPointer,
+    Selector
+) -> Bool
+
+private final class RustudioIosTextPosition: UITextPosition {
+    let offset: Int
+
+    init(offset: Int) {
+        self.offset = offset
+        super.init()
+    }
+}
+
+private final class RustudioIosTextRange: UITextRange {
+    let startPos: RustudioIosTextPosition
+    let endPos: RustudioIosTextPosition
+
+    init(start: Int, end: Int) {
+        let lo = min(start, end)
+        let hi = max(start, end)
+        self.startPos = RustudioIosTextPosition(offset: lo)
+        self.endPos = RustudioIosTextPosition(offset: hi)
+        super.init()
+    }
+
+    override var start: UITextPosition { startPos }
+    override var end: UITextPosition { endPos }
+    override var isEmpty: Bool { startPos.offset == endPos.offset }
+}
+
+/// Invisible full-bounds `UITextInput` responder that owns the iOS/iPadOS
+/// software keyboard session so Rustudio gets:
+/// - Native iPadOS shortcut bar (`inputAssistantItem`) / iPhone toolbar
+///   (`inputAccessoryView`) with Undo, Redo, Select All, Cut, Copy, Paste, Done
+/// - Spacebar trackpad floating cursor (`begin/update/endFloatingCursor`)
+/// - Marked-text / IME composition support and reliable Return key delivery
+private final class RustudioIosTextInputView: UIView, UITextInput {
+    weak var bridge: RustudioIosBridge?
+    weak var inputDelegate: UITextInputDelegate?
+    var markedTextStyle: [NSAttributedString.Key: Any]?
+
+    private var markedText: String = ""
+    private var floatingLastPoint: CGPoint?
+    private var floatingAccumX: CGFloat = 0
+    private var floatingAccumY: CGFloat = 0
+    private let floatingHaptic = UISelectionFeedbackGenerator()
+    private var accessoryToolbar: UIToolbar?
+    private var inputTokenizerStorage: UITextInputStringTokenizer!
+
+    // UITextInputTraits — keep code/identifiers untouched by OS autocorrect.
+    var autocapitalizationType: UITextAutocapitalizationType = .none
+    var autocorrectionType: UITextAutocorrectionType = .no
+    var spellCheckingType: UITextSpellCheckingType = .no
+    var smartQuotesType: UITextSmartQuotesType = .no
+    var smartDashesType: UITextSmartDashesType = .no
+    var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
+    var keyboardType: UIKeyboardType = .default
+    var returnKeyType: UIReturnKeyType = .default
+
+    var hasActiveMarkedText: Bool { !markedText.isEmpty }
+
+    init(bridge: RustudioIosBridge) {
+        self.bridge = bridge
+        super.init(frame: .zero)
+        self.isUserInteractionEnabled = false
+        self.backgroundColor = .clear
+        self.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        self.inputTokenizerStorage = UITextInputStringTokenizer(textInput: self)
+        configureInputBar()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    override var inputAccessoryView: UIView? {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            return nil
+        }
+        return accessoryToolbar
+    }
+
+    override func resignFirstResponder() -> Bool {
+        markedText = ""
+        endFloatingCursor()
+        return super.resignFirstResponder()
+    }
+
+    private func makeBarItem(
+        title: String,
+        systemImage: String,
+        action: Selector
+    ) -> UIBarButtonItem {
+        let item: UIBarButtonItem
+        if let image = UIImage(systemName: systemImage) {
+            item = UIBarButtonItem(image: image, style: .plain, target: self, action: action)
+            item.accessibilityLabel = title
+        } else {
+            item = UIBarButtonItem(title: title, style: .plain, target: self, action: action)
+        }
+        return item
+    }
+
+    private func configureInputBar() {
+        let undo = makeBarItem(title: "Undo", systemImage: "arrow.uturn.backward", action: #selector(handleUndoAction))
+        let redo = makeBarItem(title: "Redo", systemImage: "arrow.uturn.forward", action: #selector(handleRedoAction))
+        let selectAllItem = makeBarItem(title: "Select All", systemImage: "selection.pin.in.out", action: #selector(handleSelectAllAction))
+        let cutItem = makeBarItem(title: "Cut", systemImage: "scissors", action: #selector(handleCutAction))
+        let copyItem = makeBarItem(title: "Copy", systemImage: "doc.on.doc", action: #selector(handleCopyAction))
+        let pasteItem = makeBarItem(title: "Paste", systemImage: "doc.on.clipboard", action: #selector(handlePasteAction))
+        let dismissItem = makeBarItem(title: "Hide Keyboard", systemImage: "keyboard.chevron.compact.down", action: #selector(handleDismissKeyboardAction))
+
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            inputAssistantItem.leadingBarButtonGroups = [
+                UIBarButtonItemGroup(barButtonItems: [undo, redo], representativeItem: nil),
+            ]
+            inputAssistantItem.trailingBarButtonGroups = [
+                UIBarButtonItemGroup(
+                    barButtonItems: [selectAllItem, cutItem, copyItem, pasteItem, dismissItem],
+                    representativeItem: nil
+                ),
+            ]
+            accessoryToolbar = nil
+        } else {
+            let toolbar = UIToolbar(frame: CGRect(x: 0, y: 0, width: UIScreen.main.bounds.width, height: 44))
+            toolbar.barStyle = .default
+            toolbar.isTranslucent = true
+            let flex = { UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil) }
+            toolbar.items = [
+                undo,
+                flex(),
+                redo,
+                flex(),
+                selectAllItem,
+                flex(),
+                cutItem,
+                flex(),
+                copyItem,
+                flex(),
+                pasteItem,
+                flex(),
+                dismissItem,
+            ]
+            toolbar.sizeToFit()
+            accessoryToolbar = toolbar
+        }
+    }
+
+    @objc private func handleUndoAction() {
+        bridge?.enqueueSimpleAction("A:undo")
+    }
+
+    @objc private func handleRedoAction() {
+        bridge?.enqueueSimpleAction("A:redo")
+    }
+
+    @objc private func handleSelectAllAction() {
+        bridge?.enqueueSimpleAction("A:select_all")
+    }
+
+    @objc private func handleCutAction() {
+        bridge?.enqueueSimpleAction("A:cut")
+    }
+
+    @objc private func handleCopyAction() {
+        bridge?.enqueueSimpleAction("A:copy")
+    }
+
+    @objc private func handlePasteAction() {
+        bridge?.enqueuePaste(shift: false)
+    }
+
+    @objc private func handleDismissKeyboardAction() {
+        bridge?.dismissKeyboardFromBar()
+    }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if bridge?.canPerformEditAction(action) == true {
+            return true
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func copy(_ sender: Any?) {
+        bridge?.enqueueSimpleAction("A:copy")
+    }
+
+    override func cut(_ sender: Any?) {
+        bridge?.enqueueSimpleAction("A:cut")
+    }
+
+    override func paste(_ sender: Any?) {
+        bridge?.enqueuePaste(shift: false)
+    }
+
+    override func selectAll(_ sender: Any?) {
+        bridge?.enqueueSimpleAction("A:select_all")
+    }
+
+    // Virtual document: " " + markedText + " "
+    // Having a non-empty sentinel character on both sides of the caret ensures
+    // UIKit always enables Backspace and Spacebar trackpad cursor dragging.
+    private var virtualDocument: String {
+        " " + markedText + " "
+    }
+
+    private var docUtf16Length: Int {
+        2 + markedText.utf16.count
+    }
+
+    private var defaultCaretOffset: Int {
+        1 + markedText.utf16.count
+    }
+
+    private func clampOffset(_ offset: Int) -> Int {
+        max(0, min(docUtf16Length, offset))
+    }
+
+    private func flushMarkedTextToBackspace() {
+        let count = markedText.unicodeScalars.count
+        markedText = ""
+        if count > 0 {
+            bridge?.enqueueBackspace(count: count)
+        }
+    }
+
+    // MARK: - UIKeyInput
+
+    var hasText: Bool { true }
+
+    func insertText(_ text: String) {
+        flushMarkedTextToBackspace()
+        guard !text.isEmpty else { return }
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\u{3}", with: "\n")
+        let parts = normalized.split(separator: "\n", omittingEmptySubsequences: false)
+        for (idx, part) in parts.enumerated() {
+            if !part.isEmpty {
+                bridge?.enqueueTextInput(String(part))
+            }
+            if idx + 1 < parts.count {
+                bridge?.enqueueKeyTap(usage: 0x28, mods: 0)
+            }
+        }
+    }
+
+    func deleteBackward() {
+        if !markedText.isEmpty {
+            let removed = markedText.removeLast()
+            let count = max(1, removed.unicodeScalars.count)
+            bridge?.enqueueBackspace(count: count)
+        } else {
+            bridge?.enqueueBackspace(count: 1)
+        }
+    }
+
+    // MARK: - UITextInput
+
+    var beginningOfDocument: UITextPosition {
+        RustudioIosTextPosition(offset: 0)
+    }
+
+    var endOfDocument: UITextPosition {
+        RustudioIosTextPosition(offset: docUtf16Length)
+    }
+
+    var selectedTextRange: UITextRange? {
+        get {
+            let pos = defaultCaretOffset
+            return RustudioIosTextRange(start: pos, end: pos)
+        }
+        set {
+            // Selection state lives in egui/Rust.
+        }
+    }
+
+    var markedTextRange: UITextRange? {
+        guard !markedText.isEmpty else { return nil }
+        return RustudioIosTextRange(start: 1, end: 1 + markedText.utf16.count)
+    }
+
+    var tokenizer: UITextInputTokenizer {
+        inputTokenizerStorage
+    }
+
+    func text(in range: UITextRange) -> String? {
+        guard let r = range as? RustudioIosTextRange else { return nil }
+        let doc = virtualDocument
+        let utf16 = doc.utf16
+        let start = clampOffset(r.startPos.offset)
+        let end = clampOffset(r.endPos.offset)
+        guard start <= end,
+              let sIdx = utf16.index(utf16.startIndex, offsetBy: start, limitedBy: utf16.endIndex),
+              let eIdx = utf16.index(utf16.startIndex, offsetBy: end, limitedBy: utf16.endIndex)
+        else { return "" }
+        return String(utf16[sIdx..<eIdx])
+    }
+
+    func replace(_ range: UITextRange, withText text: String) {
+        insertText(text)
+    }
+
+    func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+        let next = markedText ?? ""
+        flushMarkedTextToBackspace()
+        self.markedText = next
+        if !next.isEmpty {
+            bridge?.enqueueTextInput(next)
+        }
+    }
+
+    func unmarkText() {
+        markedText = ""
+    }
+
+    func textRange(from fromPosition: UITextPosition, to toPosition: UITextPosition) -> UITextRange? {
+        guard let a = fromPosition as? RustudioIosTextPosition,
+              let b = toPosition as? RustudioIosTextPosition
+        else { return nil }
+        return RustudioIosTextRange(start: clampOffset(a.offset), end: clampOffset(b.offset))
+    }
+
+    func position(from position: UITextPosition, offset: Int) -> UITextPosition? {
+        guard let p = position as? RustudioIosTextPosition else { return nil }
+        let target = p.offset + offset
+        guard target >= 0 && target <= docUtf16Length else { return nil }
+        return RustudioIosTextPosition(offset: target)
+    }
+
+    func position(from position: UITextPosition, in direction: UITextLayoutDirection, offset: Int) -> UITextPosition? {
+        let delta: Int
+        switch direction {
+        case .left, .up:
+            delta = -offset
+        case .right, .down:
+            delta = offset
+        @unknown default:
+            delta = offset
+        }
+        return self.position(from: position, offset: delta)
+    }
+
+    func compare(_ position: UITextPosition, to other: UITextPosition) -> ComparisonResult {
+        guard let a = position as? RustudioIosTextPosition,
+              let b = other as? RustudioIosTextPosition
+        else { return .orderedSame }
+        if a.offset < b.offset { return .orderedAscending }
+        if a.offset > b.offset { return .orderedDescending }
+        return .orderedSame
+    }
+
+    func offset(from: UITextPosition, to toPosition: UITextPosition) -> Int {
+        guard let a = from as? RustudioIosTextPosition,
+              let b = toPosition as? RustudioIosTextPosition
+        else { return 0 }
+        return b.offset - a.offset
+    }
+
+    func position(within range: UITextRange, farthestIn direction: UITextLayoutDirection) -> UITextPosition? {
+        guard let r = range as? RustudioIosTextRange else { return nil }
+        switch direction {
+        case .left, .up:
+            return r.startPos
+        case .right, .down:
+            return r.endPos
+        @unknown default:
+            return r.endPos
+        }
+    }
+
+    func characterRange(byExtending position: UITextPosition, in direction: UITextLayoutDirection) -> UITextRange? {
+        guard let p = position as? RustudioIosTextPosition else { return nil }
+        switch direction {
+        case .left, .up:
+            return RustudioIosTextRange(start: 0, end: clampOffset(p.offset))
+        case .right, .down:
+            return RustudioIosTextRange(start: clampOffset(p.offset), end: docUtf16Length)
+        @unknown default:
+            return RustudioIosTextRange(start: clampOffset(p.offset), end: docUtf16Length)
+        }
+    }
+
+    func baseWritingDirection(for position: UITextPosition, in direction: UITextStorageDirection) -> NSWritingDirection {
+        .leftToRight
+    }
+
+    func setBaseWritingDirection(_ writingDirection: NSWritingDirection, for range: UITextRange) {}
+
+    func firstRect(for range: UITextRange) -> CGRect {
+        CGRect(x: bounds.midX, y: bounds.midY, width: 2, height: 20)
+    }
+
+    func caretRect(for position: UITextPosition) -> CGRect {
+        CGRect(x: bounds.midX, y: bounds.midY, width: 2, height: 20)
+    }
+
+    func selectionRects(for range: UITextRange) -> [UITextSelectionRect] {
+        []
+    }
+
+    func closestPosition(to point: CGPoint) -> UITextPosition? {
+        RustudioIosTextPosition(offset: defaultCaretOffset)
+    }
+
+    func closestPosition(to point: CGPoint, within range: UITextRange) -> UITextPosition? {
+        range.end
+    }
+
+    func characterRange(at point: CGPoint) -> UITextRange? {
+        selectedTextRange
+    }
+
+    // MARK: - Spacebar Trackpad Floating Cursor
+
+    func beginFloatingCursor(at point: CGPoint) {
+        guard point.x.isFinite && point.y.isFinite else { return }
+        floatingLastPoint = point
+        floatingAccumX = 0
+        floatingAccumY = 0
+        floatingHaptic.prepare()
+    }
+
+    func updateFloatingCursor(at point: CGPoint) {
+        guard point.x.isFinite && point.y.isFinite else { return }
+        guard let last = floatingLastPoint else {
+            floatingLastPoint = point
+            return
+        }
+        floatingLastPoint = point
+        floatingAccumX += point.x - last.x
+        floatingAccumY += point.y - last.y
+
+        let stepX: CGFloat = 11.0
+        let stepY: CGFloat = 20.0
+        var moved = false
+
+        var hSteps = 0
+        while floatingAccumX >= stepX && hSteps < 8 {
+            floatingAccumX -= stepX
+            bridge?.enqueueKeyTap(usage: 0x4F, mods: 0) // ArrowRight
+            moved = true
+            hSteps += 1
+        }
+        while floatingAccumX <= -stepX && hSteps < 8 {
+            floatingAccumX += stepX
+            bridge?.enqueueKeyTap(usage: 0x50, mods: 0) // ArrowLeft
+            moved = true
+            hSteps += 1
+        }
+
+        var vSteps = 0
+        while floatingAccumY >= stepY && vSteps < 8 {
+            floatingAccumY -= stepY
+            bridge?.enqueueKeyTap(usage: 0x51, mods: 0) // ArrowDown
+            moved = true
+            vSteps += 1
+        }
+        while floatingAccumY <= -stepY && vSteps < 8 {
+            floatingAccumY += stepY
+            bridge?.enqueueKeyTap(usage: 0x52, mods: 0) // ArrowUp
+            moved = true
+            vSteps += 1
+        }
+
+        if moved {
+            floatingHaptic.selectionChanged()
+        }
+    }
+
+    func endFloatingCursor() {
+        floatingLastPoint = nil
+        floatingAccumX = 0
+        floatingAccumY = 0
+    }
+}
+
 /// Native UIKit/AVFoundation bridge called from Rust (`crates/rustudio-core/src/ios_ffi.rs`).
 private final class RustudioIosBridge: NSObject {
     static let shared = RustudioIosBridge()
@@ -43,6 +525,9 @@ private final class RustudioIosBridge: NSObject {
     private var textTraitsInstalled = false
     private var windowInputHooksInstalled = false
     private var editActionHooksInstalled = false
+    private var responderHooksInstalled = false
+    private var isRedirectingFirstResponder = false
+    private var textInputView: RustudioIosTextInputView?
     private var hardwareKeyboardConnected = false
     private var sawHardwareKey = false
     private var modifierMask: UInt32 = 0
@@ -315,6 +800,76 @@ private final class RustudioIosBridge: NSObject {
         enqueueInputEvent(action)
     }
 
+    fileprivate func enqueueTextInput(_ text: String) {
+        guard !text.isEmpty else { return }
+        enqueueInputEvent("T:\(text)")
+    }
+
+    fileprivate func enqueueBackspace(count: Int) {
+        let clamped = max(1, min(64, count))
+        enqueueInputEvent("B:\(clamped)")
+    }
+
+    fileprivate func enqueueKeyTap(usage: Int, mods: UInt32) {
+        lock.lock()
+        if pendingInputEvents.count + 2 <= 512 {
+            pendingInputEvents.append("D:\(usage):\(mods):")
+            pendingInputEvents.append("U:\(usage):\(mods):")
+        }
+        lock.unlock()
+        notifyInputWake()
+    }
+
+    fileprivate func dismissKeyboardFromBar() {
+        lock.lock()
+        inputBlurred = true
+        lock.unlock()
+        resignTextInputIfNeeded()
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder),
+            to: nil,
+            from: nil,
+            for: nil
+        )
+        notifyInputWake()
+    }
+
+    fileprivate func ensureTextInputView(in root: UIView) -> RustudioIosTextInputView {
+        if let existing = textInputView {
+            if existing.superview !== root {
+                existing.removeFromSuperview()
+                existing.frame = root.bounds
+                root.addSubview(existing)
+            } else if existing.frame != root.bounds {
+                existing.frame = root.bounds
+            }
+            return existing
+        }
+        let view = RustudioIosTextInputView(bridge: self)
+        view.frame = root.bounds
+        root.addSubview(view)
+        textInputView = view
+        return view
+    }
+
+    @discardableResult
+    fileprivate func activateTextInput(in root: UIView) -> Bool {
+        guard Thread.isMainThread else { return false }
+        guard root.window?.rootViewController?.presentedViewController == nil else { return false }
+        let inputView = ensureTextInputView(in: root)
+        if inputView.isFirstResponder {
+            return true
+        }
+        return inputView.becomeFirstResponder()
+    }
+
+    fileprivate func resignTextInputIfNeeded() {
+        guard Thread.isMainThread else { return }
+        if let inputView = textInputView, inputView.isFirstResponder {
+            inputView.resignFirstResponder()
+        }
+    }
+
     private func releaseAllHardwareKeys() {
         lock.lock()
         let held = heldKeyUsages
@@ -387,6 +942,46 @@ private final class RustudioIosBridge: NSObject {
             class_replaceMethod(viewCls, #selector(UIResponderStandardEditActions.copy(_:)), imp_implementationWithBlock(copyBlock), "v@:@")
             class_replaceMethod(viewCls, #selector(UIResponderStandardEditActions.cut(_:)), imp_implementationWithBlock(cutBlock), "v@:@")
             class_replaceMethod(viewCls, #selector(UIResponderStandardEditActions.selectAll(_:)), imp_implementationWithBlock(selectAllBlock), "v@:@")
+        }
+
+        if !responderHooksInstalled, let root = win.rootViewController?.view {
+            responderHooksInstalled = true
+            let viewCls: AnyClass = type(of: root)
+
+            let becomeSel = #selector(UIResponder.becomeFirstResponder)
+            let origBecome = class_getMethodImplementation(viewCls, becomeSel)
+            let becomeBlock: @convention(block) (AnyObject) -> Bool = { obj in
+                let bridge = RustudioIosBridge.shared
+                if let view = obj as? UIView,
+                   !bridge.isRedirectingFirstResponder,
+                   view.window?.rootViewController?.presentedViewController == nil
+                {
+                    bridge.isRedirectingFirstResponder = true
+                    defer { bridge.isRedirectingFirstResponder = false }
+                    if bridge.activateTextInput(in: view) {
+                        return true
+                    }
+                }
+                guard let origBecome else { return false }
+                let origFn = unsafeBitCast(origBecome, to: OrigBoolNoArgImp.self)
+                return origFn(Unmanaged.passUnretained(obj).toOpaque(), becomeSel)
+            }
+            class_replaceMethod(viewCls, becomeSel, imp_implementationWithBlock(becomeBlock), "B@:")
+
+            let resignSel = #selector(UIResponder.resignFirstResponder)
+            let origResign = class_getMethodImplementation(viewCls, resignSel)
+            let resignBlock: @convention(block) (AnyObject) -> Bool = { obj in
+                let bridge = RustudioIosBridge.shared
+                if !bridge.isRedirectingFirstResponder {
+                    bridge.isRedirectingFirstResponder = true
+                    bridge.resignTextInputIfNeeded()
+                    bridge.isRedirectingFirstResponder = false
+                }
+                guard let origResign else { return true }
+                let origFn = unsafeBitCast(origResign, to: OrigBoolNoArgImp.self)
+                return origFn(Unmanaged.passUnretained(obj).toOpaque(), resignSel)
+            }
+            class_replaceMethod(viewCls, resignSel, imp_implementationWithBlock(resignBlock), "B@:")
         }
 
         if !windowInputHooksInstalled {
@@ -465,7 +1060,10 @@ private final class RustudioIosBridge: NSObject {
 
     fileprivate func handlePresses(window: UIWindow, presses: NSSet, phase: UInt8) -> Set<UIPress> {
         var unhandled = Set<UIPress>()
-        let textFocused = window.rootViewController?.view?.isFirstResponder == true
+        let textFocused =
+            (window.rootViewController?.view?.isFirstResponder == true)
+            || (textInputView?.isFirstResponder == true)
+        let hasMarkedText = textInputView?.hasActiveMarkedText == true
         var wakeNeeded = false
 
         for case let press as UIPress in presses {
@@ -542,13 +1140,15 @@ private final class RustudioIosBridge: NSObject {
             }
 
             if textFocused {
-                // Let WinitView's UIKeyInput handle plain/Shift/Option typing,
-                // plain Return, and plain/Shift Backspace (preserves dead keys,
-                // accents, and OS key-repeat with zero double-input).
+                // Let `RustudioIosTextInputView` (`UITextInput`) handle plain/Shift/Option
+                // typing and plain/Shift Backspace (preserves dead keys, accents, CJK
+                // composition, and OS key-repeat with zero double-input).
+                // Intercept plain Return directly unless an IME composition is active, so
+                // iPadOS hardware keyboard Return can never be dropped by focus navigation.
                 let interceptInText =
                     (mods & (2 | 8)) != 0
                     || Self.isTextControlKey(usage)
-                    || ((usage == 0x28 || usage == 0x58) && mods != 0)
+                    || ((usage == 0x28 || usage == 0x58) && (mods != 0 || !hasMarkedText))
                     || (usage == 0x2A && (mods & (2 | 4 | 8)) != 0)
                 if !interceptInText {
                     unhandled.insert(press)
@@ -702,24 +1302,48 @@ private final class RustudioIosBridge: NSObject {
     }
 
     func retainScopedURL(_ url: URL) -> String {
-        _ = url.startAccessingSecurityScopedResource()
-        lock.lock()
-        activeScopedURLs.append(url)
-        lock.unlock()
-        if FileManager.default.isReadableFile(atPath: url.path) {
-            return url.path
+        let accessed = url.startAccessingSecurityScopedResource()
+        let path = url.path
+        let tmpRoot = NSTemporaryDirectory()
+        // UIDocumentPickerViewController(..., asCopy: true) places the picked
+        // file inside an ephemeral `tmp/...-Inbox/` directory that UIKit can
+        // purge shortly after the delegate callback returns. Always copy those
+        // ephemeral files into `Documents/Imported/` before handing the path to
+        // Rust so opening them asynchronously never races UIKit cleanup.
+        let isEphemeralCopy = path.hasPrefix(tmpRoot) || path.contains("-Inbox/")
+        if !isEphemeralCopy && FileManager.default.isReadableFile(atPath: path) {
+            lock.lock()
+            activeScopedURLs.append(url)
+            lock.unlock()
+            return path
         }
-        // Fallback: copy into Documents/Imported so Rust can open it cleanly.
         if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
             let imported = docs.appendingPathComponent("Imported", isDirectory: true)
             try? FileManager.default.createDirectory(at: imported, withIntermediateDirectories: true)
-            let dest = imported.appendingPathComponent(url.lastPathComponent)
+            let stamp = Int64(Date().timeIntervalSince1970 * 1000.0)
+            let slotDir = imported.appendingPathComponent("pick_\(stamp)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: slotDir, withIntermediateDirectories: true)
+            let dest = slotDir.appendingPathComponent(url.lastPathComponent)
             try? FileManager.default.removeItem(at: dest)
+            let copied: Bool
             if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
+                copied = true
+            } else if let data = try? Data(contentsOf: url), (try? data.write(to: dest, options: .atomic)) != nil {
+                copied = true
+            } else {
+                copied = false
+            }
+            if copied {
+                if accessed {
+                    url.stopAccessingSecurityScopedResource()
+                }
                 return dest.path
             }
         }
-        return url.path
+        lock.lock()
+        activeScopedURLs.append(url)
+        lock.unlock()
+        return path
     }
 
     func showKeyboard() {
@@ -729,13 +1353,14 @@ private final class RustudioIosBridge: NSObject {
         DispatchQueue.main.async {
             self.configureTextInputTraitsIfNeeded()
             if let root = self.activeWindow()?.rootViewController?.view {
-                root.becomeFirstResponder()
+                self.activateTextInput(in: root)
             }
         }
     }
 
     func hideKeyboard() {
         DispatchQueue.main.async {
+            self.resignTextInputIfNeeded()
             UIApplication.shared.sendAction(
                 #selector(UIResponder.resignFirstResponder),
                 to: nil,
@@ -850,6 +1475,7 @@ private final class RustudioIosBridge: NSObject {
             let types: [UTType] = isFolder ? [.folder] : self.contentTypes(from: extensionsCsv)
             let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: !isFolder)
             picker.allowsMultipleSelection = allowMulti
+            picker.shouldShowFileExtensions = true
 
             let coord = DocumentPickerCoordinator { [weak self] urls in
                 guard let self else {
@@ -862,6 +1488,7 @@ private final class RustudioIosBridge: NSObject {
             }
             self.activePickerDelegate = coord
             picker.delegate = coord
+            picker.presentationController?.delegate = coord
             presenter.present(picker, animated: true)
         }
 
@@ -916,6 +1543,7 @@ private final class RustudioIosBridge: NSObject {
             }
             self.activePickerDelegate = coord
             picker.delegate = coord
+            picker.presentationController?.delegate = coord
             presenter.present(picker, animated: true)
         })
 
@@ -953,7 +1581,7 @@ private final class RustudioIosBridge: NSObject {
     }
 }
 
-private final class DocumentPickerCoordinator: NSObject, UIDocumentPickerDelegate {
+private final class DocumentPickerCoordinator: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
     private let completion: ([URL]) -> Void
     private var completed = false
 
@@ -972,6 +1600,10 @@ private final class DocumentPickerCoordinator: NSObject, UIDocumentPickerDelegat
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        finish([])
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
         finish([])
     }
 }

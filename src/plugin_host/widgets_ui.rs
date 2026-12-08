@@ -538,6 +538,12 @@ impl PluginUi {
         self.text_focus.is_some() || self.core.focus.is_some()
     }
 
+    /// True when the primary mouse/touch button is currently held on the
+    /// 3D viewport for an active plugin (`PluginMouse.Button1Down`).
+    pub fn view_primary_down(&self) -> bool {
+        self.view_buttons[0]
+    }
+
     /// Returns the plugin `CoreGui` object under `p`, if any (e.g. F3X toolbars
     /// or Eclipse Animator overlays drawn over the viewport).
     pub fn core_object_at(&self, p: egui::Pos2) -> Option<Ref> {
@@ -672,6 +678,45 @@ fn widget_alive(d: &Document, r: Ref) -> bool {
     r.is_some() && d.dom.get_by_ref(r).is_some_and(|i| i.parent().is_some())
 }
 
+/// Maps a Roblox `KeyCode` name to the legacy single-character string delivered
+/// by `PluginMouse.KeyDown` / `PluginMouse.KeyUp` (parity with Roblox Studio's
+/// `KeyCode.Value < 256` ASCII mapping).
+fn plugin_mouse_key_char(name: &str) -> Option<String> {
+    if name.len() == 1 {
+        return Some(name.to_ascii_lowercase());
+    }
+    let ch = match name {
+        "Zero" => "0",
+        "One" => "1",
+        "Two" => "2",
+        "Three" => "3",
+        "Four" => "4",
+        "Five" => "5",
+        "Six" => "6",
+        "Seven" => "7",
+        "Eight" => "8",
+        "Nine" => "9",
+        "Space" => " ",
+        "Return" => "\r",
+        "Tab" => "\t",
+        "Backspace" => "\x08",
+        "Escape" => "\x1b",
+        "Minus" => "-",
+        "Equals" => "=",
+        "LeftBracket" => "[",
+        "RightBracket" => "]",
+        "BackSlash" => "\\",
+        "Semicolon" => ";",
+        "Quote" => "'",
+        "Backquote" => "`",
+        "Comma" => ",",
+        "Period" => ".",
+        "Slash" => "/",
+        "Plus" => "+",
+        _ => return None,
+    };
+    Some(ch.to_string())
+}
 fn key_name(k: egui::Key) -> Option<&'static str> {
     use egui::Key::*;
     Some(match k {
@@ -1145,8 +1190,15 @@ impl Editor {
             }
         }
         // Panels to open / close (the dock does it at the end of the frame).
+        // On Mobile UI, plugin widgets are rendered as floating windows by
+        // `mobile_plugin_widgets_ui` rather than desktop `egui_dock` tabs.
+        let mobile_on = rustudio_core::rustudio_settings::mobile_ui();
+        let cur_frame = self.plugin_ui.frame;
         for (i, s) in self.plugin_ui.slots.iter_mut().enumerate() {
-            if s.want != s.open && s.asked != Some(s.want) {
+            if s.focused && cur_frame.saturating_sub(s.drawn) > 1 {
+                s.focused = false;
+            }
+            if !mobile_on && s.want != s.open && s.asked != Some(s.want) {
                 s.asked = Some(s.want);
                 self.ui.panel_requests.push((Tab::Plugin(i as u32), Some(s.want)));
             }
@@ -1393,6 +1445,7 @@ impl Editor {
         });
         let joy_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_joystick_area"));
         let alt_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_altitude_area"));
+        let exclusive_user_plugin = self.plugins.has_exclusive_user_plugin();
         let allow_joy_pass = !self.mobile_ui.joystick_active;
         self.plugin_ui.core.pass_through_layers.clear();
         if allow_joy_pass {
@@ -1406,7 +1459,9 @@ impl Editor {
                     || l.order == egui::Order::Background
                     || (allow_joy_pass
                         && (l == joy_layer || l == alt_layer)
-                        && (self.plugin_ui.core_gui_at(p) || self.plugin_ui.core_adornment_at(p, 14.0)))
+                        && ((exclusive_user_plugin && self.mobile_ui.altitude_touch.is_none())
+                            || self.plugin_ui.core_gui_at(p)
+                            || self.plugin_ui.core_adornment_at(p, 14.0)))
             })
         };
         let pointer = resp
@@ -1531,7 +1586,7 @@ impl Editor {
                         _ => None,
                     })
                     .collect();
-                (p, i.pointer.delta() != egui::Vec2::ZERO)
+                (p, i.pointer.delta() != egui::Vec2::ZERO || prev_xy != self.plugin_ui.view.xy)
             });
             // A press on a handle is the handle's: the PluginMouse gets no
             // Button1Down, only the Button1Up (captures/studio-core.txt).
@@ -1573,6 +1628,16 @@ impl Editor {
                 self.plugin_ui.queue.push(In::Mouse("WheelForward", None));
             } else if wheel < 0.0 {
                 self.plugin_ui.queue.push(In::Mouse("WheelBackward", None));
+            }
+            if wheel != 0.0 {
+                self.plugin_ui.queue.push(In::Uis {
+                    state: "Change",
+                    uit: "MouseWheel",
+                    key: "Unknown".into(),
+                    pos: [xy[0], xy[1], wheel.signum()],
+                    delta: [0.0, 0.0],
+                    gp: over_gui,
+                });
             }
             if ctx.input(|i| i.pointer.primary_down()) {
                 took = true;
@@ -1670,8 +1735,13 @@ impl Editor {
             (mods.ctrl || mods.command, "LeftControl"),
             (mods.alt, "LeftAlt"),
         ];
-        // (keys typed into a widget aren't UserInputService's either)
-        let in_widget = self.plugin_ui.slots.iter().any(|s| s.focused);
+        // (keys typed into a widget aren't UserInputService's either — except
+        // when the user is hovering/working in the 3D viewport with an active
+        // exclusive user plugin and no widget TextBox has keyboard focus)
+        let vp_exclusive = !text_box
+            && self.plugins.has_exclusive_user_plugin()
+            && self.plugin_ui.view.xy.is_some();
+        let in_widget = !vp_exclusive && self.plugin_ui.slots.iter().any(|s| s.focused);
         if ctx.egui_wants_keyboard_input() && !text_box {
             // Release any modifier that went up while an egui text field had
             // focus so plugins don't see Alt/Ctrl/Shift stuck down afterward.
@@ -1737,8 +1807,7 @@ impl Editor {
             }
             // The PluginMouse's KeyDown before UserInputService's InputBegan.
             if active && !text_box && !in_widget {
-                let ch = name.to_lowercase();
-                if ch.len() == 1 {
+                if let Some(ch) = plugin_mouse_key_char(name) {
                     self.plugin_ui
                         .queue
                         .push(In::Mouse(if down { "KeyDown" } else { "KeyUp" }, Some(ch)));

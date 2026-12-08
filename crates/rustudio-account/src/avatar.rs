@@ -13,6 +13,29 @@ use crate::{Error, Result};
 pub const AVATAR_URL: &str = "https://avatar.roblox.com/v2/avatar/users";
 pub const USERNAMES_URL: &str = "https://users.roblox.com/v1/usernames/users";
 
+/// Per-accessory adjustment metadata returned by Roblox's v2 avatar API
+/// (`meta: { position, rotation, scale, order, puffiness }`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AccessoryMeta {
+    pub position: [f32; 3],
+    pub rotation: [f32; 3],
+    pub scale: [f32; 3],
+    pub order: Option<i64>,
+    pub puffiness: Option<f32>,
+}
+
+impl Default for AccessoryMeta {
+    fn default() -> Self {
+        Self {
+            position: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+            order: None,
+            puffiness: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct WornAsset {
     pub id: u64,
@@ -20,6 +43,7 @@ pub struct WornAsset {
     /// Enum.AssetType value (e.g. 11 Shirt, 12 Pants, 8 Hat).
     pub type_id: u32,
     pub type_name: String,
+    pub meta: AccessoryMeta,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -58,6 +82,42 @@ fn animation_type(slot: &str) -> Option<(u32, &'static str)> {
         "mood" => (78, "MoodAnimation"),
         _ => return None,
     })
+}
+
+fn parse_meta_vec3(v: Option<&serde_json::Value>, default: f32) -> [f32; 3] {
+    let Some(v) = v else {
+        return [default; 3];
+    };
+    let read = |upper: &str, lower: &str, idx: usize| -> f32 {
+        let raw = v
+            .get(upper)
+            .or_else(|| v.get(lower))
+            .or_else(|| v.get(idx))
+            .and_then(|n| n.as_f64())
+            .map(|n| n as f32);
+        match raw {
+            Some(x) if x.is_finite() => x,
+            _ => default,
+        }
+    };
+    [read("X", "x", 0), read("Y", "y", 1), read("Z", "z", 2)]
+}
+
+fn parse_meta(v: Option<&serde_json::Value>) -> AccessoryMeta {
+    let Some(m) = v.and_then(|m| m.as_object()) else {
+        return AccessoryMeta::default();
+    };
+    AccessoryMeta {
+        position: parse_meta_vec3(m.get("position"), 0.0),
+        rotation: parse_meta_vec3(m.get("rotation"), 0.0),
+        scale: parse_meta_vec3(m.get("scale"), 1.0),
+        order: m.get("order").and_then(|o| o.as_i64()),
+        puffiness: m
+            .get("puffiness")
+            .and_then(|p| p.as_f64())
+            .map(|p| p as f32)
+            .filter(|p| p.is_finite()),
+    }
 }
 
 /// Parses the v2 avatar JSON (also accepts the older v1 field names).
@@ -102,6 +162,7 @@ pub fn parse_avatar(user_id: u64, v: &serde_json::Value) -> AvatarInfo {
                         name: String::new(),
                         type_id: a.get("assetTypeId").and_then(|i| i.as_u64()).unwrap_or(0) as u32,
                         type_name: String::new(),
+                        meta: parse_meta(a.get("meta")),
                     })
                 })
                 .collect()
@@ -122,6 +183,7 @@ pub fn parse_avatar(user_id: u64, v: &serde_json::Value) -> AvatarInfo {
                 name: String::new(),
                 type_id,
                 type_name: type_name.to_string(),
+                meta: AccessoryMeta::default(),
             });
         }
     }
@@ -147,6 +209,7 @@ pub fn parse_avatar(user_id: u64, v: &serde_json::Value) -> AvatarInfo {
                             .and_then(|n| n.as_str())
                             .unwrap_or("")
                             .to_string(),
+                        meta: parse_meta(a.get("meta")),
                     })
                 })
                 .collect()
@@ -255,5 +318,49 @@ mod tests {
         let mut got: Vec<(u64, &str)> = info.assets.iter().map(|a| (a.id, a.type_name.as_str())).collect();
         got.sort();
         assert_eq!(got, vec![(7, ""), (51001, "IdleAnimation"), (55001, "WalkAnimation")]);
+    }
+
+    #[test]
+    fn parses_v2_accessory_meta_refinements() {
+        let v = serde_json::json!({
+            "playerAvatarType": 3,
+            "assets": [{
+                "id": 999,
+                "name": "ShiftedHat",
+                "assetType": {"id": 8, "name": "Hat"},
+                "meta": {
+                    "position": {"X": 0.25, "Y": -0.5, "Z": 0.1},
+                    "rotation": {"X": 10.0, "Y": 45.0, "Z": -5.0},
+                    "scale": {"X": 1.25, "Y": 0.8, "Z": 1.5},
+                    "order": 3,
+                    "puffiness": 0.75
+                }
+            }]
+        });
+        let info = parse_avatar(42, &v);
+        assert_eq!(info.assets.len(), 1);
+        let m = &info.assets[0].meta;
+        assert_eq!(m.position, [0.25, -0.5, 0.1]);
+        assert_eq!(m.rotation, [10.0, 45.0, -5.0]);
+        assert_eq!(m.scale, [1.25, 0.8, 1.5]);
+        assert_eq!(m.order, Some(3));
+        assert_eq!(m.puffiness, Some(0.75));
+
+        let v_fetch = serde_json::json!({
+            "resolvedAvatarType": "R15",
+            "assetAndAssetTypeIds": [{
+                "assetId": 1001,
+                "assetTypeId": 41,
+                "meta": {
+                    "position": {"x": 0.0, "y": 0.2, "z": 0.0},
+                    "rotation": {"x": 0.0, "y": 90.0, "z": 0.0},
+                    "scale": {"x": 1.4, "y": 1.4, "z": 1.4}
+                }
+            }]
+        });
+        let info2 = parse_avatar(42, &v_fetch);
+        assert_eq!(info2.assets[0].meta.position, [0.0, 0.2, 0.0]);
+        assert_eq!(info2.assets[0].meta.rotation, [0.0, 90.0, 0.0]);
+        assert_eq!(info2.assets[0].meta.scale, [1.4, 1.4, 1.4]);
     }
 }

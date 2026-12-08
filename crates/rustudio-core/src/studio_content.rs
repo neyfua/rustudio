@@ -21,6 +21,8 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 /// (package, folder it unpacks into, relative to the Studio root).
@@ -82,6 +84,13 @@ fn post(err: bool, t: String) {
 pub fn spawn_background_install_if_missing() {}
 
 #[cfg(not(target_arch = "wasm32"))]
+static BG_INSTALL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+#[cfg(not(target_arch = "wasm32"))]
+static BG_INSTALL_LAST_ATTEMPT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+#[cfg(not(target_arch = "wasm32"))]
+const BG_INSTALL_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn spawn_background_install_if_missing() {
     fetch_classic_oof_once();
     if std::env::var_os("RUSTUDIO_NO_STUDIO_FETCH").is_some() {
@@ -93,10 +102,13 @@ pub fn spawn_background_install_if_missing() {
         let need_lp = !has_lua_package_assets(&root);
         let need_ui = !has_studio_ui_textures(&root);
         if root == install_dir() && (need_vs || need_lp || need_ui) {
+            if BG_INSTALL_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+                return;
+            }
             if let Some(marker) = std::fs::read_to_string(root.join(MARKER)).ok() {
                 if let Some(version) = marker.split_whitespace().next().and_then(studio_version) {
                     let version = version.to_owned();
-                    let _ = std::thread::Builder::new().name("studio-content-upgrade".into()).spawn(move || {
+                    let spawned = std::thread::Builder::new().name("studio-content-upgrade".into()).spawn(move || {
                         let a = agent();
                         if need_vs {
                             if let Err(e) = install_view_selector(&a, &version, &root) {
@@ -113,13 +125,33 @@ pub fn spawn_background_install_if_missing() {
                                 post(true, format!("Couldn't download Studio's UI textures: {e}"));
                             }
                         }
+                        BG_INSTALL_IN_FLIGHT.store(false, Ordering::Release);
                     });
+                    if spawned.is_err() {
+                        BG_INSTALL_IN_FLIGHT.store(false, Ordering::Release);
+                    }
+                    return;
                 }
             }
+            BG_INSTALL_IN_FLIGHT.store(false, Ordering::Release);
         }
         return;
     }
-    let _ = std::thread::Builder::new().name("studio-content".into()).spawn(|| {
+    if BG_INSTALL_IN_FLIGHT.load(Ordering::Acquire) {
+        return;
+    }
+    if let Ok(mut last) = BG_INSTALL_LAST_ATTEMPT.lock() {
+        if last.is_some_and(|t| t.elapsed() < BG_INSTALL_RETRY_COOLDOWN) {
+            return;
+        }
+        if BG_INSTALL_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    } else if BG_INSTALL_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("studio-content".into()).spawn(|| {
         post(false, "No Roblox Studio install found: downloading Studio's built-in content (default character, player scripts, fonts, textures, sounds; about 60 MB) from Roblox's CDN…".into());
         match install(&|_| {}) {
             Ok(v) => post(false, format!(
@@ -127,10 +159,14 @@ pub fn spawn_background_install_if_missing() {
                 install_dir().display()
             )),
             Err(e) => post(true, format!(
-                "Couldn't download Studio's built-in content: {e}. Run `rustudio --install-studio-content` to retry, or point RUSTUDIO_STUDIO_DIR at a Studio install."
+                "Couldn't download Studio's built-in content: {e}. Will retry automatically on resume or Play, or run `rustudio --install-studio-content`."
             )),
         }
+        BG_INSTALL_IN_FLIGHT.store(false, Ordering::Release);
     });
+    if spawned.is_err() {
+        BG_INSTALL_IN_FLIGHT.store(false, Ordering::Release);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -144,19 +180,29 @@ fn agent() -> ureq::Agent {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn get(agent: &ureq::Agent, url: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, String> {
-    let mut req = agent.get(url);
-    if let Some((a, b)) = range {
-        req = req.header("Range", &format!("bytes={a}-{b}"));
+    let mut last_err = String::new();
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(u64::from(attempt)));
+        }
+        let mut req = agent.get(url);
+        if let Some((a, b)) = range {
+            req = req.header("Range", &format!("bytes={a}-{b}"));
+        }
+        match req.call() {
+            Ok(mut resp) => {
+                if range.is_some() && resp.status().as_u16() != 206 {
+                    return Err(format!("{url}: no range support (HTTP {})", resp.status()));
+                }
+                match resp.body_mut().with_config().limit(1 << 30).read_to_vec() {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(e) => last_err = format!("{url}: {e}"),
+                }
+            }
+            Err(e) => last_err = format!("{url}: {e}"),
+        }
     }
-    let mut resp = req.call().map_err(|e| format!("{url}: {e}"))?;
-    if range.is_some() && resp.status().as_u16() != 206 {
-        return Err(format!("{url}: no range support (HTTP {})", resp.status()));
-    }
-    resp.body_mut()
-        .with_config()
-        .limit(1 << 30)
-        .read_to_vec()
-        .map_err(|e| format!("{url}: {e}"))
+    Err(last_err)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -384,17 +430,32 @@ pub fn install(progress: &dyn Fn(&str)) -> Result<String, String> {
                 Err(e) => progress(&format!("legacy {path} unavailable: {e}")),
             }
         }
+        // Secondary UI/metadata extras are non-fatal: keep the core default
+        // character, PlayerScripts, textures, and sounds if a range request
+        // fails (they will automatically backfill on the next launch/upgrade).
         progress("downloading Studio View Selector");
-        install_view_selector(&agent, &version, &partial)?;
+        if let Err(e) = install_view_selector(&agent, &version, &partial) {
+            progress(&format!("Studio View Selector unavailable (will retry): {e}"));
+        }
         progress("downloading Studio LuaPackages UI assets");
-        install_lua_package_assets(&agent, &version, &partial)?;
+        if let Err(e) = install_lua_package_assets(&agent, &version, &partial) {
+            progress(&format!("Studio LuaPackages UI assets unavailable (will retry): {e}"));
+        }
         progress("downloading Studio UI textures");
-        install_studio_ui_textures(&agent, &version, &partial)?;
+        if let Err(e) = install_studio_ui_textures(&agent, &version, &partial) {
+            progress(&format!("Studio UI textures unavailable (will retry): {e}"));
+        }
         for (pkg, file) in SINGLE_FILES {
             progress(&format!("fetching {file} from {pkg}"));
             let url = format!("{CDN}/{version}-{pkg}");
-            let data = fetch_one(&agent, &url, file)?;
-            write_file(&partial, file, &data)?;
+            match fetch_one(&agent, &url, file) {
+                Ok(data) => {
+                    if let Err(e) = write_file(&partial, file, &data) {
+                        progress(&format!("{file} write skipped: {e}"));
+                    }
+                }
+                Err(e) => progress(&format!("{file} unavailable (continuing): {e}")),
+            }
         }
         std::fs::write(partial.join(MARKER), format!("{version} {CONTENT_REVISION}\n")).map_err(|e| e.to_string())
     })();

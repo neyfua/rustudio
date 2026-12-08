@@ -173,6 +173,25 @@ impl Layers {
             .sum();
         (self.targets.len(), bytes)
     }
+
+    /// Releases every ViewportFrame render target and layer state (on place switch).
+    pub(super) fn clear_all(&mut self, rs: &egui_wgpu::RenderState) {
+        let gone: Vec<egui::TextureId> = self.targets.drain().map(|(_, t)| t.id).collect();
+        if !gone.is_empty() {
+            let mut egui_r = rs.renderer.write();
+            for id in &gone {
+                egui_r.free_texture(id);
+            }
+            drop(egui_r);
+            for id in gone {
+                crate::world_gui::unregister_native(id);
+            }
+        }
+        self.layer_of.clear();
+        self.items.clear();
+        self.gen.clear();
+        self.base = None;
+    }
 }
 
 impl Renderer {

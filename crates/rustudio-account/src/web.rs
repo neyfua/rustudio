@@ -948,6 +948,15 @@ pub mod api {
             );
             api.create_place_async(universe, name).await
         }
+
+        pub async fn rename_place_async(&self, place: u64, name: &str) -> Result<()> {
+            let api = super::cloud::CloudApi::new(
+                self.session.downloader(),
+                super::cloud::Endpoints::default(),
+                None,
+            );
+            api.rename_place_async(place, name).await
+        }
     }
 
     pub async fn headshots_async(ids: &[u64]) -> Result<Vec<(u64, Vec<u8>)>> {
@@ -1542,7 +1551,8 @@ pub mod cloud {
         }
 
         pub async fn create_place_async(&self, universe: u64, name: &str) -> Result<u64> {
-            if name.trim().is_empty() {
+            let name = name.trim();
+            if name.is_empty() {
                 return Err(Error("Enter a name for the place".into()));
             }
             if universe == 0 {
@@ -1571,6 +1581,24 @@ pub mod cloud {
             )
             .await?;
             Ok(place)
+        }
+
+        pub async fn rename_place_async(&self, place: u64, name: &str) -> Result<()> {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(Error("Enter a name for the place".into()));
+            }
+            if place == 0 {
+                return Err(Error("Invalid place ID".into()));
+            }
+            self.write_json_async(
+                "PATCH",
+                &format!("{}/v2/places/{place}", self.ep.develop),
+                &format!("Rename place {place}"),
+                serde_json::json!({ "name": name }),
+            )
+            .await?;
+            Ok(())
         }
 
         pub async fn team_create_async(&self, universe_id: u64) -> TeamCreateStatus {

@@ -9,10 +9,10 @@ use egui::{
 };
 
 use crate::anim_editor::constants::{
-    CANVAS_ZOOM_INCREMENT, CURVE_CANVAS_PADDING, CURVE_INTERVAL, CURVE_WIDTH, CURVE_WIDTH_SELECTED,
+    CURVE_CANVAS_PADDING, CURVE_INTERVAL, CURVE_WIDTH, CURVE_WIDTH_SELECTED,
     EASING_DIRECTION_ORDER, KEYFRAME_BORDER_SIZE, KEYFRAME_BORDER_SIZE_SELECTED, KEYFRAME_WIDTH,
     SCALE_NUM_TICKS, SCALE_TICK_SPACING, SCRUBBER_MARKER_WIDTH, TANGENT_CONTROL_LENGTH,
-    TANGENT_CONTROL_SIZE, TANGENT_CONTROL_WIDTH, TICK_FREQUENCY, ZOOM_INCREMENT,
+    TANGENT_CONTROL_SIZE, TANGENT_CONTROL_WIDTH, TICK_FREQUENCY,
 };
 use crate::anim_editor::curves::{evaluate_number_track, get_slopes, get_y_extents};
 use crate::anim_editor::model::{
@@ -25,7 +25,9 @@ use crate::anim_editor::state::{
     SelectionNode, SnapMode, TangentSide,
 };
 use crate::anim_editor::theme::AceTheme;
-use crate::anim_editor::ui_timeline::TimelineMetrics;
+use crate::anim_editor::ui_timeline::{
+    apply_horizontal_pan, apply_horizontal_wheel_zoom, TimelineMetrics,
+};
 
 /// A flattened leaf curve track ready to be rendered in the Curve Editor.
 struct VisibleCurveTrack<'a> {
@@ -461,6 +463,7 @@ pub fn show_curve_editor(
     let ctx_menu_id = ui.id().with("curve_context_menu");
     let ctx_anchor_id = ui.id().with("curve_context_anchor");
     let was_open = egui::Popup::is_id_open(ui.ctx(), ctx_menu_id);
+    let mut just_opened_menu = false;
     if canvas_resp.secondary_clicked() {
         if let Some(pos) = canvas_resp.interact_pointer_pos() {
             if let Some(thit) = find_tangent_hit(&hit_tangents, pos) {
@@ -504,6 +507,7 @@ pub fn show_curve_editor(
             // subsequent taps outside never move the menu under the pointer.
             ui.ctx().data_mut(|d| d.insert_temp(ctx_anchor_id, pos));
             egui::Popup::open_id(ui.ctx(), ctx_menu_id);
+            just_opened_menu = true;
         }
     } else if !was_open {
         state.menus.show_tangent_menu = false;
@@ -520,9 +524,18 @@ pub fn show_curve_editor(
         egui::PopupAnchor::Position(anchor_pos),
         ui.layer_id(),
     )
+    .open_memory(None)
     .kind(egui::PopupKind::Menu)
-    .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+    .layout(egui::Layout::top_down_justified(egui::Align::Min))
+    .style(egui::containers::menu::menu_style)
+    .close_behavior(if just_opened_menu {
+        egui::PopupCloseBehavior::IgnoreClicks
+    } else {
+        egui::PopupCloseBehavior::CloseOnClickOutside
+    })
     .show(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        ui.set_min_width(170.0);
         if state.menus.show_tangent_menu {
             if show_tangent_actions_menu(ui, state) {
                 modified = true;
@@ -1271,31 +1284,21 @@ fn handle_wheel_zoom(
     }
 
     if ctrl && canvas_hovered {
-        // Cursor-anchored horizontal timeline zoom.
+        // Dynamic (exponential) cursor-anchored horizontal timeline zoom.
         let rel_x = pointer_pos
-            .map(|p| ((p.x - canvas_rect.min.x) / canvas_rect.width().max(1.0)).clamp(0.0, 1.0))
+            .map(|p| ((p.x - metrics.usable_left()) / metrics.usable_width()).clamp(0.0, 1.0))
             .unwrap_or(0.5);
-        let hscroll = state.curve_editor.view.horizontal_scroll;
-        let hzoom = state.curve_editor.view.horizontal_zoom;
-        let new_scroll = (hscroll + (rel_x - hscroll) * (1.0 - hzoom)).clamp(0.0, 1.0);
-        let delta = if scroll_y > 0.0 {
-            ZOOM_INCREMENT
-        } else {
-            -ZOOM_INCREMENT
-        };
-        state.curve_editor.view.horizontal_scroll = new_scroll;
-        state.curve_editor.view.horizontal_zoom = (hzoom + delta).clamp(0.0, 0.99);
+        apply_horizontal_wheel_zoom(state, scroll_y, rel_x);
     } else if alt || scale_hovered || canvas_hovered {
-        // Cursor-anchored vertical zoom (1.1x per notch).
+        // Smooth exponential cursor-anchored vertical zoom proportional to scroll_y.
         let xform = CurveTransform::new(canvas_rect, metrics, state);
         let cursor_y = pointer_pos
             .map(|p| xform.y_to_value(p.y))
             .unwrap_or(0.5 * (xform.min_value + xform.max_value));
-        let k = 1.0 + CANVAS_ZOOM_INCREMENT;
-        let factor = if scroll_y > 0.0 { 1.0 / k } else { k };
+        let factor = (-(scroll_y as f64) * 0.0045).clamp(-1.2, 1.2).exp() as f32;
         let new_min = cursor_y + (state.curve_editor.view.min_value - cursor_y) * factor;
         let new_max = cursor_y + (state.curve_editor.view.max_value - cursor_y) * factor;
-        if (new_max - new_min).abs() > 1e-4 && (new_max - new_min).abs() < 1e7 {
+        if (new_max - new_min).abs() > 1e-5 && (new_max - new_min).abs() < 1e7 {
             state.curve_editor.view.min_value = new_min;
             state.curve_editor.view.max_value = new_max;
         }
@@ -1312,10 +1315,7 @@ fn handle_middle_mouse_pan(
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         let delta = ui.ctx().input(|i| i.pointer.delta());
         if delta.x.abs() > 0.0 {
-            let hzoom = state.curve_editor.view.horizontal_zoom.max(0.01);
-            let scroll_delta = (-delta.x / canvas_rect.width().max(1.0)) / hzoom;
-            state.curve_editor.view.horizontal_scroll =
-                (state.curve_editor.view.horizontal_scroll + scroll_delta).clamp(0.0, 1.0);
+            apply_horizontal_pan(state, delta.x, canvas_rect.width());
         }
         if delta.y.abs() > 0.0 {
             let val_span = state.curve_editor.view.max_value - state.curve_editor.view.min_value;

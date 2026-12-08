@@ -324,6 +324,10 @@ pub mod cloud_ui {
         pub(crate) live: Option<LiveView>,
         pub(crate) live_origin: Option<CloudOrigin>,
         pub(crate) live_reconnect: Option<LiveReconnect>,
+        pub(crate) live_reconnect_manual: bool,
+        pub(crate) live_ended: Option<(u64, u64, u64, String)>,
+        pub(crate) live_reconnected_at: Option<(u64, Instant)>,
+        pub(crate) live_banner_dismissed: bool,
         pub(crate) tc_confirm: Option<CloudOrigin>,
         pub(crate) tc_dont_show_again: bool,
         pub(crate) tc_risk_accepted: bool,
@@ -378,6 +382,10 @@ pub mod cloud_ui {
                 live: None,
                 live_origin: None,
                 live_reconnect: None,
+                live_reconnect_manual: false,
+                live_ended: None,
+                live_reconnected_at: None,
+                live_banner_dismissed: false,
                 tc_confirm: None,
                 tc_dont_show_again: accepted,
                 tc_risk_accepted: accepted,
@@ -1564,6 +1572,8 @@ impl Editor {
         let was_dirty = self.game.doc.dirty();
         let joining = live.document_id.is_none();
 
+        let poll_started = rustudio_core::time::Instant::now();
+        let mut drained_batches = 0usize;
         while let Ok(event) = live.session.events.try_recv() {
             use rustudio_net::live::LiveEvent;
             match event {
@@ -2145,10 +2155,16 @@ impl Editor {
                             j.data(n);
                         }
                     }
+                    drained_batches += 1;
+                    if drained_batches >= 64 || poll_started.elapsed().as_millis() >= 16 {
+                        ctx.request_repaint();
+                        break;
+                    }
                 }
                 LiveEvent::Ready => {
                     self.cloud.join = None;
-                    let was_reconnect = self.cloud.live_reconnect.take().is_some();
+                    let was_reconnect = self.cloud.live_reconnect.take().is_some()
+                        || std::mem::take(&mut self.cloud.live_reconnect_manual);
                     if live.document_id.is_none() {
                         let saved_cam = was_reconnect.then(|| self.game.cam.clone());
                         let dom = std::mem::replace(
@@ -2173,6 +2189,12 @@ impl Editor {
                             self.game.cam = cam;
                         }
                         live.document_id = Some(self.game.doc.id);
+                        self.cloud.live_ended = None;
+                        self.cloud.live_banner_dismissed = false;
+                        if was_reconnect {
+                            self.cloud.live_reconnected_at = Some((self.game.doc.id, rustudio_core::time::Instant::now()));
+                            ctx.request_repaint();
+                        }
                         self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
                         Self::sync_live_peers_from_dom(&self.game.doc.dom, &mut live);
                         log::info!(
@@ -2296,6 +2318,11 @@ impl Editor {
                         if let Some(j) = self.cloud.join.as_mut() {
                             j.fail(e.clone());
                         }
+                    }
+                    if let Some(doc_id) = live.document_id {
+                        self.cloud.live_ended = Some((doc_id, live.universe, live.place, e.clone()));
+                        self.cloud.live_banner_dismissed = false;
+                        self.cloud.live_reconnected_at = None;
                     }
                     let can_auto_reconnect = live.document_id == Some(self.game.doc.id)
                         && !live.drafts.has_unsubmitted()
@@ -2986,7 +3013,29 @@ impl Editor {
     }
 
     pub(crate) fn reconnect_team_create(&mut self, universe: u64, place: u64) {
+        self.cloud.live_ended = None;
+        self.cloud.live_banner_dismissed = false;
+        self.cloud.live_reconnected_at = None;
+        self.cloud.live_reconnect_manual = true;
         self.open_team_create(universe, place);
+    }
+
+    pub(crate) fn on_app_resumed(&mut self, _suspended_for: Option<std::time::Duration>) {}
+
+    pub(crate) fn live_banner_visible(&self) -> bool {
+        let doc_id = self.game.play_saved_doc().map(|d| d.id).unwrap_or(self.game.doc.id);
+        if self.cloud.live_reconnect.as_ref().is_some_and(|r| r.doc_id == doc_id) {
+            return true;
+        }
+        if self.cloud.live.is_none()
+            && !self.cloud.live_banner_dismissed
+            && self.cloud.live_ended.as_ref().is_some_and(|(id, ..)| *id == doc_id)
+        {
+            return true;
+        }
+        self.cloud.live_reconnected_at.is_some_and(|(id, at)| {
+            id == doc_id && at.elapsed().as_secs_f32() < 4.0
+        })
     }
 
     pub fn studio_data_collab_editing_enabled(&self) -> bool {
@@ -3315,6 +3364,149 @@ impl Editor {
         self.save_error_modal(ctx);
         self.join_modal(ctx);
         self.game_settings_window(ctx);
+        self.live_connection_banner_ui(ctx);
+    }
+
+    fn live_connection_banner_ui(&mut self, ctx: &egui::Context) {
+        use rustudio_engine::theme;
+        let doc_id = self.game.play_saved_doc().map(|d| d.id).unwrap_or(self.game.doc.id);
+        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let screen = ctx.content_rect();
+        let compact = mobile && screen.height() > screen.width();
+        let area = egui::Area::new(egui::Id::new("tc_connection_banner"))
+            .order(egui::Order::Foreground);
+        let area = if mobile {
+            let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+            let base_y = if compact { 90.0 } else { 52.0 };
+            let top_y = screen.min.y + insets[1].max(6.0) + base_y;
+            area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top_y))
+        } else if self.game.viewport_rect.is_positive() && self.game.viewport_rect.width() > 240.0 {
+            let vp = self.game.viewport_rect;
+            area.fixed_pos(egui::pos2(vp.center().x, vp.min.y + 10.0))
+                .pivot(egui::Align2::CENTER_TOP)
+        } else {
+            area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+        };
+        let max_w = if mobile { (screen.width() - 24.0).clamp(220.0, 460.0) } else { 540.0 };
+
+        if let Some(rec) = self.cloud.live_reconnect.as_ref().filter(|r| r.doc_id == doc_id) {
+            let attempt = rec.attempt;
+            let in_flight = rec.in_flight;
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            let label = if attempt > 0 {
+                format!("Team Create reconnecting ({attempt}/{})…", cloud_ui::MAX_AUTO_RECONNECT_ATTEMPTS)
+            } else {
+                "Team Create disconnected — reconnecting…".to_string()
+            };
+            let mut retry_now = false;
+            let mut cancel = false;
+            area.show(ctx, |ui| {
+                ui.set_max_width(max_w);
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgba_unmultiplied(42, 33, 18, 242))
+                    .stroke(egui::Stroke::new(1.0, theme::warn()))
+                    .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
+                    .inner_margin(egui::Margin::symmetric(12, 7))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("●").color(theme::warn()).size(11.0));
+                            ui.label(egui::RichText::new(label).color(egui::Color32::from_rgb(252, 232, 194)).size(12.5).strong());
+                            if !in_flight && ui.small_button("Retry now").clicked() {
+                                retry_now = true;
+                            }
+                            if ui.small_button("Cancel").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+            });
+            if retry_now {
+                if let Some(r) = self.cloud.live_reconnect.as_mut() {
+                    r.next_at = rustudio_core::time::Instant::now();
+                }
+            }
+            if cancel {
+                self.cloud.drop_live();
+                self.cloud.live_banner_dismissed = false;
+            }
+            return;
+        }
+
+        if self.cloud.live.is_none() && !self.cloud.live_banner_dismissed {
+            if let Some((_, u, p, reason)) = self.cloud.live_ended.as_ref().filter(|(id, ..)| *id == doc_id).cloned() {
+                let mut reconnect = false;
+                let mut dismiss = false;
+                let label = if compact {
+                    "Team Create disconnected · local only"
+                } else {
+                    "Team Create disconnected — edits are local only"
+                };
+                area.show(ctx, |ui| {
+                    ui.set_max_width(max_w);
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgba_unmultiplied(48, 22, 24, 245))
+                        .stroke(egui::Stroke::new(1.0, theme::error()))
+                        .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
+                        .inner_margin(egui::Margin::symmetric(12, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new("●").color(theme::error()).size(11.0));
+                                ui.label(egui::RichText::new(label).color(egui::Color32::from_rgb(252, 218, 220)).size(12.5).strong())
+                                    .on_hover_text(reason);
+                                if u > 0 && p > 0 && ui.small_button("Reconnect").clicked() {
+                                    reconnect = true;
+                                }
+                                if ui.small_button("×").clicked() {
+                                    dismiss = true;
+                                }
+                            });
+                        });
+                });
+                if reconnect {
+                    self.request(crate::app::PendingAction::ReconnectTeamCreate(u, p));
+                }
+                if dismiss {
+                    self.cloud.live_banner_dismissed = true;
+                }
+                return;
+            }
+        }
+
+        if let Some((id, at)) = self.cloud.live_reconnected_at {
+            if id == doc_id && self.cloud.live.as_ref().is_some_and(|l| l.document_id == Some(doc_id)) {
+                let elapsed = at.elapsed().as_secs_f32();
+                if elapsed >= 4.0 {
+                    self.cloud.live_reconnected_at = None;
+                    return;
+                }
+                let opacity = if elapsed < 3.5 { 1.0 } else { 1.0 - (elapsed - 3.5) / 0.5 };
+                if elapsed >= 3.5 {
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f32((3.5 - elapsed).max(0.05)));
+                }
+                let label = if compact {
+                    "Team Create reconnected"
+                } else {
+                    "Team Create reconnected — edits are syncing live"
+                };
+                area.interactable(false).show(ctx, |ui| {
+                    ui.multiply_opacity(opacity);
+                    ui.set_max_width(max_w);
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgba_unmultiplied(20, 44, 28, 242))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(76, 195, 114)))
+                        .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
+                        .inner_margin(egui::Margin::symmetric(12, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("●").color(egui::Color32::from_rgb(90, 215, 128)).size(11.0));
+                                ui.label(egui::RichText::new(label).color(egui::Color32::from_rgb(214, 248, 224)).size(12.5).strong());
+                            });
+                        });
+                });
+            }
+        }
     }
 
     pub fn place_loading(&self) -> bool {
@@ -4445,6 +4637,11 @@ impl Editor {
             rustudio_core::studio_vfs::trim_rbx_assets(8 * 1024 * 1024);
         }
         self.flush_pending_asset_retries_for_play();
+        if mode == rustudio_engine::runtime::RunMode::Play {
+            self.game
+                .account
+                .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
+        }
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.with_web_game_host(|game, host| game.start_play(mode, host, clear_output, live_ids));
@@ -4461,6 +4658,9 @@ impl Editor {
         );
         let live_ids = self.live_team_create_ids();
         self.flush_pending_asset_retries_for_play();
+        self.game
+            .account
+            .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         let count = client_count.min(8);

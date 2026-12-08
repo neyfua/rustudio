@@ -1323,20 +1323,42 @@ where
         .build()
         .new_agent();
 
-    let mut req = agent.post(&prep.url);
-    for (k, v) in &prep.headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
-    let resp = req
-        .send(prep.body.as_slice())
-        .map_err(|e| format!("{} request failed: {e}", cfg.provider.label()))?;
+    const TRANSIENT_BACKOFF_MS: [u64; 2] = [600, 1500];
+    let mut attempt = 0usize;
+    let resp = loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let mut req = agent.post(&prep.url);
+        for (k, v) in &prep.headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        let resp = req
+            .send(prep.body.as_slice())
+            .map_err(|e| format!("{} request failed: {e}", cfg.provider.label()))?;
 
-    let status = resp.status().as_u16();
-    if !(200..300).contains(&status) {
+        let status = resp.status().as_u16();
+        if (200..300).contains(&status) {
+            break resp;
+        }
         let err_body = resp.into_body().read_to_string().unwrap_or_default();
+        if matches!(status, 503 | 529) && attempt < TRANSIENT_BACKOFF_MS.len() {
+            let delay_ms = TRANSIENT_BACKOFF_MS[attempt];
+            attempt += 1;
+            let mut waited = 0u64;
+            while waited < delay_ms {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let step = (delay_ms - waited).min(50);
+                std::thread::sleep(std::time::Duration::from_millis(step));
+                waited += step;
+            }
+            continue;
+        }
         let short: String = err_body.trim().chars().take(320).collect();
         return Err(format!("{} HTTP {status}: {short}", cfg.provider.label()));
-    }
+    };
 
     let mut reader = resp.into_body().into_reader();
     let mut decoder = SseDecoder::new(cfg.provider, prep.model_name);

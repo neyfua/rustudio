@@ -581,8 +581,13 @@ pub fn dock_style(style: &egui::Style) -> egui_dock::Style {
     s.tab.tab_body.bg_fill = panel();
     s.tab.tab_body.inner_margin = egui::Margin::same(4);
     s.separator.width = f32::from_bits(SLOT_DOCK_SEPARATOR_WIDTH.load(Ordering::Relaxed));
-    if rustudio_core::rustudio_settings::touch_device() {
-        s.separator.extra_interact_width = 22.0;
+    if cfg!(any(target_os = "ios", target_os = "android"))
+        || rustudio_core::rustudio_settings::touch_device()
+    {
+        // Wider visual divider and generous 40dp total touch grab target on
+        // Mobile Desktop UI so docked/split panel edges are easy to drag.
+        s.separator.width = s.separator.width.max(4.0);
+        s.separator.extra_interact_width = 36.0;
     }
     s.separator.color_idle = divider();
     s.separator.color_hovered = accent();
@@ -661,5 +666,27 @@ mod tests {
         assert!(restored > after);
         assert_eq!(appearance(), Appearance::Dark);
         assert_eq!(bg(), defaults::BG);
+    }
+
+    #[test]
+    fn touch_device_dock_style_widens_panel_resize_handles() {
+        let _g = LOCK.lock().unwrap();
+        let prev = rustudio_core::rustudio_settings::touch_device();
+        let style_src = egui::Style::default();
+
+        rustudio_core::rustudio_settings::set_touch_device(true);
+        let touch_dock = dock_style(&style_src);
+        assert!(
+            touch_dock.separator.width >= 4.0,
+            "touch dock separator visual width should be >= 4.0, got {}",
+            touch_dock.separator.width
+        );
+        assert!(
+            touch_dock.separator.extra_interact_width >= 36.0,
+            "touch dock separator interact width should be >= 36.0, got {}",
+            touch_dock.separator.extra_interact_width
+        );
+
+        rustudio_core::rustudio_settings::set_touch_device(prev);
     }
 }

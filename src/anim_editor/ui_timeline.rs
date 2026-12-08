@@ -9,8 +9,90 @@ use crate::anim_editor::constants::{
     DEFAULT_KEYFRAME_NAME, LENGTH_PADDING, MAX_ANIMATION_LENGTH, MIN_TIMELINE_RANGE, NUM_TICKS,
     SCALE_CONTROLS_PADDING, SCALE_HANDLE_BAR_WIDTH, SCALE_HANDLE_HIT_WIDTH, SCROLL_BAR_PADDING,
     SCROLL_BAR_SIZE, SNAP_TO_KEYFRAME_THRESHOLD, TICK_FREQUENCY, TICK_SPACING, TIME_TAG_SIZE,
-    TRACK_PADDING_LARGE, TRACK_PADDING_MEDIUM, TRACK_PADDING_SMALL, ZOOM_INCREMENT,
+    TRACK_PADDING_LARGE, TRACK_PADDING_MEDIUM, TRACK_PADDING_SMALL,
 };
+
+/// Minimum visible timeline span in ticks when zoomed all the way in
+/// (`24` ticks = `0.01s` at `2400` ticks/s, enabling fine sub-frame editing).
+pub const MIN_VISIBLE_TICKS: f64 = 24.0;
+
+/// Compact height for the timeline ruler strip (px).
+pub const TIMELINE_RULER_HEIGHT: f32 = 22.0;
+
+/// Returns the padded timeline length in ticks for `state`.
+pub fn padded_timeline_length(state: &EditorState) -> f64 {
+    let anim_start = state
+        .animation_data
+        .as_ref()
+        .map(|d| d.metadata.start_tick)
+        .unwrap_or(0);
+    let anim_end = state
+        .animation_data
+        .as_ref()
+        .map(|d| d.metadata.end_tick)
+        .unwrap_or(0)
+        .max(state.playback.editing_length)
+        .max(MIN_TIMELINE_RANGE);
+    let length = (anim_end - anim_start).max(1) as f64;
+    (length * (LENGTH_PADDING as f64)).min(MAX_ANIMATION_LENGTH as f64)
+}
+
+/// Minimum fraction of the padded timeline that can be visible at maximum zoom.
+pub fn min_visible_frac(state: &EditorState) -> f64 {
+    let padded_len = padded_timeline_length(state).max(1.0);
+    (MIN_VISIBLE_TICKS / padded_len).clamp(1e-6, 0.5)
+}
+
+/// Dynamic (exponential / multiplicative) cursor-anchored horizontal zoom.
+///
+/// Each wheel notch scales the currently visible tick span by a consistent
+/// proportional factor (rather than adding a fixed linear step to
+/// `horizontal_zoom`), so zooming slows smoothly into sub-frame detail at deep
+/// zoom levels while remaining brisk when zoomed out.
+pub fn apply_horizontal_wheel_zoom(state: &mut EditorState, scroll_y: f32, rel_x: f32) {
+    if scroll_y.abs() < 0.01 {
+        return;
+    }
+    let min_vis = min_visible_frac(state);
+    let max_zoom = (1.0 - min_vis).max(0.0);
+
+    let old_zoom = (state.curve_editor.view.horizontal_zoom as f64).clamp(0.0, max_zoom);
+    let old_vis = (1.0 - old_zoom).clamp(min_vis, 1.0);
+    let old_scroll = (state.curve_editor.view.horizontal_scroll as f64).clamp(0.0, 1.0);
+    let old_start = old_scroll * (1.0 - old_vis);
+    let rx = (rel_x as f64).clamp(0.0, 1.0);
+    let anchor_norm = old_start + rx * old_vis;
+
+    // Positive scroll_y zooms in (shrinks visible fraction); negative zooms out.
+    let zoom_factor = (-(scroll_y as f64) * 0.005).clamp(-1.2, 1.2).exp();
+    let new_vis = (old_vis * zoom_factor).clamp(min_vis, 1.0);
+    let new_zoom = (1.0 - new_vis).clamp(0.0, max_zoom);
+    let new_start = (anchor_norm - rx * new_vis).clamp(0.0, new_zoom);
+    let new_scroll = if new_zoom > 1e-7 {
+        (new_start / new_zoom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    state.curve_editor.view.horizontal_zoom = new_zoom as f32;
+    state.curve_editor.view.horizontal_scroll = new_scroll as f32;
+}
+
+/// Pixel-accurate horizontal pan for middle-mouse dragging at any zoom level.
+pub fn apply_horizontal_pan(state: &mut EditorState, dx_px: f32, usable_width_px: f32) {
+    if dx_px.abs() <= 0.0 {
+        return;
+    }
+    let min_vis = min_visible_frac(state);
+    let zoom = (state.curve_editor.view.horizontal_zoom as f64).clamp(0.0, 1.0 - min_vis);
+    if zoom <= 1e-7 {
+        return;
+    }
+    let vis = (1.0 - zoom).max(min_vis);
+    let scroll_delta = (-dx_px as f64 / usable_width_px.max(1.0) as f64) * (vis / zoom);
+    state.curve_editor.view.horizontal_scroll =
+        ((state.curve_editor.view.horizontal_scroll as f64) + scroll_delta).clamp(0.0, 1.0) as f32;
+}
 use crate::anim_editor::model::{nearest_frame, nearest_tick, Tick};
 use crate::anim_editor::playback::{format_time, set_playhead};
 use crate::anim_editor::state::{
@@ -60,8 +142,9 @@ impl TimelineMetrics {
         let length = (anim_end - anim_start).max(1) as f64;
         let padded_len = (length * (LENGTH_PADDING as f64)).min(MAX_ANIMATION_LENGTH as f64);
 
-        let zoom = state.curve_editor.view.horizontal_zoom.clamp(0.0, 1.0) as f64;
-        let scroll = state.curve_editor.view.horizontal_scroll.clamp(0.0, 1.0) as f64;
+        let min_vis = (MIN_VISIBLE_TICKS / padded_len.max(1.0)).clamp(1e-6, 0.5);
+        let zoom = (state.curve_editor.view.horizontal_zoom as f64).clamp(0.0, 1.0 - min_vis);
+        let scroll = (state.curve_editor.view.horizontal_scroll as f64).clamp(0.0, 1.0);
 
         let visible_range = (padded_len * (1.0 - zoom)).max(1.0);
         let range_start = (anim_start as f64) + (padded_len - visible_range) * scroll;
@@ -164,8 +247,183 @@ pub fn compute_tick_intervals(
     (major_t, minor_t)
 }
 
-/// Renders the timeline ruler header (`TIMELINE_HEIGHT`), major/minor ticks,
-/// time labels, named keyframe flags, and click/drag scrubbing.
+/// One tick mark shared between the timeline ruler header and DopeSheet gridlines.
+#[derive(Debug, Clone)]
+pub struct RulerTick {
+    pub tick: Tick,
+    pub is_major: bool,
+    pub is_whole_second: bool,
+    pub label: Option<String>,
+}
+
+fn format_precise_seconds(secs: f64, decimals: usize) -> String {
+    let scale = 10f64.powi(decimals as i32);
+    let rounded = (secs * scale).round() / scale;
+    let s = format!("{rounded:.prec$}", prec = decimals);
+    if s.contains('.') {
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if trimmed == "-0" {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        s
+    }
+}
+
+/// Generates adaptive major/minor timeline ticks for `metrics`, smoothly
+/// subdividing into sub-frame ticks when zoomed in closely.
+pub fn compute_ruler_ticks(
+    metrics: &TimelineMetrics,
+    frame_rate: u32,
+    unit: TimelineUnit,
+) -> Vec<RulerTick> {
+    let fps = frame_rate.max(1);
+    let freq = TICK_FREQUENCY as f64;
+    let ticks_per_frame = freq / (fps as f64);
+    let px_per_tick = metrics.px_per_tick() as f64;
+    let px_per_frame = ticks_per_frame * px_per_tick;
+
+    let mut out = Vec::new();
+    const MAX_TICKS: usize = 2000;
+
+    if px_per_frame >= 60.0 {
+        match unit {
+            TimelineUnit::Seconds => {
+                // Choose nice decimal second spacing so major labels stay ~65px+ apart.
+                let steps: [(f64, i32, usize); 10] = [
+                    (1.0, 5, 2),
+                    (0.5, 5, 2),
+                    (0.2, 4, 2),
+                    (0.1, 5, 2),
+                    (0.05, 5, 2),
+                    (0.02, 4, 3),
+                    (0.01, 5, 3),
+                    (0.005, 5, 3),
+                    (0.002, 4, 4),
+                    (0.001, 5, 4),
+                ];
+                let mut chosen = steps[steps.len() - 1];
+                for cand in steps {
+                    if cand.0 * freq * px_per_tick >= 65.0 {
+                        chosen = cand;
+                    } else {
+                        break;
+                    }
+                }
+                let (major_sec, subdiv, decimals) = chosen;
+                let minor_sec = major_sec / (subdiv as f64);
+                let start_sec = (metrics.start_tick as f64) / freq;
+                let end_sec = (metrics.end_tick as f64) / freq;
+                let start_idx = (start_sec / minor_sec).floor() as i64;
+                let end_idx = (end_sec / minor_sec).ceil() as i64;
+                for idx in start_idx..=end_idx {
+                    if out.len() >= MAX_TICKS {
+                        break;
+                    }
+                    let sec = (idx as f64) * minor_sec;
+                    let tick = nearest_tick(sec * freq);
+                    let is_major = idx.rem_euclid(subdiv as i64) == 0;
+                    let is_whole_second = (sec - sec.round()).abs() < 1e-4;
+                    let label = is_major.then(|| format_precise_seconds(sec, decimals));
+                    out.push(RulerTick {
+                        tick,
+                        is_major,
+                        is_whole_second,
+                        label,
+                    });
+                }
+                return out;
+            }
+            TimelineUnit::Frames | TimelineUnit::SecondsFrames => {
+                // Subdivide individual frames when zoomed in deeply.
+                let (subdiv, major_sub): (i32, i32) = if px_per_frame >= 320.0 {
+                    (10, 2) // major every 0.2 frame, minor every 0.1 frame
+                } else if px_per_frame >= 150.0 {
+                    (4, 2) // major every 0.5 frame, minor every 0.25 frame
+                } else {
+                    (4, 4) // major every 1 frame, minor every 0.25 frame
+                };
+                let step_frames = 1.0 / (subdiv as f64);
+                let start_f = (metrics.start_tick as f64) / ticks_per_frame;
+                let end_f = (metrics.end_tick as f64) / ticks_per_frame;
+                let start_idx = (start_f / step_frames).floor() as i64;
+                let end_idx = (end_f / step_frames).ceil() as i64;
+                for idx in start_idx..=end_idx {
+                    if out.len() >= MAX_TICKS {
+                        break;
+                    }
+                    let f = (idx as f64) * step_frames;
+                    let tick = nearest_tick(f * ticks_per_frame);
+                    let is_whole_frame = idx.rem_euclid(subdiv as i64) == 0;
+                    let is_major = idx.rem_euclid(major_sub as i64) == 0;
+                    let is_whole_second = is_whole_frame
+                        && (idx / (subdiv as i64)).rem_euclid(fps as i64) == 0;
+                    let label = if !is_major {
+                        None
+                    } else if is_whole_frame {
+                        Some(format_time(tick, fps, unit))
+                    } else {
+                        match unit {
+                            TimelineUnit::Frames => Some(format_precise_seconds(f, 1)),
+                            TimelineUnit::SecondsFrames => {
+                                let whole_f = f.floor() as i32;
+                                let frac = ((f - whole_f as f64) * 10.0).round() as i32;
+                                let fps_i = fps as i32;
+                                let sec = whole_f.div_euclid(fps_i);
+                                let rem = whole_f.rem_euclid(fps_i);
+                                Some(format!("{sec}:{rem:02}.{frac}"))
+                            }
+                            TimelineUnit::Seconds => Some(format_time(tick, fps, unit)),
+                        }
+                    };
+                    out.push(RulerTick {
+                        tick,
+                        is_major,
+                        is_whole_second,
+                        label,
+                    });
+                }
+                return out;
+            }
+        }
+    }
+
+    // Standard zoom: Studio-matched integer frame intervals.
+    let (major_frames, minor_frames) = compute_frame_intervals(
+        metrics.start_tick,
+        metrics.end_tick,
+        metrics.usable_width(),
+        fps,
+    );
+    let start_frame = ((metrics.start_tick as f64) * (fps as f64) / freq).floor() as i32;
+    let end_frame = ((metrics.end_tick as f64) * (fps as f64) / freq).ceil() as i32;
+    let first_frame = if start_frame > 0 && start_frame % minor_frames != 0 {
+        start_frame + (minor_frames - (start_frame % minor_frames))
+    } else {
+        start_frame
+    };
+
+    let mut frame = first_frame;
+    while frame <= end_frame && out.len() < MAX_TICKS {
+        let tick = nearest_tick((frame as f64) * freq / (fps as f64));
+        let is_major = frame.rem_euclid(major_frames) == 0;
+        let is_whole_second = frame.rem_euclid(fps as i32) == 0;
+        let label = is_major.then(|| format_time(tick, fps, unit));
+        out.push(RulerTick {
+            tick,
+            is_major,
+            is_whole_second,
+            label,
+        });
+        frame += minor_frames;
+    }
+    out
+}
+
+/// Renders the timeline ruler header (`TIMELINE_RULER_HEIGHT`), major/minor ticks,
+/// time labels, named keyframe flags, Ctrl+Wheel zooming, and click/drag scrubbing.
 ///
 /// Returns `true` if the playhead changed.
 pub fn show_timeline_header(
@@ -180,6 +438,23 @@ pub fn show_timeline_header(
     }
     let resp = ui.allocate_rect(rect, Sense::click_and_drag());
     let painter = ui.painter().with_clip_rect(rect);
+
+    // Ctrl+Wheel dynamic horizontal zoom directly over the timeline ruler
+    if resp.hovered() {
+        let (scroll_y, ctrl_held, pointer_pos) = ui.input(|i| {
+            (
+                i.smooth_scroll_delta.y,
+                i.modifiers.ctrl || i.modifiers.command,
+                i.pointer.hover_pos(),
+            )
+        });
+        if ctrl_held && scroll_y.abs() > 0.01 {
+            let rel_x = pointer_pos
+                .map(|p| ((p.x - metrics.usable_left()) / metrics.usable_width()).clamp(0.0, 1.0))
+                .unwrap_or(0.5);
+            apply_horizontal_wheel_zoom(state, scroll_y, rel_x);
+        }
+    }
 
     // Background
     painter.rect_filled(rect, CornerRadius::ZERO, theme.timeline_bg);
@@ -219,39 +494,24 @@ pub fn show_timeline_header(
         }
     }
 
-    // Major & minor ticks in frame space
+    // Adaptive major & minor ticks (including sub-frame detail at deep zoom)
     let fps = state.frame_rate.max(1);
-    let freq = TICK_FREQUENCY as f64;
-    let (major_frames, minor_frames) = compute_frame_intervals(
-        metrics.start_tick,
-        metrics.end_tick,
-        metrics.usable_width(),
-        fps,
-    );
-    let start_frame = ((metrics.start_tick as f64) * (fps as f64) / freq).floor() as i32;
-    let end_frame = ((metrics.end_tick as f64) * (fps as f64) / freq).ceil() as i32;
-    let first_frame = if start_frame > 0 && start_frame % minor_frames != 0 {
-        start_frame + (minor_frames - (start_frame % minor_frames))
-    } else {
-        start_frame
-    };
-
     let unit = state.settings.timeline_unit;
-    let mut frame = first_frame;
-    while frame <= end_frame {
-        let tick = nearest_tick((frame as f64) * freq / (fps as f64));
-        let x = metrics.tick_to_x(tick);
-        let is_major = frame.rem_euclid(major_frames) == 0;
-        let h_scale = if is_major { 0.7 } else { 0.3 };
-        let tick_top = rect.max.y - rect.height() * h_scale;
+    let ruler_ticks = compute_ruler_ticks(metrics, fps, unit);
+    let major_h = (rect.height() * 0.45).clamp(6.0, 12.0);
+    let minor_h = (rect.height() * 0.22).clamp(3.0, 6.0);
+
+    for rt in &ruler_ticks {
+        let x = metrics.tick_to_x(rt.tick);
+        let tick_h = if rt.is_major { major_h } else { minor_h };
+        let tick_top = rect.max.y - tick_h;
 
         painter.line_segment(
             [Pos2::new(x, tick_top), Pos2::new(x, rect.max.y)],
             Stroke::new(1.0, theme.timeline_line),
         );
 
-        if is_major {
-            let label = format_time(tick, fps, unit);
+        if let Some(label) = &rt.label {
             painter.text(
                 Pos2::new(x + 4.0, rect.min.y + 2.0),
                 Align2::LEFT_TOP,
@@ -260,8 +520,6 @@ pub fn show_timeline_header(
                 theme.timeline_text,
             );
         }
-
-        frame += minor_frames;
     }
 
     // Named keyframe flags
@@ -371,10 +629,14 @@ fn snap_scrubber_tick(state: &EditorState, raw_tick: Tick, metrics: &TimelineMet
                 }
 
                 if let Some(closest) = best_tick {
+                    let frame_ticks = (TICK_FREQUENCY / fps as i32).max(1);
+                    let frame_px = (metrics.tick_to_x(metrics.start_tick + frame_ticks)
+                        - metrics.tick_to_x(metrics.start_tick))
+                    .abs();
+                    let threshold = SNAP_TO_KEYFRAME_THRESHOLD.min((frame_px * 0.4).max(3.0));
                     if closest >= metrics.start_tick
                         && closest <= metrics.end_tick
-                        && (metrics.tick_to_x(closest) - target_x).abs()
-                            < SNAP_TO_KEYFRAME_THRESHOLD
+                        && (metrics.tick_to_x(closest) - target_x).abs() < threshold
                     {
                         return closest;
                     }
@@ -541,8 +803,13 @@ pub fn show_zoom_bar(ui: &mut egui::Ui, state: &mut EditorState, theme: &AceThem
         Stroke::new(1.0, theme.border),
     );
 
+    let min_bar = min_visible_frac(state) as f32;
     let scroll = state.curve_editor.view.horizontal_scroll.clamp(0.0, 1.0);
-    let zoom = state.curve_editor.view.horizontal_zoom.clamp(0.0, 1.0);
+    let zoom = state
+        .curve_editor
+        .view
+        .horizontal_zoom
+        .clamp(0.0, (1.0 - min_bar).max(0.0));
     let mut min_val = (scroll * zoom).clamp(0.0, 1.0);
     let mut max_val = ((1.0 - zoom) + scroll * zoom).clamp(min_val, 1.0);
     let mut changed = false;
@@ -567,14 +834,15 @@ pub fn show_zoom_bar(ui: &mut egui::Ui, state: &mut EditorState, theme: &AceThem
     draw_arrow_button(painter, left_arrow_rect, true, l_resp.hovered(), theme);
     draw_arrow_button(painter, right_arrow_rect, false, r_resp.hovered(), theme);
 
-    let bar_len = (max_val - min_val).max(0.01);
+    let bar_len = (max_val - min_val).max(min_bar);
+    let pan_step = (bar_len * 0.2).max(min_bar * 0.5);
     if l_resp.clicked() {
-        min_val = (min_val - ZOOM_INCREMENT).max(0.0);
+        min_val = (min_val - pan_step).max(0.0);
         max_val = (min_val + bar_len).min(1.0);
         changed = true;
     }
     if r_resp.clicked() {
-        max_val = (max_val + ZOOM_INCREMENT).min(1.0);
+        max_val = (max_val + pan_step).min(1.0);
         min_val = (max_val - bar_len).max(0.0);
         changed = true;
     }
@@ -594,7 +862,7 @@ pub fn show_zoom_bar(ui: &mut egui::Ui, state: &mut EditorState, theme: &AceThem
     );
     let middle_rect = Rect::from_min_max(
         Pos2::new(thumb_left, rect.min.y + 2.0),
-        Pos2::new(thumb_right.max(thumb_left + 4.0), rect.max.y - 2.0),
+        Pos2::new(thumb_right.max(thumb_left + 6.0), rect.max.y - 2.0),
     );
     let right_grip_rect = Rect::from_min_max(
         Pos2::new(middle_rect.max.x, rect.min.y + 2.0),
@@ -617,12 +885,12 @@ pub fn show_zoom_bar(ui: &mut egui::Ui, state: &mut EditorState, theme: &AceThem
 
     if lg_resp.dragged() {
         let dv = lg_resp.drag_delta().x / draggable_w;
-        min_val = (min_val + dv).clamp(0.0, (max_val - 0.01).max(0.0));
+        min_val = (min_val + dv).clamp(0.0, (max_val - min_bar).max(0.0));
         changed = true;
     }
     if rg_resp.dragged() {
         let dv = rg_resp.drag_delta().x / draggable_w;
-        max_val = (max_val + dv).clamp((min_val + 0.01).min(1.0), 1.0);
+        max_val = (max_val + dv).clamp((min_val + min_bar).min(1.0), 1.0);
         changed = true;
     }
     if mid_resp.dragged() {

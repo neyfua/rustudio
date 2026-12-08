@@ -56,7 +56,7 @@ impl Acc {
         }
     }
 
-    fn to_json(&self) -> J {
+    pub(crate) fn to_json(&self) -> J {
         json!({
             "AssetId": self.asset_id, "AccessoryType": self.ty, "IsLayered": self.layered,
             "Order": self.order, "Puffiness": self.puffiness,

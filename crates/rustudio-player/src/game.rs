@@ -120,7 +120,7 @@ pub struct Game {
     /// `update_game_mouse`).
     pub right_pan: bool,
     pub render_state: Option<egui_wgpu::RenderState>,
-    pub renderer: Option<Renderer>,
+    pub renderer: Option<Box<Renderer>>,
     pub(crate) automatic_quality: rustudio_render::quality::Automatic,
     pub(crate) quality_frame_at: Option<(rustudio_core::time::Instant, bool)>,
     pub(crate) quality_cpu_ms: f32,
@@ -415,7 +415,7 @@ impl Game {
             // The driver's pipeline cache from the last run, before the
             // first pipelines are made (pipeline_cache.rs).
             rustudio_render::pipeline_cache::init(&rs.device, &rs.adapter.get_info(), rustudio_core::assets::cache_dir());
-            Renderer::with_caps(&rs.device, &rs.queue, &caps)
+            Renderer::with_caps_boxed(&rs.device, &rs.queue, &caps)
         });
         Self {
             phys: Default::default(),
@@ -927,6 +927,69 @@ impl Game {
             (lo + hi) * 0.5,
             ((hi - lo).length() * 0.5).clamp(8.0, 2000.0),
         );
+    }
+
+    /// Drops per-place GPU and CPU caches (part textures, material texture
+    /// arrays, mesh pool slabs, terrain chunks/voxels, lighting/skybox state,
+    /// skinning slots, and geometry/collision/audio caches) when switching to
+    /// another place, then returns freed heap pages to the OS.
+    pub fn reset_place_caches(&mut self) {
+        rustudio_render::render_thread::wait();
+        if self.play.is_none() {
+            if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
+                renderer.reset_for_new_place(rs);
+            }
+        }
+        self.scene = Scene::default();
+        self.draw_cache = Default::default();
+        self.vf_scene = Scene::viewport_frames();
+        self.vf_draw_cache = Default::default();
+        self.vf_draws_asset_gen = 0;
+        self.draws_asset_gen = 0;
+        self.draw_stats = [0; 4];
+        self.clothing_meshes.clear();
+        self.wrap_meshes.clear();
+        self.wrap_warned.clear();
+        self.meshes = Default::default();
+        self.textures = Default::default();
+        self.highlight_index = None;
+        self.forcefield_index = None;
+        self.effects = Default::default();
+        self.terrain_tris = 0;
+        self.terrain_drawn = None;
+        self.terrain_grid_sig = None;
+        self.terrain_shared = None;
+        self.terrain_params_dirty = true;
+        self.terrain_params_gen = u64::MAX;
+        self.terrain_present = [false; 23];
+        self.terrain_grass_chunks.clear();
+        self.terrain_grass_built.clear();
+        self.terrain_grass_density = -1.0;
+        self.terrain_grass_length = -1.0;
+        self.terrain_water_look = None;
+        self.terrain_brushed = None;
+        self.terrain_lod = Default::default();
+        self.terrain_lod_meshes.clear();
+        self.env_probe = Default::default();
+        self.lighting.reset_for_new_place();
+
+        rustudio_core::assets::clear_mesh_triangles_cache();
+        rustudio_core::mesh_bvh::clear_cache();
+        rustudio_physics::physics::clear_caches();
+        rustudio_engine::gui::clear_measured_cache();
+        rustudio_engine::runtime::domains::media::clear_pcm_cache();
+
+        // Compact optional GUI/WorldGui/PostFx caches for the previous place
+        // and clear any transient OS memory-pressure step-down latch.
+        rustudio_render::gpu_health::clear_memory_pressure();
+        rustudio_render::gpu_health::bump_pressure_epoch();
+
+        // On memory-constrained platforms, drop raw in-memory asset byte
+        // copies too (they reload fast from local disk cache / studio_vfs).
+        #[cfg(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))]
+        self.assets.trim_memory();
+
+        rustudio_core::heap::trim();
     }
 
     /// Compact one-line subsystem memory breakdown for iOS Jetsam diagnostics.

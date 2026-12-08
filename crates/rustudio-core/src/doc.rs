@@ -252,6 +252,12 @@ pub struct Document {
     pub id: u64,
     /// Bumped when instances are added, moved, removed or renamed.
     pub tree_revision: u64,
+    /// Bumped when instances outside unsaved internal services (`CoreGui`,
+    /// `PluginGuiService`, etc.) are added, moved, removed, or renamed.
+    pub place_tree_revision: u64,
+    /// Bumped when `Attributes` or tree structure outside unsaved internal
+    /// services changes (keeps `PartCommentsState` immune to plugin UI churn).
+    pub place_attributes_revision: u64,
     /// Bumped when tree structure or style-relevant properties (Name, Tags,
     /// Attributes, Selector, Priority, StyleSheet) change.
     pub style_revision: u64,
@@ -711,13 +717,87 @@ pub fn binary_serializer() -> rbx_binary::Serializer<'static> {
     rbx_binary::Serializer::new().reflection_database(serialize_db())
 }
 
+/// Returns whether `prop` on `class` (or any superclass) expects `Color3`
+/// rather than `Color3uint8` in `serialize_db()`.
+fn expects_color3(class: &str, prop: &str) -> bool {
+    let db = serialize_db();
+    let mut cur = Some(class);
+    while let Some(name) = cur {
+        let Some(desc) = db.classes.get(name) else {
+            break;
+        };
+        if let Some(p) = desc.properties.get(prop) {
+            return matches!(
+                p.data_type,
+                rbx_reflection::DataType::Value(rbx_dom_weak::types::VariantType::Color3)
+            );
+        }
+        cur = desc.superclass.as_deref();
+    }
+    false
+}
+
+fn has_color3uint8_mismatch(dom: &WeakDom, refs: &[Ref]) -> bool {
+    for &root in refs {
+        for inst in dom.descendants_of(root) {
+            for (k, v) in &inst.properties {
+                if matches!(v, Variant::Color3uint8(_)) && expects_color3(&inst.class, k.as_str()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Serializes `refs` from `dom` to `writer` in Roblox binary format using the
-/// sanitized [`serialize_db`].
+/// sanitized [`serialize_db`]. Automatically normalizes legacy `Color3uint8`
+/// values on `Color3` properties (such as `BodyColors.*Color3` from older rigs)
+/// so saving, publishing, and model export never fail with a type mismatch.
 pub fn binary_to_writer<W: std::io::Write>(
     writer: W,
     dom: &WeakDom,
     refs: &[Ref],
 ) -> Result<(), rbx_binary::EncodeError> {
+    if has_color3uint8_mismatch(dom, refs) {
+        let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let roots = dom.clone_multiple_into_external(refs, &mut clean);
+        let ids: Vec<Ref> = roots
+            .iter()
+            .flat_map(|&r| clean.descendants_of(r).map(|i| i.referent()))
+            .collect();
+        for id in ids {
+            let class = match clean.get_by_ref(id) {
+                Some(i) => i.class.to_string(),
+                None => continue,
+            };
+            let fixes: Vec<(Ustr, Variant)> = clean
+                .get_by_ref(id)
+                .map(|i| {
+                    i.properties
+                        .iter()
+                        .filter_map(|(k, v)| match v {
+                            Variant::Color3uint8(c) if expects_color3(&class, k.as_str()) => Some((
+                                *k,
+                                Variant::Color3(rbx_dom_weak::types::Color3::new(
+                                    c.r as f32 / 255.0,
+                                    c.g as f32 / 255.0,
+                                    c.b as f32 / 255.0,
+                                )),
+                            )),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(i) = clean.get_by_ref_mut(id) {
+                for (k, v) in fixes {
+                    i.properties.insert(k, v);
+                }
+            }
+        }
+        return binary_serializer().serialize(writer, &clean, &roots);
+    }
     binary_serializer().serialize(writer, dom, refs)
 }
 
@@ -1164,6 +1244,8 @@ impl Document {
             selection: Vec::new(),
             id: NEXT_DOC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             tree_revision: 0,
+            place_tree_revision: 0,
+            place_attributes_revision: 0,
             style_revision: 0,
             journal: Journal {
                 base: 0,
@@ -1191,6 +1273,11 @@ impl Document {
         let s = name.as_str();
         if s == "Name" {
             self.tree_revision += 1;
+            if !in_unsaved_service(self, r) {
+                self.place_tree_revision += 1;
+            }
+        } else if s == "Attributes" && !in_unsaved_service(self, r) {
+            self.place_attributes_revision += 1;
         }
         let mark = Mark::Prop(r, name);
         if matches!(s, "Name" | "Tags" | "Attributes" | "Selector" | "Priority" | "StyleSheet" | "Interactable") {
@@ -1203,6 +1290,10 @@ impl Document {
     pub fn mark_tree(&mut self, r: Ref) {
         self.revision += 1;
         self.tree_revision += 1;
+        if !in_unsaved_service(self, r) {
+            self.place_tree_revision += 1;
+            self.place_attributes_revision += 1;
+        }
         let mark = Mark::Tree(r);
         self.push_style_mark(mark);
         self.push_mark(mark);
@@ -1219,6 +1310,8 @@ impl Document {
     fn reset_general_marks(&mut self) {
         self.revision += 1;
         self.tree_revision += 1;
+        self.place_tree_revision += 1;
+        self.place_attributes_revision += 1;
         let j = &mut self.journal;
         j.base += j.marks.len() as u64 + 1;
         j.marks.clear();
@@ -6731,5 +6824,36 @@ mod spill_tests {
                 .unwrap();
             assert_eq!(rt.prop(rt_snd, "PlaybackSpeed"), Some(Variant::Float32(0.5)));
         }
+    }
+
+    #[test]
+    fn binary_to_writer_normalizes_legacy_body_colors_color3uint8() {
+        let mut doc = Document::new_place();
+        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
+        let rig = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("HoboBMX"));
+        let bc = doc.dom.insert(
+            rig,
+            InstanceBuilder::new("BodyColors")
+                .with_name("Body Colors")
+                .with_property("HeadColor3", Variant::Color3uint8(rbx_dom_weak::types::Color3uint8::new(255, 204, 153)))
+                .with_property("TorsoColor3", Variant::Color3uint8(rbx_dom_weak::types::Color3uint8::new(13, 105, 172))),
+        );
+        // Whole-place encode and single-model export must both succeed without Color3uint8 mismatch.
+        let place_bytes = doc.encode_all(false).expect("place binary encode must succeed");
+        let model_bytes = doc.encode(&[rig], false).expect("model binary encode must succeed");
+        assert!(!place_bytes.is_empty());
+        assert!(!model_bytes.is_empty());
+        let decoded = Document::decode(&model_bytes).expect("decode exported model");
+        let rt_bc = decoded
+            .descendants()
+            .find(|i| i.class == "BodyColors")
+            .expect("BodyColors present");
+        match rt_bc.properties.get(&ustr("HeadColor3")) {
+            Some(Variant::Color3(c)) => {
+                assert!((c.r - 1.0).abs() < 1e-3 && (c.g - 204.0 / 255.0).abs() < 1e-3);
+            }
+            other => panic!("expected Color3, got {other:?}"),
+        }
+        assert!(doc.exists(bc));
     }
 }

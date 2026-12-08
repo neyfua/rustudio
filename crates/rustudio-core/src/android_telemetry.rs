@@ -249,6 +249,8 @@ pub fn record_log(level: ::log::Level, target: &str, text: &str) {
                 | "rustudio::mcp"
                 | "rustudio::assistant"
                 | "rustudio::play"
+                | "rustudio::ime"
+                | "rustudio::input"
                 | "rustudio_core::load_trace"
         )
         || target.starts_with("rustudio_render")

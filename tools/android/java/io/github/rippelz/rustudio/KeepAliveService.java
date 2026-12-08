@@ -69,6 +69,11 @@ public class KeepAliveService extends Service {
     public void onTaskRemoved(Intent rootIntent) {
         super.onTaskRemoved(rootIntent);
         stopAndCleanup();
+        // User swiped Rustudio away from Recents: terminate the process cleanly
+        // so reopening never attaches to a winit/NativeActivity stuck in
+        // onDestroy() (which would render a permanent black screen).
+        android.os.Process.killProcess(android.os.Process.myPid());
+        System.exit(0);
     }
 
     @Override

@@ -318,6 +318,7 @@ impl Editor {
             "constraint_details" => (true, Some(self.show_constraint_details)),
             "draw_constraints_on_top" => (true, Some(self.draw_constraints_on_top)),
             "show_light_guides" => (true, Some(crate::studio_settings::flag("Studio", "Show Light Guides", true))),
+            "show_part_comments" => (true, Some(self.part_comments.visible)),
             "align_dragged" => (true, Some(self.align_dragged)),
             "dragger_menu" | "dragger_physical" | "dragger_geometric" => (true, None),
             "grid_2" => (self.show_grid, Some(self.ui.grid_size == 2.0)),
@@ -891,6 +892,9 @@ impl Editor {
                 let next = !crate::studio_settings::flag("Studio", "Show Light Guides", true);
                 crate::studio_settings::set("Studio", "Show Light Guides", crate::studio_settings::Val::Bool(next));
                 crate::studio_settings::flush();
+            }
+            "show_part_comments" => {
+                self.part_comments.visible = !self.part_comments.visible;
             }
             "align_dragged" => {
                 self.align_dragged = !self.align_dragged;

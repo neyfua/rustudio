@@ -5,7 +5,7 @@
 
 use rbx_dom_weak::types::{Content, ContentId, Enum, Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder, WeakDom};
-use rustudio_account::avatar::{parse_avatar, AvatarInfo};
+use rustudio_account::avatar::{parse_avatar, AccessoryMeta, AvatarInfo};
 
 use rustudio_core::assets::SharedClient;
 use rustudio_core::doc;
@@ -34,6 +34,9 @@ pub struct AvatarLook {
     pub head_id: Option<u64>,
     pub body_part_ids: Vec<(String, u64)>,
     pub accessory_ids: Vec<(String, u64)>,
+    /// Per-accessory refinement metadata (position, rotation, scale, order, puffiness),
+    /// parallel to `accessories` / `accessory_ids`.
+    pub accessory_meta: Vec<AccessoryMeta>,
     /// Accessory models (.rbxm bytes).
     pub accessories: Vec<Vec<u8>>,
     /// Body part packages (Torso / arms / legs: .rbxm bytes with R6
@@ -249,6 +252,7 @@ pub async fn load_async(client: SharedClient) -> Result<(AvatarLook, Vec<String>
         head_id: None,
         body_part_ids: Vec::new(),
         accessory_ids: Vec::new(),
+        accessory_meta: Vec::new(),
         accessories: Vec::new(),
         body_parts: Vec::new(),
         head: Vec::new(),
@@ -326,7 +330,7 @@ pub async fn load_async(client: SharedClient) -> Result<(AvatarLook, Vec<String>
         }
     };
 
-    for (_idx, id, name, kind, bytes_res, head_mp) in fetched {
+    for (idx, id, name, kind, bytes_res, head_mp) in fetched {
         let bytes = match bytes_res {
             Ok(b) => b,
             Err(e) => {
@@ -391,6 +395,8 @@ pub async fn load_async(client: SharedClient) -> Result<(AvatarLook, Vec<String>
                 collect_dom_assets(&dom, &mut prefetch_ids);
                 look.accessories.push(bytes);
                 look.accessory_ids.push((kind, id));
+                look.accessory_meta
+                    .push(info.assets.get(idx).map(|a| a.meta.clone()).unwrap_or_default());
             }
         }
     }
@@ -549,6 +555,7 @@ pub fn look_from_info(
         head_id: None,
         body_part_ids: Vec::new(),
         accessory_ids: Vec::new(),
+        accessory_meta: Vec::new(),
         accessories: Vec::new(),
         body_parts: Vec::new(),
         head: Vec::new(),
@@ -625,6 +632,7 @@ pub fn look_from_info(
             _ => {
                 look.accessories.push(bytes);
                 look.accessory_ids.push((kind.clone(), a.id));
+                look.accessory_meta.push(a.meta.clone());
             }
         }
     }
@@ -673,7 +681,12 @@ pub fn dress(doc: &mut doc::Document, model: Ref, look: &AvatarLook) {
         } else {
             glam::Vec3::ONE
         };
-        for bytes in &look.accessories {
+        for (acc_idx, bytes) in look.accessories.iter().enumerate() {
+            let meta = look
+                .accessory_meta
+                .get(acc_idx)
+                .cloned()
+                .unwrap_or_default();
             let Ok(mut tmp) = decode_model(bytes) else {
                 continue;
             };
@@ -698,8 +711,26 @@ pub fn dress(doc: &mut doc::Document, model: Ref, look: &AvatarLook) {
                             .insert(ustr("CanCollide"), Variant::Bool(false));
                     }
                 }
+                if meta.order.is_some() || meta.puffiness.is_some() {
+                    let layers: Vec<Ref> = tmp
+                        .descendants_of(r)
+                        .filter(|i| i.class == "WrapLayer")
+                        .map(|i| i.referent())
+                        .collect();
+                    for wl in layers {
+                        if let Some(i) = tmp.get_by_ref_mut(wl) {
+                            if let Some(o) = meta.order {
+                                i.properties.insert(ustr("Order"), Variant::Int32(o as i32));
+                            }
+                            if let Some(p) = meta.puffiness {
+                                i.properties
+                                    .insert(ustr("Puffiness"), Variant::Float32(p.clamp(-1.0, 1.0)));
+                            }
+                        }
+                    }
+                }
                 tmp.transfer(r, &mut doc.dom, model);
-                weld_accessory_scaled(&mut doc.dom, model, r, head_scale);
+                weld_accessory_refined(&mut doc.dom, model, r, head_scale, &meta);
             }
         }
         doc.mark_tree(model);
@@ -902,9 +933,7 @@ fn head_scale_from_rig(dom: &WeakDom, model: Ref) -> glam::Vec3 {
 /// (`SpecialMesh` / `BlockMesh` / `CylinderMesh`) Scale & Offset, child
 /// `Attachment` positions, and legacy `Accoutrement.AttachmentPoint` position
 /// by `factor` (adjusted for the Handle's own `AvatarPartScaleType` if set).
-/// `MeshPart.InitialSize` is intentionally preserved so `Size / InitialSize`
-/// scales the rendered mesh cleanly.
-fn scale_rigid_accessory(dom: &mut WeakDom, acc: Ref, handle: Ref, head_factor: glam::Vec3) {
+fn scale_rigid_accessory_factor(dom: &mut WeakDom, acc: Ref, handle: Ref, factor: glam::Vec3) {
     let kids: Vec<Ref> = dom
         .get_by_ref(handle)
         .map(|i| i.children().to_vec())
@@ -916,22 +945,6 @@ fn scale_rigid_accessory(dom: &mut WeakDom, acc: Ref, handle: Ref, head_factor: 
     {
         return;
     }
-    let scale_type = kids
-        .iter()
-        .find_map(|c| {
-            let i = dom.get_by_ref(*c)?;
-            (i.name == "AvatarPartScaleType").then(|| match i.properties.get(&ustr("Value")) {
-                Some(Variant::String(v)) => v.clone(),
-                _ => String::new(),
-            })
-        })
-        .unwrap_or_default();
-    let native = match (part_kind("Head"), scale_type.as_str()) {
-        (Some(k), "ProportionsNormal") => glam::Vec3::from(NORMAL[k]),
-        (Some(k), "ProportionsSlender") => glam::Vec3::from(SLENDER[k]),
-        _ => glam::Vec3::ONE,
-    };
-    let factor = head_factor / native;
     if !factor.is_finite()
         || factor.min_element() <= 1e-4
         || (factor - glam::Vec3::ONE).abs().max_element() < 1e-4
@@ -1021,12 +1034,75 @@ fn scale_rigid_accessory(dom: &mut WeakDom, acc: Ref, handle: Ref, head_factor: 
     }
 }
 
-pub fn weld_accessory(dom: &mut WeakDom, model: Ref, acc: Ref) {
-    let head_scale = head_scale_from_rig(dom, model);
-    weld_accessory_scaled(dom, model, acc, head_scale);
+/// `MeshPart.InitialSize` is intentionally preserved so `Size / InitialSize`
+/// scales the rendered mesh cleanly.
+fn scale_rigid_accessory(dom: &mut WeakDom, acc: Ref, handle: Ref, head_factor: glam::Vec3) {
+    let kids: Vec<Ref> = dom
+        .get_by_ref(handle)
+        .map(|i| i.children().to_vec())
+        .unwrap_or_default();
+    if kids
+        .iter()
+        .any(|c| dom.get_by_ref(*c).is_some_and(|i| i.class == "WrapLayer"))
+    {
+        return;
+    }
+    let scale_type = kids
+        .iter()
+        .find_map(|c| {
+            let i = dom.get_by_ref(*c)?;
+            (i.name == "AvatarPartScaleType").then(|| match i.properties.get(&ustr("Value")) {
+                Some(Variant::String(v)) => v.clone(),
+                _ => String::new(),
+            })
+        })
+        .unwrap_or_default();
+    let native = match (part_kind("Head"), scale_type.as_str()) {
+        (Some(k), "ProportionsNormal") => glam::Vec3::from(NORMAL[k]),
+        (Some(k), "ProportionsSlender") => glam::Vec3::from(SLENDER[k]),
+        _ => glam::Vec3::ONE,
+    };
+    scale_rigid_accessory_factor(dom, acc, handle, head_factor / native);
 }
 
-fn weld_accessory_scaled(dom: &mut WeakDom, model: Ref, acc: Ref, head_scale: glam::Vec3) {
+fn refinement_scale(scale: [f32; 3]) -> glam::Vec3 {
+    glam::Vec3::new(
+        scale[0].clamp(0.1, 4.0),
+        scale[1].clamp(0.1, 4.0),
+        scale[2].clamp(0.1, 4.0),
+    )
+}
+
+fn refinement_xform(meta: &AccessoryMeta) -> rustudio_core::math::Xform {
+    let pos = glam::Vec3::from(meta.position);
+    let rot = glam::Mat3::from_euler(
+        glam::EulerRot::YXZ,
+        meta.rotation[1].to_radians(),
+        meta.rotation[0].to_radians(),
+        meta.rotation[2].to_radians(),
+    );
+    rustudio_core::math::Xform {
+        pos: if pos.is_finite() { pos } else { glam::Vec3::ZERO },
+        rot: if rot.is_finite() { rot } else { glam::Mat3::IDENTITY },
+    }
+}
+
+fn is_non_identity_refinement(meta: &AccessoryMeta) -> bool {
+    meta.position.iter().any(|v| v.abs() > 1e-4) || meta.rotation.iter().any(|v| v.abs() > 1e-4)
+}
+
+pub fn weld_accessory(dom: &mut WeakDom, model: Ref, acc: Ref) {
+    let head_scale = head_scale_from_rig(dom, model);
+    weld_accessory_refined(dom, model, acc, head_scale, &AccessoryMeta::default());
+}
+
+pub fn weld_accessory_refined(
+    dom: &mut WeakDom,
+    model: Ref,
+    acc: Ref,
+    head_scale: glam::Vec3,
+    meta: &AccessoryMeta,
+) {
     use rustudio_core::math::Xform;
     let ident = Xform {
         pos: glam::Vec3::ZERO,
@@ -1067,7 +1143,7 @@ fn weld_accessory_scaled(dom: &mut WeakDom, model: Ref, acc: Ref, head_scale: gl
         })
     };
     // Identify target body part first so head-attached accessories are scaled
-    // by HeadScale BEFORE reading attachment C0 / AttachmentPoint for the weld.
+    // by HeadScale and per-accessory adjustment scale BEFORE reading C0 / AttachmentPoint.
     let matched: Option<(Ref, Option<(Ref, Ref)>)> = kids(dom, handle)
         .into_iter()
         .filter(|a| dom.get_by_ref(*a).is_some_and(|i| i.class == "Attachment"))
@@ -1086,10 +1162,16 @@ fn weld_accessory_scaled(dom: &mut WeakDom, model: Ref, acc: Ref, head_scale: gl
     let Some((part, att_pair)) = matched else {
         return;
     };
+    let is_layered = kids(dom, handle)
+        .iter()
+        .any(|c| dom.get_by_ref(*c).is_some_and(|i| i.class == "WrapLayer"));
     if doc_name(dom, part) == Some("Head") {
         scale_rigid_accessory(dom, acc, handle, head_scale);
     }
-    let (c0, c1) = match att_pair {
+    if !is_layered {
+        scale_rigid_accessory_factor(dom, acc, handle, refinement_scale(meta.scale));
+    }
+    let (c0, mut c1) = match att_pair {
         Some((a, b)) => (cf(dom, a, "CFrame"), cf(dom, b, "CFrame")),
         None => {
             let half = match dom.get_by_ref(part).and_then(|i| i.properties.get(&ustr("Size"))) {
@@ -1103,6 +1185,9 @@ fn weld_accessory_scaled(dom: &mut WeakDom, model: Ref, acc: Ref, head_scale: gl
             (cf(dom, acc, "AttachmentPoint"), c1)
         }
     };
+    if !is_layered && is_non_identity_refinement(meta) {
+        c1 = compose(&c1, &refinement_xform(meta));
+    }
     let part_cf = cf(dom, part, "CFrame");
     let world = compose(&compose(&part_cf, &c1), &c0.inverse());
     if let Some(i) = dom.get_by_ref_mut(handle) {
@@ -1129,8 +1214,16 @@ fn doc_name(dom: &WeakDom, r: Ref) -> Option<&str> {
 /// attachment to the body attachment of the same name, the Handle placed
 /// so the two coincide. Without a matching attachment: weld_accessory.
 pub fn hold_accessory(dom: &mut WeakDom, model: Ref, acc: Ref) {
+    hold_accessory_refined(dom, model, acc, &AccessoryMeta::default());
+}
+
+pub fn hold_accessory_refined(dom: &mut WeakDom, model: Ref, acc: Ref, meta: &AccessoryMeta) {
     use rustudio_core::math::Xform;
     let ident = Xform { pos: glam::Vec3::ZERO, rot: glam::Mat3::IDENTITY };
+    let compose = |a: &Xform, b: &Xform| Xform {
+        pos: a.apply(b.pos),
+        rot: a.rot * b.rot,
+    };
     let kids = |dom: &WeakDom, r: Ref| -> Vec<Ref> { dom.get_by_ref(r).map(|i| i.children().to_vec()).unwrap_or_default() };
     let cf = |dom: &WeakDom, r: Ref, k: &str| match dom.get_by_ref(r).and_then(|i| i.properties.get(&ustr(k))) {
         Some(Variant::CFrame(c)) => Xform::from_cframe(c),
@@ -1158,10 +1251,28 @@ pub fn hold_accessory(dom: &mut WeakDom, model: Ref, acc: Ref) {
             })
         });
     let Some((part, a0, a1)) = found else {
-        weld_accessory(dom, model, acc);
+        let head_scale = head_scale_from_rig(dom, model);
+        weld_accessory_refined(dom, model, acc, head_scale, meta);
         return;
     };
-    let (c0, c1, part_cf) = (cf(dom, a0, "CFrame"), cf(dom, a1, "CFrame"), cf(dom, part, "CFrame"));
+    let is_layered = kids(dom, handle)
+        .iter()
+        .any(|c| dom.get_by_ref(*c).is_some_and(|i| i.class == "WrapLayer"));
+    if !is_layered {
+        scale_rigid_accessory_factor(dom, acc, handle, refinement_scale(meta.scale));
+    }
+    let mut c0 = cf(dom, a0, "CFrame");
+    if !is_layered && is_non_identity_refinement(meta) {
+        // RigidConstraint solves `world_handle * c0 == world_body * c1`.
+        // Shifting the handle's own attachment `c0 -> c0 * offset^-1` yields
+        // `world_handle = world_body * c1 * offset * c0^-1` without mutating
+        // the shared body attachment `a1`.
+        c0 = compose(&c0, &refinement_xform(meta).inverse());
+        if let Some(i) = dom.get_by_ref_mut(a0) {
+            i.properties.insert(ustr("CFrame"), Variant::CFrame(c0.to_cframe()));
+        }
+    }
+    let (c1, part_cf) = (cf(dom, a1, "CFrame"), cf(dom, part, "CFrame"));
     let at = part_cf.apply(c1.pos);
     let rot = part_cf.rot * c1.rot * c0.rot.transpose();
     let world = Xform { pos: at - rot * c0.pos, rot };
@@ -1738,6 +1849,7 @@ mod tests {
             head_id: None,
             body_part_ids: Vec::new(),
             accessory_ids: Vec::new(),
+            accessory_meta: Vec::new(),
             accessories: Vec::new(),
             body_parts: Vec::new(),
             head: Vec::new(),
@@ -1825,6 +1937,7 @@ mod tests {
             head_id: Some(15093053680),
             body_part_ids: Vec::new(),
             accessory_ids: Vec::new(),
+            accessory_meta: Vec::new(),
             accessories: Vec::new(),
             body_parts: Vec::new(),
             head: vec![encode(&meshpart_form), encode(&legacy_form)],
@@ -1992,5 +2105,114 @@ mod tests {
         };
         assert!((att_pos - glam::Vec3::new(0.0, 0.6, 0.0)).length() < 1e-4);
         assert!((v3(l_handle, "Size") - glam::Vec3::ONE).length() < 1e-4);
+    }
+
+    #[test]
+    fn accessory_meta_position_rotation_scale_applies_to_weld_and_rigid_constraint() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        use crate::rig::{build_default, BodyColors, RigType, Scales};
+
+        let mut doc = doc::Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let m = doc.dom.insert(
+            ws,
+            build_default(
+                "Bacon",
+                RigType::R15,
+                &BodyColors::default(),
+                &Scales::default(),
+                InstanceBuilder::new("Humanoid").with_name("Humanoid"),
+            ),
+        );
+
+        let head = child_named(&doc, m, "Head").unwrap();
+        let body_att = doc
+            .dom
+            .get_by_ref(head)
+            .unwrap()
+            .children()
+            .iter()
+            .copied()
+            .find(|c| doc.dom.get_by_ref(*c).is_some_and(|i| i.name == "HatAttachment"))
+            .unwrap();
+        let body_att_before = match doc.dom.get_by_ref(body_att).unwrap().properties.get(&ustr("CFrame")) {
+            Some(Variant::CFrame(c)) => rustudio_core::math::Xform::from_cframe(c),
+            _ => panic!("missing HatAttachment"),
+        };
+
+        let meta = AccessoryMeta {
+            position: [0.2, 0.5, -0.1],
+            rotation: [0.0, 90.0, 0.0],
+            scale: [1.5, 2.0, 0.5],
+            order: None,
+            puffiness: None,
+        };
+
+        // 1. RigidConstraint path (R15 HumanoidDescription / hold_accessory_refined)
+        let acc1 = doc.dom.insert(m, InstanceBuilder::new("Accessory").with_name("HeldHat"));
+        let h1 = doc.dom.insert(
+            acc1,
+            InstanceBuilder::new("Part")
+                .with_name("Handle")
+                .with_property("Size", Vector3::new(1.0, 1.0, 2.0)),
+        );
+        let a1 = doc.dom.insert(
+            h1,
+            InstanceBuilder::new("Attachment")
+                .with_name("HatAttachment")
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, -0.5, 0.0), Matrix3::identity())),
+        );
+        hold_accessory_refined(&mut doc.dom, m, acc1, &meta);
+
+        // 2. Weld path (dress / weld_accessory_refined)
+        let acc2 = doc.dom.insert(m, InstanceBuilder::new("Accessory").with_name("WeldedHat"));
+        let h2 = doc.dom.insert(
+            acc2,
+            InstanceBuilder::new("Part")
+                .with_name("Handle")
+                .with_property("Size", Vector3::new(1.0, 1.0, 2.0)),
+        );
+        doc.dom.insert(
+            h2,
+            InstanceBuilder::new("Attachment")
+                .with_name("HatAttachment")
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, -0.5, 0.0), Matrix3::identity())),
+        );
+        weld_accessory_refined(&mut doc.dom, m, acc2, glam::Vec3::ONE, &meta);
+
+        let v3 = |r: Ref, k: &str| match doc.dom.get_by_ref(r).unwrap().properties.get(&ustr(k)) {
+            Some(Variant::Vector3(v)) => glam::Vec3::new(v.x, v.y, v.z),
+            _ => panic!("missing {k}"),
+        };
+        let cf = |r: Ref, k: &str| match doc.dom.get_by_ref(r).unwrap().properties.get(&ustr(k)) {
+            Some(Variant::CFrame(c)) => rustudio_core::math::Xform::from_cframe(c),
+            _ => panic!("missing {k}"),
+        };
+
+        // Both paths scale Handle.Size identically by meta.scale.
+        assert!((v3(h1, "Size") - glam::Vec3::new(1.5, 2.0, 1.0)).length() < 1e-4);
+        assert!((v3(h2, "Size") - glam::Vec3::new(1.5, 2.0, 1.0)).length() < 1e-4);
+
+        // Both paths produce the exact same final Handle world CFrame!
+        let w1 = cf(h1, "CFrame");
+        let w2 = cf(h2, "CFrame");
+        assert!((w1.pos - w2.pos).length() < 1e-4, "pos mismatch: {:?} vs {:?}", w1.pos, w2.pos);
+        for col in 0..3 {
+            assert!(
+                (w1.rot.col(col) - w2.rot.col(col)).length() < 1e-4,
+                "rot mismatch col {col}: {:?} vs {:?}",
+                w1.rot.col(col),
+                w2.rot.col(col)
+            );
+        }
+
+        // RigidConstraint satisfies `world_handle * c0 == world_head * c1` without mutating HatAttachment on Head.
+        let body_att_after = cf(body_att, "CFrame");
+        assert!((body_att_after.pos - body_att_before.pos).length() < 1e-5);
+        let head_cf = cf(head, "CFrame");
+        let a1_cf = cf(a1, "CFrame");
+        let lhs = w1.apply(a1_cf.pos);
+        let rhs = head_cf.apply(body_att_after.pos);
+        assert!((lhs - rhs).length() < 1e-4, "RigidConstraint mismatch: {lhs:?} vs {rhs:?}");
     }
 }

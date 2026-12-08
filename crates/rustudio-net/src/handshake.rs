@@ -149,6 +149,8 @@ pub fn player_json(raw: &serde_json::Value) -> String {
     m.insert(
         "AgeChecked".into(),
         serde_json::Value::String(match g("AgeChecked") {
+            serde_json::Value::Bool(true) => "1".into(),
+            serde_json::Value::Bool(false) => "0".into(),
             serde_json::Value::Number(n) => n.to_string(),
             serde_json::Value::String(s) => s,
             _ => "0".into(),
@@ -305,5 +307,16 @@ mod tests {
         assert_eq!(m.len(), 35);
         assert_eq!(&m[3..19], &[0x11; 16]);
         assert_eq!(&m[19..], &[0x22; 16]);
+    }
+
+    #[test]
+    fn player_json_preserves_bool_age_checked() {
+        let raw_true = serde_json::json!({ "AgeChecked": true });
+        let parsed_true: serde_json::Value = serde_json::from_str(&player_json(&raw_true)).unwrap();
+        assert_eq!(parsed_true["AgeChecked"], serde_json::Value::String("1".into()));
+
+        let raw_false = serde_json::json!({ "AgeChecked": false });
+        let parsed_false: serde_json::Value = serde_json::from_str(&player_json(&raw_false)).unwrap();
+        assert_eq!(parsed_false["AgeChecked"], serde_json::Value::String("0".into()));
     }
 }

@@ -2250,7 +2250,6 @@ impl Gui {
                     sink: h.sink,
                     scrolling: h.scrolling,
                     page_layout: h.page_layout,
-                    draggable: h.draggable,
                     drag: h.drag,
                     painted: h.painted,
                 });
@@ -2795,7 +2794,8 @@ impl Gui {
                 _ => {
                     // Ended / Cancelled
                     let drag_entry = self.touch_dragging.remove(&id);
-                    let was_dragging = drag_entry.is_some_and(|(_, _, moved)| moved);
+                    let was_dragging = drag_entry
+                        .is_some_and(|(_, start, moved)| moved || (p - start).length() > 8.0);
                     if let Some((d, _, _)) = drag_entry {
                         let mut sh = super::share();
                         sh.touch_dragging = !self.touch_dragging.is_empty();
@@ -2826,31 +2826,36 @@ impl Gui {
                             super::share().pressed = None;
                         }
                         self.events.push(GuiEvent::GuiStateChanged(pr));
-                        if !was_scrolling
-                            && !was_dragging
-                            && (pressed_is_button || self.hits.iter().any(|h| h.r == pr && h.button))
-                        {
-                            self.events.push(GuiEvent::Fire(
-                                pr,
-                                "MouseButton1Up",
-                                vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
-                            ));
-                            let release_on_pressed = top.as_ref().is_some_and(|t| t.r == pr)
-                                || (top.as_ref().is_none_or(|t| !t.button && !t.textbox)
-                                    && self.hits.iter().any(|h| {
-                                        h.r == pr
-                                            && Rect::from_points(&h.quad).expand(8.0).contains(p)
-                                            && h.clip.is_none_or(|c| Rect::from_points(&c).expand(8.0).contains(p))
-                                    }));
-                            let is_draggable = self.hits.iter().any(|h| h.r == pr && h.draggable);
-                            if release_on_pressed && !is_draggable {
-                                self.events.push(GuiEvent::Fire(pr, "MouseButton1Click", vec![]));
+                        let release_on_pressed = top.as_ref().is_some_and(|t| t.r == pr)
+                            || (top.as_ref().is_none_or(|t| !t.button && !t.textbox)
+                                && self.hits.iter().any(|h| {
+                                    h.r == pr
+                                        && Rect::from_points(&h.quad).expand(8.0).contains(p)
+                                        && h.clip.is_none_or(|c| Rect::from_points(&c).expand(8.0).contains(p))
+                                }));
+                        if !was_scrolling && !was_dragging {
+                            if pressed_is_button || self.hits.iter().any(|h| h.r == pr && h.button) {
                                 self.events.push(GuiEvent::Fire(
                                     pr,
-                                    "Activated",
-                                    vec![input.clone(), GuiArg::Num(1.0)],
+                                    "MouseButton1Up",
+                                    vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
                                 ));
-                                self.last_click = Some(pr);
+                                if release_on_pressed {
+                                    self.events.push(GuiEvent::Fire(pr, "MouseButton1Click", vec![]));
+                                    self.events.push(GuiEvent::Fire(
+                                        pr,
+                                        "Activated",
+                                        vec![input.clone(), GuiArg::Num(1.0)],
+                                    ));
+                                    self.last_click = Some(pr);
+                                }
+                            }
+                            if release_on_pressed {
+                                self.events.push(GuiEvent::Fire(
+                                    pr,
+                                    "TouchTap",
+                                    vec![GuiArg::TouchPositions(vec![[x, y]])],
+                                ));
                             }
                         }
                     }
@@ -3019,9 +3024,12 @@ impl Gui {
         }
         let (lx, ly) = pointer.map(gui_xy).unwrap_or((0.0, 0.0));
         if moved {
-            if let (Some(d), Some(p)) = (self.dragging, pointer) {
+            if let (Some((d, start, drag_moved)), Some(p)) = (self.dragging.as_mut(), pointer) {
+                if (p - *start).length() > 6.0 {
+                    *drag_moved = true;
+                }
                 let (x, y) = gui_xy(p);
-                super::share().drags.push((d, 1, x, y));
+                super::share().drags.push((*d, 1, x, y));
             }
             if let (Some(tb), Some(p)) = (self.tb_selecting, pointer) {
                 if self.focus == Some(tb) && ctx.input(|i| i.pointer.primary_down()) {
@@ -3152,7 +3160,7 @@ impl Gui {
                         .find(|(i, h)| h.drag && top_i.is_none_or(|t| *i >= t))
                         .map(|(_, h)| h.r);
                     if let Some(d) = drag {
-                        self.dragging = Some(d);
+                        self.dragging = Some((d, p, false));
                         super::share().drags.push((d, 0, x, y));
                         took = true;
                     }
@@ -3242,9 +3250,11 @@ impl Gui {
                     }
                 }
             } else {
+                let mut was_mouse_dragging = false;
                 if b == 1 {
                     self.tb_selecting = None;
-                    if let Some(d) = self.dragging.take() {
+                    if let Some((d, start, drag_moved)) = self.dragging.take() {
+                        was_mouse_dragging = drag_moved || (p - start).length() > 6.0;
                         super::share().drags.push((d, 2, x, y));
                     }
                 }
@@ -3278,7 +3288,7 @@ impl Gui {
                                         && Rect::from_points(&h.quad).expand(8.0).contains(p)
                                         && h.clip.is_none_or(|c| Rect::from_points(&c).expand(8.0).contains(p))
                                 }));
-                        let block_click = b == 1 && self.hits.iter().any(|h| h.r == pr && h.draggable);
+                        let block_click = b == 1 && was_mouse_dragging;
                         if plugin && release_on_pressed && !block_click {
                             // Click, Up, Activated (count 0)
                             let up = self.events.remove(up_at);
@@ -4071,17 +4081,19 @@ impl Gui {
         })
     }
 
-    /// Topmost painted or interactive (`GuiButton` / `TextBox` / `Active`)
-    /// `GuiObject` under screen point `p`. Used for plugin `CoreGui` overlays
-    /// (such as F3X toolbars) so transparent clickable buttons still capture
-    /// touches while empty non-active layout `Frame`s pass through.
+    /// Topmost interactive (`GuiButton` / `TextBox` / `ScrollingFrame` /
+    /// `UIDragDetector` / `Active = true`) `GuiObject` under screen point `p`.
+    /// Used for plugin `CoreGui` overlays so clickable panels/buttons capture
+    /// input while non-active visual overlays (like Brushtool's full-screen
+    /// `ViewportFrame` preview) pass clicks through to `PluginMouse` and the
+    /// 3D viewport, matching Roblox Studio.
     pub fn core_hit_at(&self, p: Pos2) -> Option<Ref> {
         let p = self.pointer_map.map_or(p, |m| m * p);
         self.hits
             .iter()
             .rev()
             .find(|h| {
-                (h.painted || h.button || h.textbox || h.sink)
+                (h.button || h.textbox || h.sink || h.scrolling || h.drag)
                     && point_in_quad(&h.quad, p)
                     && h.clip.is_none_or(|c| point_in_quad(&c, p))
             })
@@ -6657,6 +6669,56 @@ mod device_screen_tests {
         out0.textures_delta.clear();
         assert_eq!(gui.core_hit_at(tap_pos), Some(btn), "core_hit_at must find transparent TextButton");
 
+        // A full-screen non-active ViewportFrame overlay in CoreGui (like Brushtool 2.1's
+        // brush preview) must NOT block clicks or report over_gui via core_hit_at.
+        let vf = d.dom.insert(
+            sg,
+            InstanceBuilder::new("ViewportFrame")
+                .with_name("BrushPreviewOverlay")
+                .with_property("Active", Variant::Bool(false))
+                .with_property("BackgroundTransparency", Variant::Float32(1.0))
+                .with_property(
+                    "Size",
+                    Variant::UDim2(rbx_dom_weak::types::UDim2::new(
+                        rbx_dom_weak::types::UDim::new(1.0, 0),
+                        rbx_dom_weak::types::UDim::new(1.0, 0),
+                    )),
+                ),
+        );
+        let _part = d.dom.insert(vf, InstanceBuilder::new("Part").with_name("Ring"));
+        gui.vf_tex.insert(vf, (egui::TextureId::Managed(1), [800, 480]));
+        let mut raw_vf = egui::RawInput::default();
+        raw_vf.screen_rect = Some(rect);
+        let mut out_vf = ctx.run_ui(raw_vf, |ui| {
+            let painter = ui.painter_at(rect);
+            gui.draw(
+                ui.ctx(),
+                &painter,
+                DrawIn {
+                    render_state: None,
+                    doc: &d,
+                    cam: &cam,
+                    rect,
+                    store: &mut store,
+                    doc_dir: None,
+                    playing: false,
+                    fixed_step: true,
+                    roots: Roots::CoreGui,
+                },
+            );
+        });
+        out_vf.textures_delta.clear();
+        assert_eq!(
+            gui.core_hit_at(Pos2::new(400.0, 240.0)),
+            None,
+            "non-Active full-screen CoreGui ViewportFrame must pass clicks through to PluginMouse"
+        );
+        assert_eq!(
+            gui.core_hit_at(tap_pos),
+            Some(btn),
+            "TextButton underneath non-Active ViewportFrame must still hit core_hit_at"
+        );
+
         // Frame 1: touch-down on the F3X button while previous frame's Middle overlay still covers tap_pos.
         let mut raw1 = egui::RawInput::default();
         raw1.screen_rect = Some(rect);
@@ -6940,16 +7002,18 @@ mod image_waiter_tests {
         let mut gui = Gui::default();
         let mut raw_f = egui::RawInput::default();
         raw_f.screen_rect = Some(rect);
-        let _ = ctx.run_ui(raw_f, |ui| {
+        let mut out_f = ctx.run_ui(raw_f, |ui| {
             gui.focus_inline_edit(ui.ctx(), &d, lbl, None, false);
         });
+        out_f.textures_delta.clear();
         let mut raw_e = egui::RawInput::default();
         raw_e.screen_rect = Some(rect);
         raw_e.events = vec![egui::Event::Text("title\n".into())];
         let mut inline_res = InlineEditResult::default();
-        let _ = ctx.run_ui(raw_e, |ui| {
+        let mut out_e = ctx.run_ui(raw_e, |ui| {
             inline_res = gui.inline_edit_keyboard(ui.ctx(), &d, lbl, false);
         });
+        out_e.textures_delta.clear();
         assert_eq!(inline_res.text.as_deref(), Some("title"));
         assert_eq!(inline_res.finish, Some(true));
         gui.blur_inline_edit(lbl);
@@ -6974,7 +7038,6 @@ mod image_waiter_tests {
                 sink: true,
                 scrolling: true,
                 page_layout: None,
-                draggable: false,
                 drag: false,
                 painted: true,
             },
@@ -6987,7 +7050,6 @@ mod image_waiter_tests {
                 sink: true,
                 scrolling: false,
                 page_layout: None,
-                draggable: true,
                 drag: true,
                 painted: true,
             },
@@ -7038,18 +7100,112 @@ mod image_waiter_tests {
             "dragging past slop must not fire MouseButton1Click / Activated on release"
         );
 
-        // Zero-movement tap on a Draggable = true slot (e.g. double-tap in BackpackScript)
-        // must also emit DragBegin + DragStopped and suppress MouseButton1Click / Activated.
+        // Zero-movement tap on a Draggable = true slot (e.g. tapping an expanded
+        // Backpack inventory slot to equip it, or double-tapping to move to hotbar)
+        // must emit DragBegin + DragStopped AND fire MouseButton1Click / Activated
+        // when the finger did not drag past slop.
         gui.events.clear();
         let _ = gui.input_touches(&ctx, view, &[(8, 0, Pos2::new(150.0, 150.0))]);
         let _ = gui.input_touches(&ctx, view, &[(8, 2, Pos2::new(150.0, 150.0))]);
         let tap_drags = std::mem::take(&mut super::share().drags);
         assert_eq!(tap_drags, vec![(slot, 0, 150.0, 150.0), (slot, 2, 150.0, 150.0)]);
         assert!(
-            !gui.events
+            gui.events
                 .iter()
-                .any(|e| matches!(e, GuiEvent::Fire(_, "MouseButton1Click" | "Activated", _))),
-            "Draggable GuiButton must suppress MouseButton1Click / Activated even on a stationary tap"
+                .any(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Click", _) if *r == slot)),
+            "stationary tap on a Draggable GuiButton must fire MouseButton1Click"
+        );
+        assert!(
+            gui.events
+                .iter()
+                .any(|e| matches!(e, GuiEvent::Fire(r, "Activated", _) if *r == slot)),
+            "stationary tap on a Draggable GuiButton must fire Activated"
+        );
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "TouchTap", _) if *r == slot)),
+            "stationary touch tap must still fire GuiObject.TouchTap"
+        );
+    }
+
+    #[test]
+    fn global_zindex_preserves_dom_order_for_equal_zindex_descendants() {
+        use rbx_dom_weak::{InstanceBuilder, types::{Enum, UDim, UDim2, Variant}};
+        use rustudio_render::camera::Camera;
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let players = d
+            .find_child(root, "Players")
+            .unwrap_or_else(|| d.insert(root, InstanceBuilder::new("Players").with_name("Players")));
+        let lp = d.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        d.set_prop_live(players, "LocalPlayer".into(), Variant::Ref(lp));
+        let pg = d.insert(lp, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        // Global ZIndexBehavior (0): DragBar (ZIndex=5) comes BEFORE Container (ZIndex=1)
+        // which holds CloseButton (ZIndex=5). In DOM order, CloseButton is after DragBar
+        // with the same ZIndex, so CloseButton must hit-test on top of DragBar.
+        let sg = d.insert(
+            pg,
+            InstanceBuilder::new("ScreenGui")
+                .with_name("AdminWindow")
+                .with_property("ScreenInsets", Variant::Enum(Enum::from_u32(0)))
+                .with_property("ZIndexBehavior", Variant::Enum(Enum::from_u32(0))),
+        );
+        let drag_bar = d.insert(
+            sg,
+            InstanceBuilder::new("TextButton")
+                .with_name("DragBar")
+                .with_property("ZIndex", Variant::Int32(5))
+                .with_property("Position", Variant::UDim2(UDim2::new(UDim::new(0.0, 10), UDim::new(0.0, 10))))
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 30)))),
+        );
+        let container = d.insert(
+            sg,
+            InstanceBuilder::new("Frame")
+                .with_name("Controls")
+                .with_property("ZIndex", Variant::Int32(1))
+                .with_property("Position", Variant::UDim2(UDim2::new(UDim::new(0.0, 10), UDim::new(0.0, 10))))
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 30)))),
+        );
+        let close_btn = d.insert(
+            container,
+            InstanceBuilder::new("TextButton")
+                .with_name("Close")
+                .with_property("ZIndex", Variant::Int32(5))
+                .with_property("Position", Variant::UDim2(UDim2::new(UDim::new(0.0, 170), UDim::new(0.0, 0))))
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(0.0, 30), UDim::new(0.0, 30)))),
+        );
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let cam = Camera::default();
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        gui.input_inset = Some(0.0);
+        gui.sync_roots(&mut d);
+        let mut store = rustudio_core::assets::AssetStore::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            let painter = ui.painter_at(rect);
+            gui.draw(
+                ui.ctx(),
+                &painter,
+                DrawIn {
+                    render_state: None,
+                    doc: &d,
+                    cam: &cam,
+                    rect,
+                    store: &mut store,
+                    doc_dir: None,
+                    playing: true,
+                    fixed_step: true,
+                    roots: Roots::View,
+                },
+            );
+        });
+        out.textures_delta.clear();
+        let click_pos = Pos2::new(190.0, 25.0);
+        let _ = gui.input_touches(&ctx, rect, &[(1, 0, click_pos)]);
+        let _ = gui.input_touches(&ctx, rect, &[(1, 2, click_pos)]);
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Click", _) if *r == close_btn)),
+            "Close button inside lower-ZIndex container must win equal-ZIndex hit over earlier DragBar ({drag_bar:?}): {:?}",
+            gui.events
         );
     }
 }

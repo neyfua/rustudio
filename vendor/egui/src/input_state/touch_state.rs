@@ -186,6 +186,12 @@ impl TouchState {
         !self.active_touches.is_empty()
     }
 
+    /// Forget all active touches and any in-progress gesture (e.g. when the window loses focus).
+    pub fn clear(&mut self) {
+        self.active_touches.clear();
+        self.gesture_state = None;
+    }
+
     pub fn info(&self) -> Option<MultiTouchInfo> {
         self.gesture_state.as_ref().map(|state| {
             // state.previous can be `None` when the number of simultaneous touches has just

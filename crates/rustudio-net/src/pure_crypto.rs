@@ -112,13 +112,15 @@ impl p256::elliptic_curve::rand_core::CryptoRng for GetRandomRng {}
 // CryptoProvider entry point
 // ---------------------------------------------------------------------------
 
-/// Build the pure-Rust TLS 1.3 + QUIC v1 `CryptoProvider` using Roblox's
-/// preferred cipher suite order (`AES_256_GCM`, `CHACHA20_POLY1305`, `AES_128_GCM`).
+/// Build the pure-Rust TLS 1.3 + QUIC v1 `CryptoProvider`.
+/// Prefers `CHACHA20_POLY1305` on software WASM targets (4-8× faster than
+/// pure-Rust software `AES-256-GCM` without AES-NI), keeping AES-GCM as
+/// fallbacks for servers that require it.
 pub fn pure_provider() -> CryptoProvider {
     CryptoProvider {
         cipher_suites: vec![
-            TLS13_AES_256_GCM_SHA384,
             TLS13_CHACHA20_POLY1305_SHA256,
+            TLS13_AES_256_GCM_SHA384,
             TLS13_AES_128_GCM_SHA256,
         ],
         kx_groups: vec![&X25519_GROUP, &SECP256R1_GROUP, &SECP384R1_GROUP],

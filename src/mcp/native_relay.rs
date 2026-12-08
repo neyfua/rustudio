@@ -126,7 +126,29 @@ fn sid_prefix(sid: &str) -> &str {
     &sid[..sid.len().min(6)]
 }
 
-fn relay_worker(ws_url: String, shared: Arc<Mutex<SharedState>>, rx: Receiver<OutMsg>) {
+#[derive(Clone, Copy)]
+struct KeepaliveConfig {
+    ping_interval: Duration,
+    ping_timeout: Duration,
+    resume_probe_timeout: Duration,
+}
+
+impl Default for KeepaliveConfig {
+    fn default() -> Self {
+        Self {
+            ping_interval: Duration::from_secs(25),
+            ping_timeout: Duration::from_secs(10),
+            resume_probe_timeout: Duration::from_secs(4),
+        }
+    }
+}
+
+fn relay_worker(
+    ws_url: String,
+    shared: Arc<Mutex<SharedState>>,
+    rx: Receiver<OutMsg>,
+    keepalive: KeepaliveConfig,
+) {
     let mut attempt: u32 = 0;
     let sid_tag = {
         let st = shared.lock().unwrap();
@@ -194,6 +216,10 @@ fn relay_worker(ws_url: String, shared: Arc<Mutex<SharedState>>, rx: Receiver<Ou
         };
 
         let mut last_ping = Instant::now();
+        // Track unanswered pings / register handshake so half-open mobile TCP
+        // sockets (NAT timeout, Wi-Fi <-> cellular switch, iOS/Android suspend)
+        // don't stay stuck in `Connected` while the relay returns 503/timeout.
+        let mut ping_deadline: Option<Instant> = Some(Instant::now() + keepalive.ping_timeout);
         let mut reconnect_now = false;
         let mut disconnect_reason = String::new();
 
@@ -210,9 +236,15 @@ fn relay_worker(ws_url: String, shared: Arc<Mutex<SharedState>>, rx: Receiver<Ou
                         // Probe an already-open socket with a ping instead of
                         // tearing it down: closing a healthy socket on mobile
                         // resume would abort any in-flight MCP tool call. If the
-                        // OS dropped the TCP stream while asleep, the send fails
-                        // immediately and triggers an immediate reconnect.
+                        // OS dropped the TCP stream while asleep, either the send
+                        // fails immediately or the probe deadline fires within a
+                        // few seconds and forces a fresh connection.
                         last_ping = Instant::now();
+                        let probe_deadline = Instant::now() + keepalive.resume_probe_timeout;
+                        ping_deadline = Some(match ping_deadline {
+                            Some(prev) => prev.min(probe_deadline),
+                            None => probe_deadline,
+                        });
                         let ping = json!({ "type": "ping" }).to_string();
                         if let Err(e) = ws.send(Message::Text(ping.into())) {
                             log::info!(target: "rustudio::mcp", "relay probe on resume failed, reconnecting (sid={sid_tag}): {e}");
@@ -251,8 +283,13 @@ fn relay_worker(ws_url: String, shared: Arc<Mutex<SharedState>>, rx: Receiver<Ou
                 }
             }
 
-            if last_ping.elapsed() >= Duration::from_secs(25) {
+            if last_ping.elapsed() >= keepalive.ping_interval {
                 last_ping = Instant::now();
+                let deadline = Instant::now() + keepalive.ping_timeout;
+                ping_deadline = Some(match ping_deadline {
+                    Some(prev) => prev.min(deadline),
+                    None => deadline,
+                });
                 let ping = json!({ "type": "ping" }).to_string();
                 if let Err(e) = ws.send(Message::Text(ping.into())) {
                     disconnect_reason = format!("keepalive failed: {e}");
@@ -260,8 +297,17 @@ fn relay_worker(ws_url: String, shared: Arc<Mutex<SharedState>>, rx: Receiver<Ou
                 }
             }
 
+            if ping_deadline.is_some_and(|d| Instant::now() >= d) {
+                log::warn!(target: "rustudio::mcp", "relay keepalive timeout, reconnecting (sid={sid_tag})");
+                disconnect_reason = "keepalive timeout".to_string();
+                let _ = ws.close(None);
+                reconnect_now = true;
+                break 'connected;
+            }
+
             match ws.read() {
                 Ok(Message::Text(text)) => {
+                    ping_deadline = None;
                     if let Some(reply) = handle_relay_frame(text.as_str(), &shared, &mut attempt) {
                         if let Err(e) = ws.send(Message::Text(reply.into())) {
                             disconnect_reason = format!("reply send failed: {e}");
@@ -270,7 +316,11 @@ fn relay_worker(ws_url: String, shared: Arc<Mutex<SharedState>>, rx: Receiver<Ou
                     }
                 }
                 Ok(Message::Ping(payload)) => {
+                    ping_deadline = None;
                     let _ = ws.send(Message::Pong(payload));
+                }
+                Ok(Message::Pong(_)) => {
+                    ping_deadline = None;
                 }
                 Ok(Message::Close(frame)) => {
                     disconnect_reason = frame
@@ -529,6 +579,26 @@ impl WebTransport {
         info: J,
         ctx: egui::Context,
     ) -> Self {
+        Self::start_with_config(
+            ws_url,
+            session_id,
+            token,
+            require_token,
+            info,
+            ctx,
+            KeepaliveConfig::default(),
+        )
+    }
+
+    fn start_with_config(
+        ws_url: String,
+        session_id: String,
+        token: String,
+        require_token: bool,
+        info: J,
+        ctx: egui::Context,
+        keepalive: KeepaliveConfig,
+    ) -> Self {
         let shared = Arc::new(Mutex::new(SharedState {
             state: WebState::Connecting,
             mcp_url: Some(fallback_mcp_url(&session_id)),
@@ -546,7 +616,7 @@ impl WebTransport {
         let worker_shared = shared.clone();
         let _ = thread::Builder::new()
             .name("mcp-relay".into())
-            .spawn(move || relay_worker(ws_url, worker_shared, rx));
+            .spawn(move || relay_worker(ws_url, worker_shared, rx, keepalive));
         Self { shared, tx }
     }
 
@@ -899,6 +969,99 @@ mod tests {
         }
         assert_eq!(t.state(), WebState::Connected);
         assert_eq!(t.clients()[0].name, "Still Alive");
+        drop(t);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn zombie_socket_reconnects_on_resume_probe_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/__mcp_ws");
+
+        let server = thread::spawn(move || {
+            // Connection 1: accepts register, then silently black-holes the resume ping
+            // (simulating a half-open mobile TCP socket after NAT/Doze timeout).
+            let (sock1, _) = listener.accept().unwrap();
+            sock1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut ws1 = tungstenite::accept(sock1).unwrap();
+            let Message::Text(_) = ws1.read().unwrap() else {
+                panic!("expected register 1");
+            };
+            ws1.send(Message::Text(
+                json!({
+                    "type": "registered",
+                    "session": "zombiesess123",
+                    "mcp_url": "https://web.rustudio.org/__mcp/zombiesess123"
+                })
+                .to_string()
+                .into(),
+            ))
+            .unwrap();
+            // Read the resume probe ping and intentionally DO NOT send a pong.
+            let Message::Text(ping_txt) = ws1.read().unwrap() else {
+                panic!("expected probe ping");
+            };
+            let ping: J = serde_json::from_str(ping_txt.as_str()).unwrap();
+            assert_eq!(ping["type"], "ping");
+
+            // Connection 2: client must detect the zombie socket and reconnect.
+            let (sock2, _) = listener.accept().unwrap();
+            sock2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut ws2 = tungstenite::accept(sock2).unwrap();
+            let Message::Text(_) = ws2.read().unwrap() else {
+                panic!("expected register 2");
+            };
+            ws2.send(Message::Text(
+                json!({
+                    "type": "registered",
+                    "session": "zombiesess123",
+                    "mcp_url": "https://web.rustudio.org/__mcp/zombiesess123"
+                })
+                .to_string()
+                .into(),
+            ))
+            .unwrap();
+            ws2.send(Message::Text(
+                json!({
+                    "type": "clients",
+                    "clients": [{ "name": "Recovered" }],
+                    "oauth_clients": []
+                })
+                .to_string()
+                .into(),
+            ))
+            .unwrap();
+            let _ = ws2.read();
+            drop(ws1);
+        });
+
+        let ctx = egui::Context::default();
+        let t = WebTransport::start_with_config(
+            ws_url,
+            "zombiesess123".into(),
+            "tok_secret_123456".into(),
+            true,
+            json!({"title": "Baseplate"}),
+            ctx,
+            KeepaliveConfig {
+                ping_interval: Duration::from_secs(30),
+                ping_timeout: Duration::from_secs(5),
+                resume_probe_timeout: Duration::from_millis(180),
+            },
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && t.state() != WebState::Connected {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(t.state(), WebState::Connected);
+        t.on_resumed();
+        while Instant::now() < deadline && t.clients().is_empty() {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(t.state(), WebState::Connected);
+        assert_eq!(t.clients()[0].name, "Recovered");
         drop(t);
         server.join().unwrap();
     }

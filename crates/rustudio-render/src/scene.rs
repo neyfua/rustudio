@@ -1578,8 +1578,38 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     let light_transparency = f32_of(doc.prop(r, "Transparency")).unwrap_or(0.0);
     // Reflectance mixes in the sky's reflection (fs_part, round 26).
     let reflectance = f32_of(doc.prop(r, "Reflectance")).unwrap_or(0.0).clamp(0.0, 1.0);
-    let material_id = enum_u32(doc.prop(r, "Material")).unwrap_or(256);
+    let raw_material_id = enum_u32(doc.prop(r, "Material")).unwrap_or(256);
     let class = inst.class.as_str();
+    // When a Part has a SpecialMesh with MeshType == FileMesh (5) and empty
+    // TextureId, or MeshType == Head (0), force SmoothPlastic (272) and skip
+    // MaterialVariant and textured material packs (Grass, Wood, etc.), while
+    // keeping Neon/Glass/ForceField intact.
+    let special_mesh_smooth_plastic = class != "MeshPart"
+        && inst.children().iter().any(|c| {
+            let Some(ch) = doc.dom.get_by_ref(*c) else {
+                return false;
+            };
+            if ch.class != "SpecialMesh" {
+                return false;
+            }
+            let mesh_type = enum_u32(doc.prop(*c, "MeshType")).unwrap_or(5);
+            if mesh_type == 0 {
+                return true;
+            }
+            if mesh_type == 5 {
+                let has_tex = content_string(doc.prop(*c, "TextureId"))
+                    .or_else(|| content_string(doc.prop(*c, "TextureContent")))
+                    .is_some();
+                return !has_tex;
+            }
+            false
+        });
+    let material_id =
+        if special_mesh_smooth_plastic && !matches!(raw_material_id, 288 | 1568 | 1584) {
+            272
+        } else {
+            raw_material_id
+        };
     let mut mesh = match class {
         "WedgePart" => MeshKind::Wedge,
         "CornerWedgePart" => MeshKind::CornerWedge,
@@ -1668,7 +1698,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     }
     // A MaterialVariant's ColorMap covers every face, tiled every StudsPerTile,
     // except when a SurfaceAppearance or MeshPart TextureID owns the surface.
-    let variant = if has_active_sa || texture_id.is_some() {
+    let variant = if has_active_sa || texture_id.is_some() || special_mesh_smooth_plastic {
         None
     } else {
         material_variant(doc, r, material_id)

@@ -131,6 +131,15 @@ impl Editor {
             self.game.assets.trim_memory();
         }
         self.flush_pending_asset_retries_for_play();
+        if mode == RunMode::Play && self.harness.plain() {
+            self.game
+                .account
+                .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
+            #[cfg(not(target_arch = "wasm32"))]
+            if rustudio_core::default_scripts::studio_dir().is_none() {
+                rustudio_core::studio_content::spawn_background_install_if_missing();
+            }
+        }
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.with_game_host(|game, host| {
@@ -161,6 +170,11 @@ impl Editor {
             self.game.assets.trim_memory();
         }
         self.flush_pending_asset_retries_for_play();
+        if self.harness.plain() {
+            self.game
+                .account
+                .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
+        }
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         let count = client_count.min(8);

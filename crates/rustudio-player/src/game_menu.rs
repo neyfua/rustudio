@@ -296,7 +296,7 @@ hub:ToggleVisibility()"#,
     /// 20) 208 px down, the Robux total under it, "Buy items" (120 × 40) on
     /// the right; then a 100 px row per item, 16 px apart (placeholder rows
     /// while loading). Buying is not wired: it never spends Robux here.
-    fn inspect_menu(&mut self, ui: &mut egui::Ui, rect: Rect) {
+    pub(crate) fn inspect_menu(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let Some(view) = rustudio_engine::gui::share().inspect.clone() else { return };
         let ctx = ui.ctx().clone();
         let painter = ui.painter_at(rect);

@@ -115,6 +115,11 @@ impl TouchScroll {
                                         self.mode = Mode::Passing;
                                         out.append(&mut self.held);
                                     }
+                                } else if travel.y.abs() > 3.0 && travel.y.abs() > travel.x.abs() {
+                                    // A slow continuous vertical drag is not a stationary
+                                    // long-press: keep waiting for START_DISTANCE instead
+                                    // of expiring into Mode::Passing.
+                                    self.hold_elapsed = 0.0;
                                 }
                             }
                             if self.mode == Mode::Scrolling {
@@ -382,5 +387,41 @@ mod tests {
         assert!(ts.process_with_dt(&mut raw, 0.016, |p| p.y >= 250.0));
         assert!(raw.events.iter().any(|e| matches!(e, Event::PointerMoved(p) if *p == start)));
         assert!(raw.events.iter().any(|e| matches!(e, Event::MouseWheel { .. })));
+    }
+
+    #[test]
+    fn slow_vertical_drag_does_not_expire_into_long_press() {
+        let mut ts = TouchScroll::default();
+        let mut y = 300.0_f32;
+        let mut raw = egui::RawInput {
+            events: vec![
+                touch(1, TouchPhase::Start, 50.0, y),
+                Event::PointerMoved(Pos2::new(50.0, y)),
+                ptr_btn(true, 50.0, y),
+            ],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+
+        // Drag slowly at ~31 dp/s (0.5 dp per 16 ms frame, taking ~0.32s to cross 10 dp).
+        let mut emitted_wheel = false;
+        for _ in 0..30 {
+            y -= 0.5;
+            let mut raw = egui::RawInput {
+                events: vec![
+                    touch(1, TouchPhase::Move, 50.0, y),
+                    Event::PointerMoved(Pos2::new(50.0, y)),
+                ],
+                ..Default::default()
+            };
+            ts.process_with_dt(&mut raw, 0.016, |_| true);
+            if raw.events.iter().any(|e| matches!(e, Event::MouseWheel { .. })) {
+                emitted_wheel = true;
+            }
+        }
+        assert!(
+            emitted_wheel,
+            "slow continuous vertical drag must enter Scrolling instead of timing out into Passing"
+        );
     }
 }

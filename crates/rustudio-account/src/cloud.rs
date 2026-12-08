@@ -350,7 +350,8 @@ pub(crate) fn create_place(
     universe: u64,
     name: &str,
 ) -> Result<u64> {
-    if name.trim().is_empty() {
+    let name = name.trim();
+    if name.is_empty() {
         return Err(Error::new("Enter a name for the place"));
     }
     if universe == 0 {
@@ -375,6 +376,30 @@ pub(crate) fn create_place(
         json!({ "name": name }),
     )?;
     Ok(place)
+}
+
+pub(crate) fn rename_place(
+    session: &Session,
+    ep: &Endpoints,
+    place: u64,
+    name: &str,
+) -> Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Error::new("Enter a name for the place"));
+    }
+    if place == 0 {
+        return Err(Error::new("Invalid place ID"));
+    }
+
+    write_json(
+        session,
+        "PATCH",
+        &format!("{}/v2/places/{place}", ep.develop),
+        &format!("Rename place {place}"),
+        json!({ "name": name }),
+    )?;
+    Ok(())
 }
 
 fn created_id(reply: &Value, field: &str, action: &str) -> Result<u64> {
@@ -625,6 +650,16 @@ impl CloudApi {
                 })
             })
             .collect())
+    }
+
+    /// Creates a new sub-place inside `universe_id` and sets its display name.
+    pub fn create_place(&self, universe_id: u64, name: &str) -> Result<u64> {
+        create_place(&self.session, &self.ep, universe_id, name)
+    }
+
+    /// Renames an existing place (`PATCH develop.roblox.com/v2/places/{id}`).
+    pub fn rename_place(&self, place_id: u64, name: &str) -> Result<()> {
+        rename_place(&self.session, &self.ep, place_id, name)
     }
 
     /// Experience icons (thumbnails `v1/games/icons`, 150x150 PNG URLs).
@@ -1950,6 +1985,36 @@ mod tests {
         for req in &requests[1..] {
             assert_eq!(req.header("x-csrf-token"), Some("mock-token"));
         }
+    }
+
+    #[test]
+    fn rename_place_updates_name_and_validates_inputs() {
+        let server = MockServer::start(Arc::new(|req| {
+            if req.header("x-csrf-token") != Some("mock-token") {
+                return MockReply::json(403, "{}").with_header("x-csrf-token", "mock-token");
+            }
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            match (req.method.as_str(), req.path.as_str()) {
+                ("PATCH", "/develop/v2/places/101") => {
+                    assert_eq!(body, json!({ "name": "Boss Arena" }));
+                    MockReply::json(200, r#"{"id":101,"name":"Boss Arena"}"#)
+                }
+                ("POST", "/apis/universes/v1/user/universes/42/places") => {
+                    MockReply::json(200, r#"{"placeId":102}"#)
+                }
+                ("PATCH", "/develop/v2/places/102") => {
+                    assert_eq!(body, json!({ "name": "Lobby" }));
+                    MockReply::json(200, r#"{"id":102,"name":"Lobby"}"#)
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a = api(&server, None);
+        assert!(a.rename_place(101, "   ").is_err());
+        assert!(a.rename_place(0, "Lobby").is_err());
+        a.rename_place(101, "  Boss Arena  ").unwrap();
+        assert_eq!(a.create_place(42, "  Lobby  ").unwrap(), 102);
     }
 
     #[test]

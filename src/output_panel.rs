@@ -671,7 +671,12 @@ impl Editor {
                     st.log_cleared();
                 }
                 let filter_w = (ui.available_width() - 4.0).clamp(60.0, 240.0);
-                ui.add(egui::TextEdit::singleline(&mut st.filter).hint_text("Filter...").desired_width(filter_w));
+                ui.add(
+                    egui::TextEdit::singleline(&mut st.filter)
+                        .id(egui::Id::new("output_filter_edit"))
+                        .hint_text("Filter...")
+                        .desired_width(filter_w),
+                );
             });
         });
         self.hud.output_lines = log_view(ui, &mut self.output_view, &self.game.log);

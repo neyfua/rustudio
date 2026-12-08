@@ -1,15 +1,16 @@
 //! 1:1 Menus for `AnimationClipEditor` (`AnimationClipMenu` and `SettingsMenu`).
 
-use egui::Ui;
+use egui::{Align2, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Ui, Vec2};
 use rbx_dom_weak::types::Ref;
 
 use crate::anim_editor::constants::{
-    DEFAULT_ANIMATION_NAME, EULER_ANGLES_ORDER, FRAMERATES, PLAYBACK_SPEEDS,
+    AUTOMATIC_SAVE_NAME, DEFAULT_ANIMATION_NAME, EULER_ANGLES_ORDER, FRAMERATES, PLAYBACK_SPEEDS,
 };
 use crate::anim_editor::model::{AnimationPriority, TrackType};
 use crate::anim_editor::state::{
     ActiveDialog, EditorState, GridSpeedSetting, PlayState, SnapMode, TimelineUnit,
 };
+use crate::anim_editor::theme::AceTheme;
 
 /// Host-executed commands emitted by `AnimationClipMenu`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,6 +223,317 @@ pub fn show_animation_clip_menu(ui: &mut Ui, state: &mut EditorState) -> Option<
     }
 
     cmd
+}
+
+/// Outcome returned by [`show_animation_clip_selector`].
+#[derive(Debug, Default)]
+pub struct ClipSelectorOutcome {
+    pub cmd: Option<MenuCommand>,
+    pub close: bool,
+}
+
+/// Direct animation selector dropdown opened from the clip name pill:
+/// - Search filter + scrollable list
+/// - This rig's saved animations first (with `"Automatic Save"` grouped at the bottom)
+/// - Separated `"Other in Place"` section showing compatible clips elsewhere in the place
+/// - Active clip highlighted
+/// - `"+ Create New..."` quick action pinned at the bottom
+pub fn show_animation_clip_selector(
+    ui: &mut Ui,
+    state: &mut EditorState,
+    theme: &AceTheme,
+) -> ClipSelectorOutcome {
+    let mut outcome = ClipSelectorOutcome::default();
+    ui.set_min_width(220.0);
+    ui.set_max_width(300.0);
+
+    let all_rig_saves: Vec<_> = state
+        .rig_cache
+        .anim_saves
+        .iter()
+        .chain(state.rig_cache.legacy_anim_saves.iter())
+        .cloned()
+        .collect();
+    let place_anims = state.rig_cache.compatible_place_anims.clone();
+    let total_clips = all_rig_saves.len() + place_anims.len();
+
+    if total_clips > 0 {
+        ui.horizontal(|ui| {
+            let has_filter = !state.menus.clip_selector_filter.is_empty();
+            let clear_w = if has_filter { 20.0 } else { 0.0 };
+            let edit_w = (ui.available_width() - clear_w).max(120.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.menus.clip_selector_filter)
+                    .hint_text("Filter animations...")
+                    .desired_width(edit_w)
+                    .font(FontId::proportional(theme.font_size_track - 1.0)),
+            );
+            if has_filter && ui.small_button("×").on_hover_text("Clear filter").clicked() {
+                state.menus.clip_selector_filter.clear();
+            }
+        });
+        ui.add_space(4.0);
+    }
+
+    let query = state.menus.clip_selector_filter.trim().to_lowercase();
+    let matches_query = |name: &str, location: Option<&str>| -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        name.to_lowercase().contains(&query)
+            || location.is_some_and(|loc| loc.to_lowercase().contains(&query))
+    };
+
+    let current_name = state
+        .animation_data
+        .as_ref()
+        .map(|a| a.metadata.name.as_str())
+        .unwrap_or("");
+    let active_ref = state.active_clip_ref;
+    let fallback_active_ref = if active_ref.is_none() && !current_name.is_empty() {
+        all_rig_saves
+            .iter()
+            .find(|e| e.name == current_name)
+            .map(|e| e.anim_ref)
+    } else {
+        None
+    };
+    let effective_active_ref = active_ref.or(fallback_active_ref);
+
+    let named_rig_saves: Vec<_> = all_rig_saves
+        .iter()
+        .filter(|e| e.name != AUTOMATIC_SAVE_NAME && matches_query(&e.name, None))
+        .collect();
+    let auto_rig_saves: Vec<_> = all_rig_saves
+        .iter()
+        .filter(|e| e.name == AUTOMATIC_SAVE_NAME && matches_query(&e.name, None))
+        .collect();
+    let filtered_place: Vec<_> = place_anims
+        .iter()
+        .filter(|e| matches_query(&e.name, Some(&e.location)))
+        .collect();
+
+    let has_rig_section = !named_rig_saves.is_empty() || !auto_rig_saves.is_empty();
+    let has_place_section = !filtered_place.is_empty();
+
+    egui::ScrollArea::vertical()
+        .id_salt("ace_clip_selector_scroll")
+        .max_height(260.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+
+            if has_rig_section {
+                if has_place_section {
+                    draw_selector_section_header(ui, "Saved on Rig", theme);
+                }
+                for entry in &named_rig_saves {
+                    let is_active = effective_active_ref == Some(entry.anim_ref);
+                    let badge = entry.is_legacy_anim_saves.then_some("legacy");
+                    if draw_clip_selector_row(
+                        ui,
+                        &entry.name,
+                        None,
+                        badge,
+                        is_active,
+                        false,
+                        None,
+                        theme,
+                    ) {
+                        outcome.cmd = Some(MenuCommand::LoadSaved(entry.anim_ref));
+                        outcome.close = true;
+                    }
+                }
+                if !auto_rig_saves.is_empty() {
+                    if !named_rig_saves.is_empty() {
+                        ui.separator();
+                    }
+                    for entry in &auto_rig_saves {
+                        let is_active = effective_active_ref == Some(entry.anim_ref);
+                        let badge = entry.is_legacy_anim_saves.then_some("legacy");
+                        if draw_clip_selector_row(
+                            ui,
+                            &entry.name,
+                            None,
+                            badge,
+                            is_active,
+                            true,
+                            Some("Automatic backup for this rig"),
+                            theme,
+                        ) {
+                            outcome.cmd = Some(MenuCommand::LoadSaved(entry.anim_ref));
+                            outcome.close = true;
+                        }
+                    }
+                }
+            }
+
+            if has_place_section {
+                if has_rig_section {
+                    ui.add_space(4.0);
+                    ui.separator();
+                }
+                draw_selector_section_header(ui, "Other in Place", theme);
+                for entry in &filtered_place {
+                    let is_active = effective_active_ref == Some(entry.anim_ref);
+                    let subtitle = (!entry.location.is_empty()).then_some(entry.location.as_str());
+                    let badge = entry.is_curve.then_some("Curve");
+                    let tip = if entry.location.is_empty() {
+                        entry.name.clone()
+                    } else {
+                        format!("{}.{}", entry.location, entry.name)
+                    };
+                    if draw_clip_selector_row(
+                        ui,
+                        &entry.name,
+                        subtitle,
+                        badge,
+                        is_active,
+                        false,
+                        Some(&tip),
+                        theme,
+                    ) {
+                        outcome.cmd = Some(MenuCommand::LoadSaved(entry.anim_ref));
+                        outcome.close = true;
+                    }
+                }
+            }
+
+            if !has_rig_section && !has_place_section {
+                let empty_msg = if total_clips == 0 {
+                    "No saved animations"
+                } else {
+                    "No matching animations"
+                };
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(empty_msg)
+                        .size(theme.font_size_track - 1.0)
+                        .color(theme.dimmed_text),
+                );
+                ui.add_space(6.0);
+            }
+        });
+
+    ui.add_space(2.0);
+    ui.separator();
+    if draw_clip_selector_row(
+        ui,
+        "+ Create New...",
+        None,
+        None,
+        false,
+        false,
+        Some("Create a new animation clip for this rig"),
+        theme,
+    ) {
+        state.active_dialog = ActiveDialog::CreateNewAnimation {
+            name: DEFAULT_ANIMATION_NAME.to_string(),
+            error: None,
+        };
+        outcome.close = true;
+    }
+
+    outcome
+}
+
+fn draw_selector_section_header(ui: &mut Ui, title: &str, theme: &AceTheme) {
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new(title)
+            .size(10.0)
+            .color(theme.dimmed_text)
+            .strong(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_clip_selector_row(
+    ui: &mut Ui,
+    label: &str,
+    subtitle: Option<&str>,
+    badge: Option<&str>,
+    is_active: bool,
+    dimmed: bool,
+    tooltip: Option<&str>,
+    theme: &AceTheme,
+) -> bool {
+    let row_h = if subtitle.is_some() { 34.0 } else { 24.0 };
+    let width = ui.available_width().max(160.0);
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click());
+    if let Some(tip) = tooltip {
+        resp = resp.on_hover_text(tip);
+    }
+
+    let painter = ui.painter();
+    if is_active {
+        painter.rect_filled(rect, CornerRadius::same(4), theme.accent);
+    } else if resp.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(4), theme.scrollbar_hover);
+    }
+
+    let badge_w = if badge.is_some() { 42.0 } else { 0.0 };
+    let text_right = (rect.max.x - 8.0 - badge_w).max(rect.min.x + 24.0);
+    let primary_color = if is_active {
+        theme.accent_text
+    } else if dimmed {
+        theme.dimmed_text
+    } else {
+        theme.text
+    };
+
+    let primary_clip = Rect::from_min_max(
+        Pos2::new(rect.min.x + 8.0, rect.min.y),
+        Pos2::new(text_right, rect.max.y),
+    );
+    let primary_y = if subtitle.is_some() {
+        rect.min.y + 11.0
+    } else {
+        rect.center().y
+    };
+    painter.with_clip_rect(primary_clip).text(
+        Pos2::new(primary_clip.min.x, primary_y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(theme.font_size_track - 1.0),
+        primary_color,
+    );
+
+    if let Some(sub) = subtitle {
+        let sub_color = if is_active {
+            theme.accent_text.gamma_multiply(0.8)
+        } else {
+            theme.dimmed_text
+        };
+        let sub_clip = Rect::from_min_max(
+            Pos2::new(rect.min.x + 8.0, rect.min.y + 16.0),
+            Pos2::new(rect.max.x - 8.0, rect.max.y),
+        );
+        painter.with_clip_rect(sub_clip).text(
+            Pos2::new(sub_clip.min.x, rect.min.y + 24.0),
+            Align2::LEFT_CENTER,
+            sub,
+            FontId::proportional(theme.font_size_track - 3.0),
+            sub_color,
+        );
+    }
+
+    if let Some(b) = badge {
+        let badge_color = if is_active {
+            theme.accent_text.gamma_multiply(0.85)
+        } else {
+            theme.dimmed_text
+        };
+        painter.text(
+            Pos2::new(rect.max.x - 8.0, primary_y),
+            Align2::RIGHT_CENTER,
+            b,
+            FontId::proportional(10.0),
+            badge_color,
+        );
+    }
+
+    resp.clicked()
 }
 
 /// Exact implementation of `Components/SettingsMenu` plus viewport bone/grid toggles.

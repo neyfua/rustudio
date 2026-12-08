@@ -196,7 +196,8 @@ pub fn modifier_flags() -> u32 {
     unsafe { rustudio_ios_modifier_flags() }
 }
 
-/// Drains queued hardware keyboard and UIKit edit-action events from `IosBridge.swift`.
+/// Drains queued hardware keyboard, `UITextInput` (text/backspace/floating cursor),
+/// and UIKit edit-action events from `IosBridge.swift`.
 pub fn take_input_events() -> Vec<String> {
     let mut out = Vec::new();
     for _ in 0..256 {
@@ -219,8 +220,9 @@ extern "C" fn ios_input_wake_trampoline() {
     }
 }
 
-/// Registers a callback invoked by `IosBridge.swift` whenever hardware keyboard
-/// or UIKit edit-action events are enqueued, waking an idle winit/egui loop.
+/// Registers a callback invoked by `IosBridge.swift` whenever hardware keyboard,
+/// `UITextInput` (text/backspace/floating cursor), or UIKit edit-action events
+/// are enqueued, waking an idle winit/egui loop.
 pub fn set_input_wake_callback(cb: impl Fn() + Send + Sync + 'static) {
     if let Ok(mut guard) = INPUT_WAKE.write() {
         *guard = Some(Box::new(cb));

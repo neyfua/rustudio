@@ -239,7 +239,7 @@ impl Harness {
 use crate::game::Game;
 use crate::run_harness::{RunHarness, frame_grid};
 pub use crate::run_harness::{EXIT_CODE, HarnessAction, save_png};
-use rustudio_render::{camera::Camera, scene::Scene};
+use rustudio_render::camera::Camera;
 
 /// Bounded backoff retry entry for textures and TexturePacks inside a
 /// recently inserted model (whose child image assets may still be clearing
@@ -356,6 +356,9 @@ pub struct Editor {
     /// True while iOS or Android is suspended (surface destroyed); CPU-only
     /// background ticks (MCP, Team Create, plugins) still run, GPU work does not.
     pub app_suspended: bool,
+    /// When the app last entered `suspended()` on iOS/Android, so `on_resumed()`
+    /// knows whether the Team Create QUIC stream likely timed out in the background.
+    pub app_suspended_at: Option<Instant>,
     /// Roblox AI Assistant panel and agent loop (src/assistant).
     pub assistant: crate::assistant::Assistant,
     /// File Sync: a project folder attached to the open place (src/file_sync).
@@ -436,6 +439,8 @@ pub struct Editor {
     pub collaborate: crate::collaborate_ui::CollaborateState,
     /// Native Team Create Drafts panel state (src/drafts_panel.rs).
     pub drafts_panel: crate::drafts_panel::DraftsPanelState,
+    /// Team Create 3D part commenting overlay & popover state (src/part_comments.rs).
+    pub part_comments: crate::part_comments::PartCommentsState,
     /// Luau Bytecode inspector panel state (src/bytecode_panel.rs).
     pub bytecode_panel: crate::bytecode_panel::BytecodePanelState,
     /// Requests switching to the main viewport tab.
@@ -510,7 +515,7 @@ pub struct RustudioApp {
     /// Last `crate::addons::font_config_rev()` applied to `egui_ctx`.
     applied_font_rev: u64,
     pub dock: DockState<Tab>,
-    pub ed: Editor,
+    pub ed: Box<Editor>,
     /// Keeps the dock, window and view settings (src/layout_store.rs).
     layout: Option<crate::layout_store::Saver>,
     /// Panels popped out into their own windows, and where each panel was
@@ -800,7 +805,7 @@ impl RustudioApp {
                 &info.driver_info,
             );
         }
-        let mut ed = Editor {
+        let mut ed = Box::new(Editor {
             game: Game::new(render_state),
             dialogs: crate::file_dialog::Dialogs::new(egui_ctx.clone()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -857,6 +862,7 @@ impl RustudioApp {
             control: None,
             mcp: Default::default(),
             app_suspended: false,
+            app_suspended_at: None,
             assistant: Default::default(),
             file_sync: Default::default(),
             terrain_ed: Default::default(),
@@ -898,6 +904,7 @@ impl RustudioApp {
             game_settings: Default::default(),
             collaborate: Default::default(),
             drafts_panel: Default::default(),
+            part_comments: Default::default(),
             bytecode_panel: Default::default(),
             switch_to_viewport: false,
             mobile_ui: crate::mobile_ui::MobileUiState::default(),
@@ -908,7 +915,7 @@ impl RustudioApp {
             pending_model_imports: 0,
             #[cfg(target_arch = "wasm32")]
             pending_web_drop_target: None,
-        };
+        });
         ed.init_native_plugin_suite();
         ed.info(format!(
             "rustudio {} ready. Reflection database has {} classes.",
@@ -1469,9 +1476,9 @@ impl Editor {
         self.ui.dock_moves.clear();
         self.ui.panel_requests.retain(|(tab, _)| !matches!(tab, Tab::Script(_)));
         self.game.doc = doc;
-        rustudio_core::assets::prescan_document_assets(&self.game.doc);
         self.game.edit_audio.reset();
-        self.game.scene = Scene::default();
+        self.game.reset_place_caches();
+        rustudio_core::assets::prescan_document_assets(&self.game.doc);
         self.drag = None;
         self.pinch_scale = None;
         self.hover = None;
@@ -1536,7 +1543,11 @@ impl Editor {
                 rustudio_core::load_trace::mark(&format!("opened ({n} instances)"));
                 self.info(format!("Opened {} ({n} instances)", path.display()));
             }
-            Err(e) => self.error(format!("Could not open {}: {e}", path.display())),
+            Err(e) => {
+                let msg = format!("Could not open {}: {e}", path.display());
+                self.start.open_error = Some(msg.clone());
+                self.error(msg);
+            }
         }
     }
 
@@ -1945,11 +1956,15 @@ impl Editor {
         if self.game.doc.cloud.is_some() || self.live_team_create_ids().is_some() {
             return self.save_cloud(rustudio_account::VersionType::Saved, false);
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
         {
+            // On web and Android, `doc.path` points to ephemeral/app-private
+            // storage (e.g. `files/imports/` or `Exports/saf_*`) that the user
+            // cannot access directly, so Save must always export via download /
+            // Android's SAF document picker.
             return self.save_as();
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         match self.game.doc.path.clone() {
             Some(p) => self.save_to(p),
             None => self.save_as(),
@@ -2020,11 +2035,29 @@ impl Editor {
                 DocKind::Model => ("Roblox model", &["rbxm", "rbxmx"]),
             };
             let default = match self.game.doc.kind {
-                DocKind::Place => "place.rbxl",
-                DocKind::Model => "model.rbxm",
+                DocKind::Place => {
+                    let t = self.game.doc.title.trim();
+                    if t.ends_with(".rbxl") || t.ends_with(".rbxlx") {
+                        t.to_string()
+                    } else if !t.is_empty() && t != "Untitled" {
+                        format!("{t}.rbxl")
+                    } else {
+                        "place.rbxl".to_string()
+                    }
+                }
+                DocKind::Model => {
+                    let t = self.game.doc.title.trim();
+                    if t.ends_with(".rbxm") || t.ends_with(".rbxmx") {
+                        t.to_string()
+                    } else if !t.is_empty() && t != "Untitled" {
+                        format!("{t}.rbxm")
+                    } else {
+                        "model.rbxm".to_string()
+                    }
+                }
             };
             use crate::file_dialog::{Kind, Purpose};
-            let d = rfd::AsyncFileDialog::new().add_filter(name, exts).set_file_name(default);
+            let d = rfd::AsyncFileDialog::new().add_filter(name, exts).set_file_name(&default);
             self.dialogs.start(Purpose::SaveAs, d, Kind::SaveFile);
         }
     }
@@ -2957,10 +2990,13 @@ impl Editor {
         }
         // While playing, WASD/Space/etc. belong to the game.
         self.game_keys(ctx);
-        // When a Play-mode TextBox or Edit-mode direct inline GUI text edit has
-        // keyboard focus, don't let Studio editor shortcuts steal its events.
-        if (self.game.play_game_input() || self.gui_gizmo.is_editing_text())
-            && self.game.gui.focus.is_some()
+        // When a Play-mode TextBox, plugin/CoreGui TextBox, or Edit-mode direct
+        // inline GUI text edit has keyboard focus, don't let Studio editor
+        // shortcuts (Ctrl+X/C/V/D, Delete, 1-5, etc.) steal its events or act
+        // on the 3D selection at the same time.
+        if self.plugin_ui.has_text_focus()
+            || ((self.game.play_game_input() || self.gui_gizmo.is_editing_text())
+                && self.game.gui.focus.is_some())
         {
             return;
         }
@@ -4326,6 +4362,28 @@ fn flush_mobile_clipboard_commands(ctx: &egui::Context) {
     }
 }
 
+/// Keeps Android/iOS soft-keyboard sync, keyboard viewport lift, and clipboard
+/// mirroring running on every frame — including early-return screens like the
+/// Start Page and Setup Screen.
+fn finish_mobile_ime_and_clipboard(ctx: &egui::Context) {
+    let _ = ctx;
+    #[cfg(target_os = "android")]
+    crate::android_bridge::sync_android_keyboard(ctx);
+    #[cfg(target_os = "ios")]
+    crate::android_bridge::track_ios_ime_telemetry(ctx);
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    lift_for_keyboard(ctx);
+    #[cfg(target_os = "android")]
+    // Android soft keyboard is owned exclusively by `RustudioActivity`'s
+    // `ImeBridgeView` via `sync_android_keyboard`. Clearing `o.ime` here
+    // prevents `egui-winit` from calling `winit`'s `set_ime_allowed` on
+    // `DecorView` (which uses `SHOW_IMPLICIT`/`HIDE_IMPLICIT_ONLY` with no
+    // debounce and dismisses the keyboard on 1-frame transitions).
+    ctx.output_mut(|o| o.ime = None);
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    flush_mobile_clipboard_commands(ctx);
+}
+
 /// Hydrates `Event::Paste` on iOS and Android from the live OS pasteboard when
 /// a paste shortcut or `Event::Paste` arrives (`egui-winit` only reads its own
 /// in-memory fallback clipboard on mobile targets).
@@ -4555,7 +4613,45 @@ impl eframe::App for RustudioApp {
             // 4096x2048), whereas clamping to 4096 on 3x Retina causes glyph
             // atlas repacks/resets that corrupt cached text UVs.
             raw.safe_area_insets = Some(egui::SafeAreaInsets::default());
+            for ev in &raw.events {
+                if let egui::Event::WindowFocused(focused) = *ev {
+                    rustudio_core::android_telemetry::push(
+                        "input",
+                        &format!("win_focus={focused} raw_focused={}", raw.focused),
+                    );
+                }
+            }
+            // egui-winit emits only `PointerGone` (no `PointerButton { pressed: false }`)
+            // on `TouchPhase::Cancel`. Because we strip `PointerGone` below to keep touch
+            // hover state intact, synthesize a primary release on cancel so the pointer
+            // never gets stuck down after an OS gesture/overlay interrupts a touch.
+            let cancelled_pos = raw.events.iter().rev().find_map(|event| match *event {
+                egui::Event::Touch {
+                    phase: egui::TouchPhase::Cancel,
+                    pos,
+                    ..
+                } => Some(pos),
+                _ => None,
+            });
+            let has_primary_release = raw.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::PointerButton {
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        ..
+                    }
+                )
+            });
             raw.events.retain(|event| !matches!(event, egui::Event::PointerGone));
+            if let (Some(pos), false) = (cancelled_pos, has_primary_release) {
+                raw.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
             ctx.options_mut(|options| {
                 options.input_options.max_click_dist = options.input_options.max_click_dist.max(20.0);
                 options.input_options.max_click_duration = options.input_options.max_click_duration.max(1.2);
@@ -4649,7 +4745,10 @@ impl eframe::App for RustudioApp {
                     apply_mobile_paste_events(&mut raw.events, true);
                 }
                 let has_paste = apply_wayland_paste_events(&mut raw.events);
-                if !ctx.egui_wants_keyboard_input() && !self.ed.gui_gizmo.is_editing_text() {
+                if !ctx.egui_wants_keyboard_input()
+                    && !self.ed.gui_gizmo.is_editing_text()
+                    && !self.ed.plugin_ui.has_text_focus()
+                {
                     if !has_paste {
                         self.ed.pending_paste_into = shift;
                         raw.events.push(egui::Event::Paste(String::new()));
@@ -4790,13 +4889,26 @@ impl RustudioApp {
     pub fn on_resumed(&mut self) {
         let now = Instant::now();
         self.ed.app_suspended = false;
+        let suspended_for = self.ed.app_suspended_at.take().map(|t| t.elapsed());
         self.ed.last_frame = now;
         self.last_hidden_tick = now;
         self.last_mcp_bg_tick = now;
         self.ed.fps_counter.reset();
         self.ed.mcp.on_resumed();
+        self.ed.on_app_resumed(suspended_for);
+        #[cfg(target_os = "android")]
+        {
+            // Android's `suspended()` evicts loose textures to avoid LMK kills;
+            // re-mark the document so the 3D scene and thumbnails re-upload cleanly.
+            self.ed.game.doc.mark_all();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if rustudio_core::default_scripts::studio_dir().is_none() {
+            rustudio_core::studio_content::spawn_background_install_if_missing();
+        }
         if let Some(ctx) = &self.egui_ctx {
             ctx.request_repaint();
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
     }
 
@@ -4816,18 +4928,26 @@ impl RustudioApp {
             return None;
         }
         let ctx = self.egui_ctx.clone()?;
-        let urgent = self.ed.mcp.has_urgent_work();
+        let urgent = self.ed.mcp.has_urgent_work() || self.ed.mcp.has_work();
         let interval = if urgent {
-            HIDDEN_MCP_INTERVAL
+            if self.ed.app_suspended {
+                std::time::Duration::from_millis(25)
+            } else {
+                HIDDEN_MCP_INTERVAL
+            }
         } else {
             std::time::Duration::from_millis(200)
         };
-        if urgent || now >= self.last_mcp_bg_tick + interval {
+        if !self.ed.app_suspended || urgent || now >= self.last_mcp_bg_tick + interval {
             self.last_mcp_bg_tick = now;
             self.ed.mcp_tick(&ctx);
         }
-        let next_interval = if self.ed.mcp.has_urgent_work() {
-            HIDDEN_MCP_INTERVAL
+        let has_work = self.ed.mcp.has_urgent_work() || self.ed.mcp.has_work();
+        if !self.ed.app_suspended {
+            return has_work.then(|| now + HIDDEN_MCP_INTERVAL);
+        }
+        let next_interval = if has_work {
+            std::time::Duration::from_millis(25)
         } else {
             std::time::Duration::from_millis(200)
         };
@@ -5025,6 +5145,9 @@ impl RustudioApp {
             let avail_mb = rustudio_core::platform::memory_stats_mb().map(|(_, avail)| avail);
             let os_warning = rustudio_core::platform::low_memory();
             let low_headroom = !os_warning && avail_mb.is_some_and(|avail| avail < 260);
+            if !os_warning && avail_mb.is_some_and(|avail| avail >= 650) {
+                rustudio_render::gpu_health::clear_memory_pressure();
+            }
             if os_warning || low_headroom {
                 let tight = avail_mb.is_none_or(|avail| avail < 450);
                 let cooldown = if os_warning && tight {
@@ -5052,7 +5175,9 @@ impl RustudioApp {
                         ed.game.memory_detail()
                     ));
                     ed.game.trim_play_memory();
-                    ed.game.assets.trim_memory();
+                    if tight {
+                        ed.game.assets.trim_memory();
+                    }
                     ed.game.textures.evict_all_loose();
                     rustudio_core::assets::clear_mesh_triangles_cache();
                     rustudio_core::mesh_bvh::clear_cache();
@@ -5062,12 +5187,15 @@ impl RustudioApp {
                     if let Some(rs) = ed.game.render_state.as_ref() {
                         let _ = rs.device.poll(egui_wgpu::wgpu::PollType::Poll);
                     }
-                    if os_warning {
-                        rustudio_render::gpu_health::mark_oom(
-                            "iOS memory warning",
-                            "UIApplicationDidReceiveMemoryWarningNotification",
-                        );
-                    }
+                    rustudio_render::gpu_health::note_memory_pressure(
+                        label,
+                        if os_warning {
+                            "UIApplicationDidReceiveMemoryWarningNotification"
+                        } else {
+                            "low Jetsam headroom"
+                        },
+                        tight,
+                    );
                     rustudio_core::heap::trim();
                     rustudio_core::platform::log_memory(&format!("{label} (after trim)"));
                     rustudio_core::android_telemetry::flush_now();
@@ -5275,13 +5403,18 @@ impl RustudioApp {
         // First-run / quick Setup Screen (theme, layout, perf, haptics).
         if ed.setup_screen_ui(ui) {
             ed.account_window(&ctx);
-            #[cfg(any(target_os = "ios", target_os = "android"))]
-            flush_mobile_clipboard_commands(&ctx);
+            finish_mobile_ime_and_clipboard(&ctx);
             self.watchdog.complete();
             return;
         }
         // The Start Page replaces the editor's chrome until something opens.
         if ed.start_page_ui(ui) {
+            if !ed.harness.ui_due.is_empty() {
+                for a in std::mem::take(&mut ed.harness.ui_due) {
+                    ed.ui_action(&ctx, &a);
+                }
+                ctx.request_repaint();
+            }
             ed.confirm_ui(&ctx);
             ed.debug_report_ui(&ctx);
             ed.manage_addons_ui(&ctx);
@@ -5304,8 +5437,7 @@ impl RustudioApp {
                 ctx.request_repaint();
             }
             crate::christmas::paint_overlay(&ctx);
-            #[cfg(any(target_os = "ios", target_os = "android"))]
-            flush_mobile_clipboard_commands(&ctx);
+            finish_mobile_ime_and_clipboard(&ctx);
             #[cfg(target_arch = "wasm32")]
             self.sync_web_unsaved_guard();
             self.watchdog.complete();
@@ -6011,19 +6143,7 @@ impl RustudioApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         ed.export_jobs.modal(&ctx, rustudio_core::rustudio_settings::mobile_ui());
-        #[cfg(target_os = "android")]
-        crate::android_bridge::sync_android_keyboard(&ctx);
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        lift_for_keyboard(&ctx);
-        #[cfg(target_os = "android")]
-        // Android soft keyboard is owned exclusively by `RustudioActivity`'s
-        // `ImeBridgeView` via `sync_android_keyboard`. Clearing `o.ime` here
-        // prevents `egui-winit` from calling `winit`'s `set_ime_allowed` on
-        // `DecorView` (which uses `SHOW_IMPLICIT`/`HIDE_IMPLICIT_ONLY` with no
-        // debounce and dismisses the keyboard on 1-frame transitions).
-        ctx.output_mut(|o| o.ime = None);
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        flush_mobile_clipboard_commands(&ctx);
+        finish_mobile_ime_and_clipboard(&ctx);
         crate::christmas::paint_overlay(&ctx);
         ed.harness_tick(&ctx);
         #[cfg(unix)]
@@ -6751,6 +6871,7 @@ fn drain_android_ime_events(raw: &mut egui::RawInput) {
         } else if let Some(k) = ev.strip_prefix("K:") {
             let key = match k {
                 "tab" => Some(egui::Key::Tab),
+                "del" => Some(egui::Key::Delete),
                 "left" => Some(egui::Key::ArrowLeft),
                 "right" => Some(egui::Key::ArrowRight),
                 "up" => Some(egui::Key::ArrowUp),
@@ -6876,6 +6997,27 @@ fn apply_ios_input_event(ev: &str, events: &mut Vec<egui::Event>) -> Option<bool
         }
         return Some(shift);
     }
+    if let Some(text) = ev.strip_prefix("T:") {
+        if !text.is_empty() {
+            events.push(egui::Event::Text(text.to_string()));
+        }
+        return None;
+    }
+    if let Some(count_str) = ev.strip_prefix("B:") {
+        let count = count_str.parse::<usize>().unwrap_or(1).min(64);
+        for _ in 0..count {
+            for pressed in [true, false] {
+                events.push(egui::Event::Key {
+                    key: egui::Key::Backspace,
+                    physical_key: Some(egui::Key::Backspace),
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        return None;
+    }
     if ev == "A:copy" {
         events.push(egui::Event::Copy);
         return None;
@@ -6890,6 +7032,19 @@ fn apply_ios_input_event(ev: &str, events: &mut Vec<egui::Event>) -> Option<bool
             events.push(egui::Event::Key {
                 key: egui::Key::A,
                 physical_key: Some(egui::Key::A),
+                pressed,
+                repeat: false,
+                modifiers: mods,
+            });
+        }
+        return None;
+    }
+    if ev == "A:undo" || ev == "A:redo" {
+        let mods = ios_mods_from_mask(if ev == "A:redo" { 9 } else { 8 });
+        for pressed in [true, false] {
+            events.push(egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: Some(egui::Key::Z),
                 pressed,
                 repeat: false,
                 modifiers: mods,
@@ -6941,7 +7096,7 @@ fn drain_ios_input_events(raw: &mut egui::RawInput) -> bool {
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 fn dock_separator_contains(dock: &egui_dock::DockState<Tab>, pos: egui::Pos2) -> bool {
-    const HALF_HIT: f32 = 16.0;
+    const HALF_HIT: f32 = 20.0;
     for surface in dock.iter_surfaces() {
         let Some(tree) = surface.node_tree() else {
             continue;
@@ -6988,8 +7143,23 @@ fn dock_separator_contains(dock: &egui_dock::DockState<Tab>, pos: egui::Pos2) ->
 fn lift_for_keyboard(ctx: &egui::Context) {
     let ppp = ctx.pixels_per_point();
     let keyboard = crate::android_bridge::ime_height_dp(ppp);
-    let mut target = 0.0f32;
-    if keyboard > 40.0 {
+    let was_open_id = egui::Id::new("ios_keyboard_was_open");
+    let was_open = ctx.data(|d| d.get_temp::<bool>(was_open_id)).unwrap_or(false);
+    let is_open = keyboard > 40.0;
+    ctx.data_mut(|d| d.insert_temp(was_open_id, is_open));
+    let pointer_down = ctx.input(|i| {
+        i.any_touches() || i.pointer.any_down() || i.pointer.any_released()
+    });
+    let id = egui::Id::new("ios_keyboard_lift");
+    let current = ctx.data(|data| data.get_temp::<f32>(id)).unwrap_or(0.0);
+    // On the first frame `keyboard > 40` is observed, defer lifting by one frame
+    // so panel layouts (e.g. `mobile_active_drawer`) shrink above `ime_h` first
+    // instead of double-lifting the drawer off the top of the screen. Also hold
+    // `current` steady while a touch/pointer is down or releasing so we never
+    // shift a TextEdit out from under a lifting tap.
+    let defer_lift = pointer_down || (is_open && !was_open);
+    let mut target = if defer_lift { current } else { 0.0f32 };
+    if is_open && !defer_lift {
         // Prefer the exact caret rectangle (`ime.cursor_rect`) over the full widget
         // rect so tall multi-line editors (Script Editor) never lift the whole
         // screen upward when the cursor is already visible near the top.
@@ -7019,8 +7189,9 @@ fn lift_for_keyboard(ctx: &egui::Context) {
             target = (rect.max.y - visible).clamp(0.0, max_lift);
         }
     }
-    let id = egui::Id::new("ios_keyboard_lift");
-    let current = ctx.data(|data| data.get_temp::<f32>(id)).unwrap_or(0.0);
+    if is_open && !was_open {
+        ctx.request_repaint();
+    }
     let next = if (target - current).abs() < 0.5 {
         target
     } else {
@@ -7258,6 +7429,86 @@ mod mobile_max_texture_side_tests {
                 ..
             } if modifiers.command && modifiers.mac_cmd
         ));
+    }
+
+    #[test]
+    fn ios_text_input_shortcut_bar_and_floating_cursor_events() {
+        use super::apply_ios_input_event;
+        let mut events = Vec::new();
+
+        // Direct text insertion (ignores empty T:)
+        assert_eq!(apply_ios_input_event("T:", &mut events), None);
+        assert_eq!(apply_ios_input_event("T:local x = 1", &mut events), None);
+        // Backspace count (0 emits nothing, 3 emits 3 down/up pairs, >64 clamps)
+        assert_eq!(apply_ios_input_event("B:0", &mut events), None);
+        assert_eq!(apply_ios_input_event("B:3", &mut events), None);
+        // Undo & Redo bar actions
+        assert_eq!(apply_ios_input_event("A:undo", &mut events), None);
+        assert_eq!(apply_ios_input_event("A:redo", &mut events), None);
+        // Floating cursor arrow steps (HID 0x4F=79 Right, 0x50=80 Left, 0x51=81 Down, 0x52=82 Up)
+        for usage in [79, 80, 81, 82] {
+            assert_eq!(apply_ios_input_event(&format!("D:{usage}:0:"), &mut events), None);
+            assert_eq!(apply_ios_input_event(&format!("U:{usage}:0:"), &mut events), None);
+        }
+
+        assert!(matches!(&events[0], egui::Event::Text(s) if s == "local x = 1"));
+        // 3 backspaces = 6 key events (indices 1..=6)
+        for i in 0..3 {
+            assert!(matches!(
+                events[1 + i * 2],
+                egui::Event::Key { key: egui::Key::Backspace, pressed: true, .. }
+            ));
+            assert!(matches!(
+                events[2 + i * 2],
+                egui::Event::Key { key: egui::Key::Backspace, pressed: false, .. }
+            ));
+        }
+        // Undo = Cmd+Z (indices 7..=8)
+        assert!(matches!(
+            events[7],
+            egui::Event::Key {
+                key: egui::Key::Z,
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.command && modifiers.mac_cmd && !modifiers.shift
+        ));
+        assert!(matches!(
+            events[8],
+            egui::Event::Key { key: egui::Key::Z, pressed: false, .. }
+        ));
+        // Redo = Cmd+Shift+Z (indices 9..=10)
+        assert!(matches!(
+            events[9],
+            egui::Event::Key {
+                key: egui::Key::Z,
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.command && modifiers.mac_cmd && modifiers.shift
+        ));
+        // Floating cursor arrows (indices 11..=18)
+        let expected_arrows = [
+            egui::Key::ArrowRight,
+            egui::Key::ArrowLeft,
+            egui::Key::ArrowDown,
+            egui::Key::ArrowUp,
+        ];
+        for (idx, expected) in expected_arrows.iter().enumerate() {
+            assert!(matches!(
+                events[11 + idx * 2],
+                egui::Event::Key { key, pressed: true, .. } if key == *expected
+            ));
+            assert!(matches!(
+                events[12 + idx * 2],
+                egui::Event::Key { key, pressed: false, .. } if key == *expected
+            ));
+        }
+
+        // Backspace count clamp safety (never floods >64 pairs)
+        let mut clamp_events = Vec::new();
+        apply_ios_input_event("B:999", &mut clamp_events);
+        assert_eq!(clamp_events.len(), 128);
     }
 
     #[test]

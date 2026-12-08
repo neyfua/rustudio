@@ -360,6 +360,14 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
                                 .and_then(|f| f.call::<Value>((*id, st, *x, *y)))
                                 .ok()
                         }
+                        GuiArg::TouchPositions(pts) => lua.create_table().ok().map(|tbl| {
+                            for (i, &[x, y]) in pts.iter().enumerate() {
+                                if let Ok(v) = lua.create_userdata(rustudio_engine::ltypes::LVector2(glam::Vec2::new(x, y))) {
+                                    let _ = tbl.set(i + 1, v);
+                                }
+                            }
+                            Value::Table(tbl)
+                        }),
                     })
                     .collect();
                 // A finger landing on a GuiObject: the input action system's
@@ -1025,13 +1033,15 @@ impl Game {
             self.drop_held_tool();
         }
 
-        // Mouse buttons: the equipped tool activates; the Mouse object fires.
-        let mouse = self
+        // Mouse buttons: the equipped tool activates; both PlayerMouse and the
+        // equipped Tool's scoped mouse fire.
+        let (mouse, tool_mouse) = self
             .play
             .as_ref()
             .and_then(|s| s.client.as_ref())
             .and_then(|c| c.world.as_ref())
-            .and_then(|w| w.input.mouse);
+            .map(|w| (w.input.mouse, w.input.tool_mouse))
+            .unwrap_or((None, None));
         for (button, down) in input.buttons {
             if button == 1 {
                 if down {
@@ -1041,9 +1051,12 @@ impl Game {
                     self.release_client_tool();
                 }
             }
+            let ev = format!("Button{button}{}", if down { "Down" } else { "Up" });
             if let Some(m) = mouse {
-                let ev = format!("Button{button}{}", if down { "Down" } else { "Up" });
                 self.with_side(Side::Client, |rt, _, _| rt.fire(m, &ev, vec![]));
+            }
+            if let Some(tm) = tool_mouse.filter(|tm| Some(*tm) != mouse) {
+                self.with_side(Side::Client, |rt, _, _| rt.fire(tm, &ev, vec![]));
             }
         }
     }
@@ -1160,9 +1173,13 @@ impl Game {
             e.client_told = true;
         }
         self.with_side(Side::Client, |rt, _, _| {
-            let m = rt.ensure_mouse();
+            let m = rt.begin_tool_mouse();
             rt.fire(ct, "Equipped", vec![m]);
         });
+    }
+
+    fn end_client_tool_mouse(&mut self) {
+        self.with_side(Side::Client, |rt, _, _| rt.end_tool_mouse());
     }
 
     /// Acts on what scripts on one side asked for this frame.
@@ -1495,7 +1512,7 @@ impl Game {
             if !in_hand {
                 rt.apply_parent(tool, model);
             }
-            let m = rt.ensure_mouse();
+            let m = rt.begin_tool_mouse();
             rt.fire(tool, "Equipped", vec![m]);
         });
     }
@@ -1517,6 +1534,7 @@ impl Game {
                 rt.apply_parent(tool, bp);
             }
             rt.fire(tool, "Unequipped", vec![]);
+            rt.end_tool_mouse();
         });
     }
 
@@ -1633,6 +1651,7 @@ impl Game {
         if self.doc.exists(e.tool) {
             self.fire_both(e.tool, "Unequipped");
         }
+        self.end_client_tool_mouse();
     }
 
     /// Whether `r` is a loose Workspace Tool's Handle (direct child `BasePart`
@@ -1761,6 +1780,82 @@ impl Game {
         self.swap_client(prev);
     }
 
+    /// Updates a player's Team / TeamColor when a live character touches an
+    /// enabled non-neutral `SpawnLocation` with `AllowTeamChangeOnTouch = true`
+    /// (Classic Obby checkpoints, team pads).
+    pub(super) fn process_spawn_location_touches(&mut self, touches: &[(Ref, Ref, bool)]) {
+        if touches.is_empty() {
+            return;
+        }
+        let spawn_team_color = |d: &Document, r: Ref| -> Option<rbx_dom_weak::types::BrickColor> {
+            let inst = d.dom.get_by_ref(r)?;
+            if inst.class != "SpawnLocation" {
+                return None;
+            }
+            if matches!(d.prop(r, "Enabled"), Some(Variant::Bool(false))) {
+                return None;
+            }
+            if !matches!(d.prop(r, "AllowTeamChangeOnTouch"), Some(Variant::Bool(true))) {
+                return None;
+            }
+            if !matches!(d.prop(r, "Neutral"), Some(Variant::Bool(false))) {
+                return None;
+            }
+            match d.prop(r, "TeamColor") {
+                Some(Variant::BrickColor(bc)) => Some(bc),
+                _ => None,
+            }
+        };
+        let prev = self.play.as_ref().map(|s| s.active_client).unwrap_or(0);
+        for &(a, b, began) in touches {
+            if !began {
+                continue;
+            }
+            let candidate = self
+                .live_client_for_part(a)
+                .and_then(|idx| spawn_team_color(&self.doc, b).map(|bc| (idx, bc)))
+                .or_else(|| {
+                    self.live_client_for_part(b)
+                        .and_then(|idx| spawn_team_color(&self.doc, a).map(|bc| (idx, bc)))
+                });
+            let Some((idx, bc)) = candidate else {
+                continue;
+            };
+            self.swap_client(idx);
+            let Some(player) = self.play.as_ref().map(|s| s.player).filter(|p| p.is_some()) else {
+                continue;
+            };
+            let already_same = !matches!(self.doc.prop(player, "Neutral"), Some(Variant::Bool(true)))
+                && self.doc.prop(player, "TeamColor") == Some(Variant::BrickColor(bc));
+            if already_same {
+                continue;
+            }
+            let root = self.doc.dom.root_ref();
+            let matching_team = self.doc.find_child(root, "Teams").and_then(|teams| {
+                self.doc
+                    .dom
+                    .get_by_ref(teams)?
+                    .children()
+                    .iter()
+                    .copied()
+                    .find(|&c| {
+                        self.doc.class_of(c).as_deref() == Some("Team")
+                            && self.doc.prop(c, "TeamColor") == Some(Variant::BrickColor(bc))
+                    })
+            });
+            self.with_side(Side::Server, |rt, _, _| {
+                rt.apply_prop(player, "Neutral", Variant::Bool(false));
+                rt.apply_prop(player, "TeamColor", Variant::BrickColor(bc));
+                rt.apply_prop(
+                    player,
+                    "Team",
+                    Variant::Ref(matching_team.unwrap_or(Ref::none())),
+                );
+            });
+        }
+        self.swap_client(prev);
+    }
+
     /// The client-only Tool's parts (client refs) for this frame's body pose.
     pub(super) fn client_tool_pose(&self, pose: &[(Ref, Xform)]) -> Vec<(Ref, Xform)> {
         let Some(s) = self.play.as_ref() else { return Vec::new() };
@@ -1805,6 +1900,7 @@ impl Game {
         if let Some(s) = self.play.as_mut() {
             s.physics.skip.retain(|r| !parts.contains(r));
         }
+        self.end_client_tool_mouse();
     }
 
     fn unequip_tool(&mut self) {
@@ -1825,6 +1921,7 @@ impl Game {
             }
         }
         self.fire_both(e.tool, "Unequipped");
+        self.end_client_tool_mouse();
     }
 
     /// Drops the currently equipped Tool into Workspace (Roblox `Backspace` key)
@@ -1872,6 +1969,7 @@ impl Game {
                 s.game.dropped_tools.insert(e.tool, now);
             }
             self.fire_both(e.tool, "Unequipped");
+            self.end_client_tool_mouse();
             return;
         }
         let client_drop = self.play.as_ref().and_then(|s| {
@@ -3471,6 +3569,8 @@ impl Game {
             if !menu {
                 self.emote_wheel(ui, rect, &mut slots);
             }
+        } else if self.show_core_gui && rustudio_engine::gui::share().inspect.is_some() {
+            self.inspect_menu(ui, rect);
         }
         // Touch input: on real touchscreens (mobile web / Android), real
         // multi-touch `egui::Event::Touch` events were already processed in
@@ -4636,5 +4736,117 @@ mod world_mouse_tests {
             "tapping hotbar slot must NOT inject world mouse/Tool.Activated button press: {:?}",
             s.game.input.buttons
         );
+    }
+
+    #[test]
+    fn tool_equipped_mouse_disconnects_on_unequip() {
+        let mut game = Game::new(None);
+        let pack = game.doc.find_child(game.doc.dom.root_ref(), "StarterPack").unwrap();
+        let tool = game.doc.dom.insert(pack, InstanceBuilder::new("Tool").with_name("Laser"));
+        game.doc.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle"));
+        game.doc.dom.insert(
+            tool,
+            InstanceBuilder::new("LocalScript")
+                .with_name("GearClient")
+                .with_property(
+                    "Source",
+                    Variant::String(
+                        "game:GetService('Players').LocalPlayer:GetMouse().Button1Down:Connect(function()\n\
+                             print('PLAYER_M1')\n\
+                         end)\n\
+                         script.Parent.Equipped:Connect(function(mouse)\n\
+                             mouse.Button1Down:Connect(function()\n\
+                                 print('TOOL_M1')\n\
+                             end)\n\
+                         end)"
+                            .into(),
+                    ),
+                ),
+        );
+
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        for _ in 0..10 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+
+        // Equip slot 0 and click once -> both tool mouse and player mouse fire.
+        if let Some(s) = game.play.as_mut() {
+            s.game.input.slots.push(0);
+        }
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        if let Some(s) = game.play.as_mut() {
+            s.game.input.buttons.push((1, true));
+        }
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+
+        // Unequip slot 0 and click again -> tool mouse must NOT fire; PlayerMouse still fires.
+        if let Some(s) = game.play.as_mut() {
+            s.game.input.slots.push(0);
+        }
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        if let Some(s) = game.play.as_mut() {
+            s.game.input.buttons.push((1, true));
+        }
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+
+        let texts: Vec<&str> = game.log.iter().map(|l| l.text.as_str()).collect();
+        let tool_clicks = texts.iter().filter(|&&t| t.contains("TOOL_M1")).count();
+        let player_clicks = texts.iter().filter(|&&t| t.contains("PLAYER_M1")).count();
+        assert_eq!(tool_clicks, 1, "unequipped tool mouse must stop firing Button1Down (log={texts:?})");
+        assert_eq!(player_clicks, 2, "Player:GetMouse() must keep firing after unequip (log={texts:?})");
+        game.stop_play(&mut ());
+    }
+
+    #[test]
+    fn spawn_location_allow_team_change_on_touch_updates_player_team() {
+        use rbx_dom_weak::types::BrickColor;
+
+        let mut game = Game::new(None);
+        game.play_shows_client = false;
+        let root = game.doc.dom.root_ref();
+        let ws = game.doc.workspace().unwrap();
+        let teams = game
+            .doc
+            .find_child(root, "Teams")
+            .unwrap_or_else(|| game.doc.dom.insert(root, InstanceBuilder::new("Teams").with_name("Teams")));
+        game.doc.dom.insert(
+            teams,
+            InstanceBuilder::new("Team")
+                .with_name("Stage 2")
+                .with_property("AutoAssignable", Variant::Bool(false))
+                .with_property("TeamColor", Variant::BrickColor(BrickColor::BrightRed)),
+        );
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("SpawnLocation")
+                .with_name("Stage2Spawn")
+                .with_property("Neutral", Variant::Bool(false))
+                .with_property("AllowTeamChangeOnTouch", Variant::Bool(true))
+                .with_property("TeamColor", Variant::BrickColor(BrickColor::BrightRed)),
+        );
+
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        for _ in 0..15 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        let ws = game.doc.workspace().unwrap();
+        let spawn = game.doc.find_named(ws, "Stage2Spawn").unwrap();
+        let teams = game.doc.find_child(game.doc.dom.root_ref(), "Teams").unwrap();
+        let stage2_team = game.doc.find_named(teams, "Stage 2").unwrap();
+        let model = game.character_model().unwrap();
+        let hrp = game.doc.find_named(model, "HumanoidRootPart").unwrap();
+        game.process_spawn_location_touches(&[(hrp, spawn, true)]);
+
+        let player = game.play.as_ref().unwrap().player;
+        assert_eq!(game.doc.prop(player, "Neutral"), Some(Variant::Bool(false)));
+        assert_eq!(
+            game.doc.prop(player, "TeamColor"),
+            Some(Variant::BrickColor(BrickColor::BrightRed))
+        );
+        assert_eq!(game.doc.prop(player, "Team"), Some(Variant::Ref(stage2_team)));
+        game.stop_play(&mut ());
     }
 }

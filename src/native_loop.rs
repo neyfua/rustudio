@@ -189,6 +189,9 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        // Wait for any in-flight background 3D render submission before eframe
+        // destroys the native window surface (prevents Android/iOS GPU races).
+        rustudio_render::render_thread::wait();
         self.suspended = true;
         self.pace_next = None;
         self.root_window = None;
@@ -201,6 +204,7 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
             if let Some(app) = self.app_handle.borrow().as_ref().and_then(Weak::upgrade) {
                 if let Ok(mut app) = app.try_borrow_mut() {
                     app.ed.app_suspended = true;
+                    app.ed.app_suspended_at = Some(rustudio_core::time::Instant::now());
                 }
             }
         }

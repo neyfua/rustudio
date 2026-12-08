@@ -1191,6 +1191,11 @@ pub struct Areas {
     /// results in them being sent to the top and keeping their previous internal order.
     wants_to_be_on_top: ahash::HashSet<LayerId>,
 
+    /// When an area wants to stay pinned to the bottom of its [`Order`], it is assigned here.
+    /// Unlike promoting every other layer with [`Self::move_to_top`], this never marks closed
+    /// layers as visible again.
+    wants_to_be_on_bottom: ahash::HashSet<LayerId>,
+
     /// The sublayers that each layer has.
     ///
     /// The parent sublayer is moved directly above the child sublayers in the ordering.
@@ -1211,7 +1216,7 @@ impl Areas {
     }
 
     /// Can the user interact with this layer or it's widgets, or do clicks go straight through it?
-    pub(crate) fn is_interactable(&self, layer_id: LayerId) -> bool {
+    pub fn is_interactable(&self, layer_id: LayerId) -> bool {
         self.get(layer_id.id).is_none_or(|area| area.interactable)
     }
 
@@ -1294,7 +1299,19 @@ impl Areas {
 
     pub fn move_to_top(&mut self, layer_id: LayerId) {
         self.visible_areas_current_frame.insert(layer_id);
+        self.wants_to_be_on_bottom.remove(&layer_id);
         self.wants_to_be_on_top.insert(layer_id);
+
+        if !self.order.contains(&layer_id) {
+            self.order.push(layer_id);
+        }
+    }
+
+    /// Moves the given area to the bottom of its [`Order`] at the end of the frame
+    /// without marking any other layers visible.
+    pub fn move_to_bottom(&mut self, layer_id: LayerId) {
+        self.wants_to_be_on_top.remove(&layer_id);
+        self.wants_to_be_on_bottom.insert(layer_id);
 
         if !self.order.contains(&layer_id) {
             self.order.push(layer_id);
@@ -1361,6 +1378,7 @@ impl Areas {
             visible_areas_current_frame,
             order,
             wants_to_be_on_top,
+            wants_to_be_on_bottom,
             sublayers,
             ..
         } = self;
@@ -1368,8 +1386,18 @@ impl Areas {
         core::mem::swap(visible_areas_last_frame, visible_areas_current_frame);
         visible_areas_current_frame.clear();
 
-        order.sort_by_key(|layer| (layer.order, wants_to_be_on_top.contains(layer)));
+        order.sort_by_key(|layer| {
+            let rank: u8 = if wants_to_be_on_bottom.contains(layer) {
+                0
+            } else if wants_to_be_on_top.contains(layer) {
+                2
+            } else {
+                1
+            };
+            (layer.order, rank)
+        });
         wants_to_be_on_top.clear();
+        wants_to_be_on_bottom.clear();
 
         // For all layers with sublayers, put the sublayers directly after the parent layer:
         // (it doesn't matter in which order we replace parents with their children)

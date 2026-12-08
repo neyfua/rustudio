@@ -188,6 +188,9 @@ impl Editor {
                         self.plugins.native_mut().set_widget_open(pid, open);
                     }
                 }
+                NativePluginRequest::SetTool(tool) => {
+                    self.tool = tool;
+                }
                 NativePluginRequest::RunLuau { code } => {
                     self.run_command_bar_luau(&code);
                 }
@@ -555,6 +558,7 @@ impl Editor {
         resp: &egui::Response,
     ) -> bool {
         let is_playing = self.game.is_playing();
+        let studio_tool = self.tool;
         let snap_move = self.game.snap_move.then_some(self.game.move_inc);
         let snap_rot = self.game.snap_rotate.then_some(self.game.rotate_inc);
         let mut consumed = false;
@@ -570,6 +574,7 @@ impl Editor {
                 scene: &self.game.scene,
                 doc: &mut self.game.doc,
                 is_playing,
+                studio_tool,
                 snap_move,
                 snap_rot,
                 requests: &mut r,
