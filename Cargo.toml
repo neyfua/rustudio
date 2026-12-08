@@ -69,10 +69,16 @@ rodio = { version = "0.23", default-features = false, features = ["playback", "v
 notify = "8"
 # services domain: HttpService (real HTTP), EncodingService (zstd, hashes)
 ureq = "3"
-# HttpService:CreateWebStreamClient (WebSocket type)
-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 zstd = "0.13"
 dirs = "6"
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios")))'.dependencies]
+# HttpService:CreateWebStreamClient (WebSocket type)
+tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+# rustls-native-certs uses Unix certificate files on iOS, not the system trust store.
+tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 chrono = { version = "0.4.35", default-features = false, features = ["clock", "wasmbind"] }

@@ -7393,13 +7393,13 @@ impl Runtime {
         // Scripts marked --!native (and @native functions) run as native
         // code, as in Roblox (vendor mlua state/raw.rs: other chunks are
         // interpreted). RUSTUDIO_NO_NATIVE=1: everything interpreted.
-        let native_on = !std::env::var_os("RUSTUDIO_NO_NATIVE").is_some_and(|v| v != "0");
+        // Builds without luau-jit must not enqueue scripts for native compilation.
+        let native_on = !cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+            && !std::env::var_os("RUSTUDIO_NO_NATIVE").is_some_and(|v| v != "0");
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         if !native_on {
             lua.enable_jit(false);
         }
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-        let _ = native_on;
         // Their native code is built in the frames after they load
         // (native_drain), not while Play starts. RUSTUDIO_NATIVE_NOW=1: at
         // the load, as before.

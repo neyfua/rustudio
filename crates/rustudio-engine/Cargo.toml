@@ -40,8 +40,6 @@ rustudio-account = { path = "../rustudio-account" }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # services domain: HttpService (real HTTP), EncodingService (zstd, hashes).
 ureq = "3"
-# HttpService:CreateWebStreamClient (WebSocket type).
-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 # audio / audio_capture / audio_dsp.
 rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
 libc = "0.2"
@@ -54,6 +52,13 @@ mlua = { version = "0.12", features = ["luau", "luau-jit"] }
 
 [target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
 mlua = { version = "0.12", features = ["luau"] }
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios")))'.dependencies]
+# HttpService:CreateWebStreamClient (WebSocket type).
+tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 chrono = { version = "0.4.35", default-features = false, features = ["clock", "wasmbind"] }

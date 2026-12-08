@@ -5,6 +5,9 @@
 //! config; on macOS `~/Library/Application Support` for data, config and
 //! state, `~/Library/Caches` for caches), the same config folder
 //! rustudio-account uses.
+//!
+//! iOS also uses `dirs` for data, config, state and caches in the app's
+//! Library directory. Screenshots stay in Documents for access from Files.
 
 use std::path::PathBuf;
 
@@ -43,13 +46,11 @@ fn xdg(var: &str, fallback: &str) -> PathBuf {
 pub fn data() -> PathBuf {
     #[cfg(target_arch = "wasm32")]
     return home().join("data");
-    #[cfg(target_os = "ios")]
-    return home().join("Library/Application Support");
     #[cfg(target_os = "android")]
     return home().join("data");
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     return home().join(".local/share");
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     return dirs::data_local_dir().unwrap_or_else(home);
 }
 
@@ -57,13 +58,11 @@ pub fn data() -> PathBuf {
 pub fn config() -> PathBuf {
     #[cfg(target_arch = "wasm32")]
     return home().join("config");
-    #[cfg(target_os = "ios")]
-    return home().join("Library/Application Support");
     #[cfg(target_os = "android")]
     return home().join("config");
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     return xdg("XDG_CONFIG_HOME", ".config");
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     return dirs::config_dir().unwrap_or_else(home);
 }
 
@@ -71,13 +70,11 @@ pub fn config() -> PathBuf {
 pub fn state() -> PathBuf {
     #[cfg(target_arch = "wasm32")]
     return home().join("state");
-    #[cfg(target_os = "ios")]
-    return home().join("Library/Application Support");
     #[cfg(target_os = "android")]
     return home().join("state");
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     return xdg("XDG_STATE_HOME", ".local/state");
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     return dirs::data_local_dir().unwrap_or_else(home);
 }
 
@@ -85,13 +82,11 @@ pub fn state() -> PathBuf {
 pub fn cache() -> PathBuf {
     #[cfg(target_arch = "wasm32")]
     return home().join("cache");
-    #[cfg(target_os = "ios")]
-    return home().join("Library/Caches");
     #[cfg(target_os = "android")]
     return crate::android_ffi::cache_dir().unwrap_or_else(|| home().join("cache"));
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     return xdg("XDG_CACHE_HOME", ".cache");
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     return dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
 }
 
@@ -173,12 +168,17 @@ mod tests {
 
     #[test]
     fn folders_per_platform() {
-        if cfg!(target_os = "macos") {
+        if cfg!(any(target_os = "macos", target_os = "ios")) {
             let lib = home().join("Library");
             assert_eq!(data(), lib.join("Application Support"));
             assert_eq!(config(), lib.join("Application Support"));
             assert_eq!(state(), lib.join("Application Support"));
             assert_eq!(cache(), lib.join("Caches"));
+            if cfg!(target_os = "ios") {
+                assert_eq!(pictures(), home().join("Documents/Screenshots"));
+            }
+        } else if cfg!(target_os = "android") {
+            assert_eq!(data(), home().join("data"));
         } else if cfg!(unix) {
             assert_eq!(data(), home().join(".local/share"));
         }
