@@ -1061,9 +1061,14 @@ end
 
 -- Runs the bound actions for one input; true when one sank it.
 local took = {} -- InputObject → the actions that took its Begin
+local function is_continuous_input(input)
+    local uit = input.UserInputType
+    return uit == Enum.UserInputType.MouseMovement or uit == Enum.UserInputType.MouseWheel
+end
 local function run_actions(input, state)
+    local continuous = is_continuous_input(input)
     local list
-    if state == Enum.UserInputState.Begin or not took[input] then
+    if continuous or state == Enum.UserInputState.Begin or not took[input] then
         list = {}
         local function collect(tbl, core_rank)
             for name, a in tbl do
@@ -1099,7 +1104,9 @@ local function run_actions(input, state)
             end
         end
     end
-    if state == Enum.UserInputState.Begin then
+    if continuous then
+        took[input] = nil
+    elseif state == Enum.UserInputState.Begin then
         took[input] = got
     elseif state == Enum.UserInputState.End or state == Enum.UserInputState.Cancel then
         took[input] = nil
@@ -1184,9 +1191,10 @@ local function last_input()
     end
     return last_input_type
 end
--- Called by the engine (in its own thread) for every input on the client:
--- the bound actions first, then UserInputService's events.
-function __rs_input_event(state, uit, key, x, y, z, dx, dy, gpe, pointer)
+-- Shared per-(UserInputType, KeyCode) InputObject so GuiObject.InputBegan /
+-- InputChanged / InputEnded and UserInputService.InputBegan / InputChanged /
+-- InputEnded receive the exact same InputObject instance (matching Roblox).
+function __rs_input_object(state, uit, key, x, y, z, dx, dy)
     local id = uit .. "/" .. key
     local io = input_objects[id]
     if not io then
@@ -1195,7 +1203,15 @@ function __rs_input_event(state, uit, key, x, y, z, dx, dy, gpe, pointer)
         input_objects[id] = io
     end
     io.UserInputState = Enum.UserInputState[state]
-    io.Position = Vector3.new(x, y, z)
+    io.Position = Vector3.new(x or 0, y or 0, z or 0)
+    if dx ~= nil then
+        io.Delta = Vector3.new(dx, dy or 0, 0)
+    end
+    return io
+end
+-- Called by the engine (in its own thread) for every input on the client:
+-- the bound actions first, then UserInputService's events.
+function __rs_input_event(state, uit, key, x, y, z, dx, dy, gpe, pointer)
     -- Mouse motion reaches scripts scaled by UserGameSettings.MouseSensitivity
     -- (Studio 0.747: 10 px of motion with sensitivity 0.52 is Delta 5.2, and
     -- UserInputService:GetMouseDelta() the same:
@@ -1206,7 +1222,7 @@ function __rs_input_event(state, uit, key, x, y, z, dx, dy, gpe, pointer)
         dx, dy = dx * sens, dy * sens
         mouse_delta = Vector2.new(dx, dy)
     end
-    io.Delta = Vector3.new(dx, dy, 0)
+    local io = __rs_input_object(state, uit, key, x, y, z, dx, dy)
     local uis = game:GetService("UserInputService")
     local sunk = false
     if not gpe then sunk = run_actions(io, io.UserInputState) end
@@ -1555,7 +1571,7 @@ local render_steps, render_order, render_conn = {}, {}, nil
 local function render_sort()
     render_order = {}
     for name, e in render_steps do table.insert(render_order, { name = name, p = e.p, n = e.n, fn = e.fn, ident = e.ident, owner = e.owner }) end
-    table.sort(render_order, function(a, b) if a.p ~= b.p then return a.p < b.p end return a.n < b.n end)
+    table.sort(render_order, function(a, b) if a.p ~= b.p then return a.p < b.p end return a.name < b.name end)
 end
 local render_seq = 0
 function M.BindToRenderStep(self, name, priority, fn)

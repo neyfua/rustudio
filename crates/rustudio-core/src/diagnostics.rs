@@ -106,10 +106,9 @@ impl ::log::Log for DiagnosticLogger {
         }
         let text = record.args().to_string();
         #[cfg(target_os = "android")]
-        {
-            write_android_logcat(record.level(), record.target(), &text);
-            crate::android_telemetry::record_log(record.level(), record.target(), &text);
-        }
+        write_android_logcat(record.level(), record.target(), &text);
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        crate::android_telemetry::record_log(record.level(), record.target(), &text);
         if let Some(session) = SESSION.get() {
             if let Ok(mut file) = session.file.lock() {
                 write_record(&mut file, record.level(), record.target(), &text);

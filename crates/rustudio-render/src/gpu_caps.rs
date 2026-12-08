@@ -200,6 +200,26 @@ impl GpuCaps {
         self.backend != wgpu::Backend::Gl && self.downlevel.contains(wgpu::DownlevelFlags::DEPTH_BIAS_CLAMP)
     }
 
+    /// Whether the opaque pass should run a biased `Depth32Float` depth prepass
+    /// before shading (`render.rs`). Disabled on mobile TBDR GPUs (Android/iOS,
+    /// Mali, Adreno, PowerVR, Immortalis, Xclipse, Maleoon) and OpenGL/GLES:
+    /// TBDR hardware already performs hidden-surface removal / forward pixel
+    /// kill in tile memory (so a prepass doubles vertex/tiler cost), and ARM
+    /// Mali (e.g. Mali-G52 on Vivo Y27) fails `CompareFunction::Greater`
+    /// against `SCENE_PREPASS_DEPTH_BIAS = -4` at `Depth32Float` exponent
+    /// boundaries (`z_ndc = 2^-8, 2^-9, 2^-10`), leaving black horizontal bands
+    /// on large grazing faces like the Baseplate.
+    pub fn use_depth_prepass(&self) -> bool {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            return false;
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            self.backend != wgpu::Backend::Gl && !is_mobile_gpu_renderer(&self.name, "")
+        }
+    }
+
     /// Multisampled textures the shaders read (the 3D view's MSAA colour,
     /// depth and see-through targets). wgpu-hal's OpenGL backend makes a
     /// sampled multisampled texture a GL_TEXTURE_2D (it has no
@@ -1004,5 +1024,37 @@ mod tests {
         };
         assert!(mali.reduced_bindings());
         assert!(!mali.tight_bindings());
+    }
+
+    #[test]
+    fn depth_prepass_disabled_on_mali_and_gles() {
+        let base = GpuCaps {
+            name: "Mali-G52 MC2".into(),
+            vendor: 0x13B5,
+            backend: wgpu::Backend::Vulkan,
+            device_type: wgpu::DeviceType::IntegratedGpu,
+            limits: wgpu::Limits::default(),
+            features: wgpu::Features::empty(),
+            downlevel: wgpu::DownlevelFlags::all(),
+            r8_storage: true,
+            vram_bytes: None,
+        };
+        assert!(!base.use_depth_prepass());
+
+        let gl_desktop = GpuCaps {
+            name: "AMD Radeon RX 9070".into(),
+            backend: wgpu::Backend::Gl,
+            device_type: wgpu::DeviceType::DiscreteGpu,
+            ..base.clone()
+        };
+        assert!(!gl_desktop.use_depth_prepass());
+
+        let vk_desktop = GpuCaps {
+            name: "AMD Radeon RX 9070".into(),
+            backend: wgpu::Backend::Vulkan,
+            device_type: wgpu::DeviceType::DiscreteGpu,
+            ..base
+        };
+        assert!(vk_desktop.use_depth_prepass());
     }
 }

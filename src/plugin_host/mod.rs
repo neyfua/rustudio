@@ -876,6 +876,18 @@ impl PluginHost {
         e.rt.lua.app_data_ref::<vm::PluginVm>()?.active
     }
 
+    /// True when an activated non-builtin (user/cloud) plugin currently holds
+    /// the exclusive viewport mouse (`plugin:Activate(true)`).
+    pub fn has_exclusive_user_plugin(&self) -> bool {
+        let Some(e) = self.edit.as_ref() else { return false };
+        let Some(v) = e.rt.lua.app_data_ref::<vm::PluginVm>() else { return false };
+        let Some(active) = v.active else { return false };
+        v.plugins
+            .iter()
+            .find(|p| p.id == active)
+            .is_some_and(|p| p.activated && p.exclusive_mouse && !p.is_builtin)
+    }
+
     /// The edit VM's plugin UI objects (toolbars, buttons, actions, menus,
     /// widgets, mice) for the UI.
     pub fn ui_items(&self) -> Vec<UiItem> {

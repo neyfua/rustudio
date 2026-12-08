@@ -12,7 +12,7 @@ use crate::anim_editor::constants::{
     DEFAULT_KEYFRAME_NAME, EASING_DIRECTION_ORDER, EASING_STYLE_ORDER, EVENT_MARKER_BORDER_SIZE,
     EVENT_MARKER_SIZE, KEYFRAME_BORDER_SIZE, KEYFRAME_BORDER_SIZE_SELECTED, KEYFRAME_WIDTH,
     KEY_INTERPOLATION_MODE_ORDER, MAX_VISIBLE_KEYFRAMES, MIN_SPACE_BETWEEN_KEYS,
-    SUMMARY_KEYFRAME_WIDTH, SUMMARY_TRACK_HEIGHT, TICK_FREQUENCY, TRACK_HEIGHT, ZOOM_INCREMENT,
+    SUMMARY_KEYFRAME_WIDTH, SUMMARY_TRACK_HEIGHT, TICK_FREQUENCY, TRACK_HEIGHT,
 };
 use crate::anim_editor::model::{
     nearest_frame, nearest_tick, EasingStyle, KeyInterpolationMode, Keyframe, KeyframePatch,
@@ -21,10 +21,12 @@ use crate::anim_editor::model::{
 use crate::anim_editor::playback::{format_time, pause};
 use crate::anim_editor::state::{
     has_multiple_selected_ticks, is_selection_empty, ActiveDialog, ClipboardType, DragContext,
-    DragMode, EditorState, SelectionNode, SnapMode,
+    DragMode, EditorState, SelectionNode, SnapMode, TimelineUnit,
 };
 use crate::anim_editor::theme::{AceTheme, KeyframeColors};
-use crate::anim_editor::ui_timeline::{compute_frame_intervals, TimelineMetrics};
+use crate::anim_editor::ui_timeline::{
+    apply_horizontal_pan, apply_horizontal_wheel_zoom, compute_ruler_ticks, TimelineMetrics,
+};
 use crate::anim_editor::ui_tracklist::{collect_visible_rows, VisibleTrackRow};
 
 /// High-level action emitted by [`show_dopesheet`].
@@ -167,7 +169,7 @@ pub fn show_dopesheet(
 
     // 1. Middle-mouse horizontal pan & Ctrl+Wheel cursor-anchored zoom
     let visible_rows = ((tracks_rect.height() / TRACK_HEIGHT).floor() as usize).max(1);
-    handle_pan_and_zoom(ui, sheet_rect, &sheet_resp, state, rows.len(), visible_rows);
+    handle_pan_and_zoom(ui, metrics, &sheet_resp, state, rows.len(), visible_rows);
 
     // 2. Paint row backgrounds & vertical gridlines
     paint_dopesheet_background(
@@ -180,6 +182,7 @@ pub fn show_dopesheet(
         visible_capacity,
         metrics,
         state.frame_rate,
+        state.settings.timeline_unit,
         theme,
     );
 
@@ -537,23 +540,20 @@ pub fn show_dopesheet(
 
 fn handle_pan_and_zoom(
     ui: &mut egui::Ui,
-    sheet_rect: Rect,
+    metrics: &TimelineMetrics,
     sheet_resp: &egui::Response,
     state: &mut EditorState,
     total_rows: usize,
     visible_rows: usize,
 ) {
-    // Middle-mouse horizontal pan
+    // Middle-mouse horizontal pan (1:1 pixel-accurate at any zoom depth)
     if sheet_resp.dragged_by(egui::PointerButton::Middle) {
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         let dx = ui.input(|i| i.pointer.delta().x);
-        let zoom = state.curve_editor.view.horizontal_zoom.max(0.01);
-        let scroll_delta = (-dx / sheet_rect.width().max(1.0)) * (1.0 / zoom);
-        state.curve_editor.view.horizontal_scroll =
-            (state.curve_editor.view.horizontal_scroll + scroll_delta).clamp(0.0, 1.0);
+        apply_horizontal_pan(state, dx, metrics.usable_width());
     }
 
-    // Ctrl+Wheel cursor-anchored horizontal zoom, plain Wheel vertical scroll
+    // Ctrl+Wheel dynamic cursor-anchored horizontal zoom, plain Wheel vertical scroll
     if sheet_resp.hovered() {
         let (scroll_y, ctrl_held, pointer_pos) = ui.input(|i| {
             (
@@ -562,29 +562,19 @@ fn handle_pan_and_zoom(
                 i.pointer.hover_pos(),
             )
         });
-        if scroll_y.abs() > 0.5 {
+        if scroll_y != 0.0 {
             if ctrl_held {
-                let rel_x = pointer_pos
-                    .map(|p| {
-                        ((p.x - sheet_rect.min.x) / sheet_rect.width().max(1.0)).clamp(0.0, 1.0)
-                    })
-                    .unwrap_or(0.5);
-                let cur_scroll = state.curve_editor.view.horizontal_scroll;
-                let cur_zoom = state.curve_editor.view.horizontal_zoom;
-                let new_scroll =
-                    (cur_scroll + (rel_x - cur_scroll) * (1.0 - cur_zoom)).clamp(0.0, 1.0);
-                let delta_zoom = if scroll_y > 0.0 {
-                    ZOOM_INCREMENT
-                } else {
-                    -ZOOM_INCREMENT
-                };
-                state.curve_editor.view.horizontal_scroll = new_scroll;
-                state.curve_editor.view.horizontal_zoom = (cur_zoom + delta_zoom).clamp(0.0, 1.0);
+                if scroll_y.abs() > 0.01 {
+                    let rel_x = pointer_pos
+                        .map(|p| {
+                            ((p.x - metrics.usable_left()) / metrics.usable_width()).clamp(0.0, 1.0)
+                        })
+                        .unwrap_or(0.5);
+                    apply_horizontal_wheel_zoom(state, scroll_y, rel_x);
+                }
             } else {
-                let step = if scroll_y > 0.0 { -1isize } else { 1isize };
-                let cur = state.top_track_index.max(1) as isize;
-                let max_top = total_rows.saturating_sub(visible_rows).saturating_add(1).max(1) as isize;
-                state.top_track_index = (cur + step).clamp(1, max_top) as usize;
+                let max_top = total_rows.saturating_sub(visible_rows).saturating_add(1).max(1);
+                state.apply_vertical_scroll(scroll_y, TRACK_HEIGHT, max_top);
             }
         }
     }
@@ -601,6 +591,7 @@ fn paint_dopesheet_background(
     visible_capacity: usize,
     metrics: &TimelineMetrics,
     frame_rate: u32,
+    unit: TimelineUnit,
     theme: &AceTheme,
 ) {
     if event_rect.height() > 0.0 {
@@ -634,29 +625,11 @@ fn paint_dopesheet_background(
         painter.rect_filled(row_rect, CornerRadius::ZERO, bg);
     }
 
-    // Vertical gridlines aligned to major/minor timeline ticks
-    let fps = frame_rate.max(1);
-    let freq = TICK_FREQUENCY as f64;
-    let (_major_frames, minor_frames) = compute_frame_intervals(
-        metrics.start_tick,
-        metrics.end_tick,
-        metrics.usable_width(),
-        fps,
-    );
-    let start_frame = ((metrics.start_tick as f64) * (fps as f64) / freq).floor() as i32;
-    let end_frame = ((metrics.end_tick as f64) * (fps as f64) / freq).ceil() as i32;
-    let first_frame = if start_frame > 0 && start_frame % minor_frames != 0 {
-        start_frame + (minor_frames - (start_frame % minor_frames))
-    } else {
-        start_frame
-    };
-
-    let mut frame = first_frame;
-    while frame <= end_frame {
-        let tick = nearest_tick((frame as f64) * freq / (fps as f64));
-        let x = metrics.tick_to_x(tick);
-        let is_whole_second = frame.rem_euclid(fps as i32) == 0;
-        let color = if is_whole_second {
+    // Vertical gridlines aligned to adaptive major/minor timeline ticks
+    let ruler_ticks = compute_ruler_ticks(metrics, frame_rate, unit);
+    for rt in &ruler_ticks {
+        let x = metrics.tick_to_x(rt.tick);
+        let color = if rt.is_whole_second {
             theme.timeline_grid_line_bright
         } else {
             theme.timeline_grid_line
@@ -668,7 +641,6 @@ fn paint_dopesheet_background(
             ],
             Stroke::new(1.0, color),
         );
-        frame += minor_frames;
     }
 }
 

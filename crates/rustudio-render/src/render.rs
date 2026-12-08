@@ -1267,6 +1267,58 @@ mod gpu_tests {
         assert!(pollster::block_on(scope.pop()).is_none());
     }
 
+    #[test]
+    fn reset_place_gpu_resources_reclaims_textures_meshes_and_preserves_builtins() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no GPU adapter: reset_place_gpu_resources_reclaims_textures_meshes_and_preserves_builtins skipped");
+            return;
+        };
+        let limits = crate::gpu_caps::required_limits(&adapter.limits());
+        let desc = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc)).unwrap();
+        let caps = crate::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut r = Renderer::with_caps(&device, &queue, &caps);
+        let base_tex_vram = r.texture_vram_bytes;
+        assert_eq!(r.textures.len(), 1);
+        assert_eq!(r.meshes.len(), BUILTIN_MESHES);
+
+        // Upload a part texture, a pooled mesh, and a skybox cubemap.
+        let rgba = vec![200u8; 64 * 64 * 4];
+        let tex_slot = r.add_texture(&device, &queue, 64, 64, &rgba);
+        assert_eq!(tex_slot, 1);
+        assert!(r.texture_vram_bytes > base_tex_vram);
+
+        let positions = vec![Vec3::ZERO, Vec3::X, Vec3::Y];
+        let normals = vec![Vec3::Z; 3];
+        let mesh_slot = r.set_mesh(&device, &queue, None, &positions, &normals, &[], &[]);
+        assert_eq!(mesh_slot, 0);
+        assert_eq!(r.meshes.len(), BUILTIN_MESHES + 1);
+
+        let face = vec![128u8; 4 * 4 * 4 * 6 * 2];
+        let mipped_face_len: usize = (0..mip_levels(4, 4)).map(|l| ((4 >> l).max(1) as usize).pow(2) * 4).sum();
+        r.set_sky(&device, &queue, 4, Some(&face[..mipped_face_len * 6]));
+        assert_eq!(r.sky_size, 4);
+
+        // Resetting for a new place drops per-place GPU state and preserves slot 0 + builtins.
+        r.reset_place_gpu_resources(&device, &queue);
+        assert_eq!(r.textures.len(), 1);
+        assert_eq!(r.texture_slot_bytes.len(), 1);
+        assert_eq!(r.texture_vram_bytes, base_tex_vram);
+        assert_eq!(r.meshes.len(), BUILTIN_MESHES);
+        assert!(r.pool.slabs.is_empty());
+        assert_eq!(r.materials.size, 1);
+        assert_eq!(r.materials.capacity, 1);
+        assert!(r.materials.layers.is_empty());
+        assert_eq!(r.sky_size, 0);
+
+        // Subsequent uploads cleanly reuse fresh indices starting from slot 1 / mesh 0.
+        assert_eq!(r.add_texture(&device, &queue, 16, 16, &vec![255u8; 16 * 16 * 4]), 1);
+        assert_eq!(r.set_mesh(&device, &queue, None, &positions, &normals, &[], &[]), 0);
+        assert!(pollster::block_on(scope.pop()).is_none());
+    }
+
     use super::gpu_check::build_and_draw;
 
 }
@@ -4120,7 +4172,14 @@ impl Renderer {
     /// textures per stage (OpenGL) it builds the reduced binding set
     /// (REDUCED_BINDINGS) and skips the passes that only fed those bindings.
     pub fn with_caps(device: &wgpu::Device, queue: &wgpu::Queue, caps: &crate::gpu_caps::GpuCaps) -> Self {
-        crate::with_shader_stack(|| Self::with_caps_inner(device, queue, caps))
+        *Self::with_caps_boxed(device, queue, caps)
+    }
+
+    /// Heap-allocated variant of [`Self::with_caps`] so returning `Renderer`
+    /// across `with_shader_stack` never puts two copies of `Renderer` (~60 KiB)
+    /// onto iOS's 1 MiB main-thread stack.
+    pub fn with_caps_boxed(device: &wgpu::Device, queue: &wgpu::Queue, caps: &crate::gpu_caps::GpuCaps) -> Box<Self> {
+        crate::with_shader_stack(|| Box::new(Self::with_caps_inner(device, queue, caps)))
     }
 
     fn with_caps_inner(device: &wgpu::Device, queue: &wgpu::Queue, caps: &crate::gpu_caps::GpuCaps) -> Self {
@@ -8965,8 +9024,13 @@ impl Renderer {
             // shader): every opaque part's depth first (see
             // ViewportPipelines::depth_prepass), so the shading below runs
             // about once per covered sample instead of once per layer drawn.
-            // (Low profiles' parts use vs_part_opaque_low; water may discard.)
-            if low_opaque.is_none() {
+            // (Low profiles' parts use vs_part_opaque_low; water may discard;
+            // skipped on mobile TBDR GPUs and GL/GLES via caps.use_depth_prepass.)
+            static NO_DEPTH_PREPASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if low_opaque.is_none()
+                && self.caps.use_depth_prepass()
+                && !*NO_DEPTH_PREPASS.get_or_init(|| std::env::var_os("RUSTUDIO_NO_DEPTH_PREPASS").is_some())
+            {
                 let water = |inst: &[InstanceRaw]| inst.iter().any(|p| (p.extra[0] as u32 & 7) == 5);
                 unbind();
                 pass.set_vertex_buffer(1, self.static_buf.slice(..));
@@ -10162,6 +10226,147 @@ impl Renderer {
         self.st = StaticLayout::default();
         self.static_gen += 1;
         self.caster_gen += 1;
+    }
+
+    /// Releases all per-place GPU resources (part textures, material texture
+    /// arrays, loaded mesh pool slabs, terrain chunks, ViewportFrame targets,
+    /// skybox cubemap, skinning buffers, world GUI mip copies, and oversized
+    /// instance buffers) while preserving pipelines and built-in slots.
+    ///
+    /// Callers must also clear their matching CPU index tables (`MeshCache`,
+    /// `TextureCache`, `DrawCache`, `clothing_meshes`, `wrap_meshes`) so no
+    /// stale mesh/texture indices are reused.
+    pub fn reset_for_new_place(&mut self, rs: &egui_wgpu::RenderState) {
+        crate::render_thread::wait();
+        self.clear_layered_items();
+        self.vf.clear_all(rs);
+        self.reset_place_gpu_resources(&rs.device, &rs.queue);
+    }
+
+    fn reset_place_gpu_resources(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+        self.clear_items();
+        self.clear_terrain();
+        for ev in self.extra_viewports.values_mut() {
+            ev.scene = None;
+        }
+        crate::skin::clear_slots();
+        self.skin.clear();
+
+        // Drop all loaded meshes and release their MeshPool slabs while
+        // keeping built-in primitives (0..BUILTIN_MESHES).
+        self.meshes.truncate(BUILTIN_MESHES);
+        self.free_skin_slots.clear();
+        self.cull_alias.clear();
+        let old_pool = std::mem::replace(&mut self.pool, MeshPool::new(queue));
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        for slab in &old_pool.slabs {
+            slab.vbuf.destroy();
+            slab.ibuf.destroy();
+        }
+        drop(old_pool);
+        self.mesh_gen = self.mesh_gen.wrapping_add(1);
+
+        // Drop all uploaded part textures while preserving slot 0 (1x1 white).
+        if self.textures.len() > 1 {
+            self.textures.truncate(1);
+        }
+        if self.texture_slot_bytes.len() > 1 {
+            self.texture_slot_bytes.truncate(1);
+        }
+        self.texture_vram_bytes = self.texture_slot_bytes.first().copied().unwrap_or(0);
+        self.texture_budget_warned = false;
+        self.pending_upload_bytes = 0;
+
+        // Shrink MaterialArrays back to the initial 1x1x1 placeholder so a
+        // previous place's 100+ MiB PBR material array does not stay pinned.
+        let mut need_rebind = false;
+        if self.materials.size > 1 || self.materials.capacity > 1 || !self.materials.layers.is_empty() {
+            let full_mat = self.materials.param_layers == MAT_PARAM_LAYERS;
+            let fresh = MaterialArrays::new(device, 1, 1, full_mat);
+            let old = std::mem::replace(&mut self.materials, fresh);
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            {
+                old.albedo.destroy();
+                old.surface.destroy();
+                old.emission.destroy();
+                old.params_buf.destroy();
+            }
+            drop(old);
+            need_rebind = true;
+        }
+        self.material_uploads = 0;
+        self.material_deferred = false;
+
+        // Release a loaded skybox cubemap (up to ~32 MiB) back to a 1x1 stub.
+        if self.sky_size > 0 || self.sky_base_raw.is_some() {
+            let (sky_tex, sky_view) = Self::cube_view(
+                device,
+                queue,
+                1,
+                &[
+                    vec![255u8; 4],
+                    vec![255; 4],
+                    vec![255; 4],
+                    vec![255; 4],
+                    vec![255; 4],
+                    vec![255; 4],
+                ],
+            );
+            let old_sky = std::mem::replace(&mut self.sky_tex, sky_tex);
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            old_sky.destroy();
+            drop(old_sky);
+            self.sky_view = sky_view;
+            self.sky_size = 0;
+            self.sky_base_raw = None;
+            self.sky_env_key = None;
+            self.sky_env_job = None;
+            self.sky_gen = self.sky_gen.wrapping_add(1);
+            need_rebind = true;
+        }
+        self.sun_tex_bg = None;
+        self.sun_tex_token = 0;
+        self.sun_tex_pending = false;
+
+        if need_rebind {
+            self.rebind_globals(device);
+        }
+
+        // Release oversized static/dynamic instance buffers left by huge places.
+        const BASE_INSTANCE_CAP: usize = 1024;
+        if self.static_cap > 4096 {
+            let old = std::mem::replace(
+                &mut self.static_buf,
+                Self::make_static_buf(device, BASE_INSTANCE_CAP * std::mem::size_of::<InstanceRaw>()),
+            );
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            old.destroy();
+            drop(old);
+            self.static_cap = BASE_INSTANCE_CAP;
+        }
+        if self.instance_cap > 4096 {
+            let old = std::mem::replace(
+                &mut self.instance_buf,
+                Self::make_buf(device, "instances", BASE_INSTANCE_CAP * std::mem::size_of::<InstanceRaw>()),
+            );
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            old.destroy();
+            drop(old);
+            self.instance_cap = BASE_INSTANCE_CAP;
+        }
+
+        self.grid_uploads.clear();
+        self.dynamic_caster_dirty.clear();
+        for wg in self.world_gui.iter_mut().flatten() {
+            wg.purge_mips();
+        }
+        if self.cull_scratch.raw.capacity() > 4096 {
+            self.cull_scratch = CullScratch::default();
+        }
+        let _ = device.poll(wgpu::PollType::Poll);
     }
 
     /// See `items_generation`.

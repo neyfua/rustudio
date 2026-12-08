@@ -181,6 +181,7 @@ pub struct UiState {
     /// layout. A toggle in the session drops it.
     pub show_core_gui_saved: Option<bool>,
     pub show_view_selector: bool,
+    pub show_status_bar: bool,
     /// Set by UI toggles persisted in `layout_store` to flush immediately (important on mobile).
     pub layout_dirty: bool,
     pub grid_size: f32,
@@ -210,6 +211,30 @@ pub struct UiState {
     pub recent: Vec<PathBuf>,
 }
 
+pub fn default_ui_zoom_for_sw_dp(sw_dp: f32) -> f32 {
+    if sw_dp > 0.0 && sw_dp < 360.0 {
+        0.8
+    } else if sw_dp > 0.0 && sw_dp < 420.0 {
+        0.85
+    } else {
+        1.0
+    }
+}
+
+fn default_ui_zoom() -> f32 {
+    #[cfg(target_os = "android")]
+    {
+        return default_ui_zoom_for_sw_dp(rustudio_core::android_ffi::smallest_screen_width_dp());
+    }
+    #[cfg(target_os = "ios")]
+    {
+        if !rustudio_core::ios_ffi::is_ipad() {
+            return 0.85;
+        }
+    }
+    1.0
+}
+
 impl Default for UiState {
     fn default() -> Self {
         UiState {
@@ -234,11 +259,12 @@ impl Default for UiState {
             viewport_group: Vec::new(),
             viewport_hidden: false,
             popped_class: None,
-            zoom: 1.0,
+            zoom: default_ui_zoom(),
             show_gui: true,
             show_core_gui: true,
             show_core_gui_saved: None,
             show_view_selector: true,
+            show_status_bar: true,
             layout_dirty: false,
             grid_size: rustudio_core::mech::GRID_SPACING,
             about: false,
@@ -386,8 +412,12 @@ pub const VIEW: &[M] = &[
     I("Zoom Out", "Ctrl+-", "zoom_out"),
     I("Viewport Fullscreen", "F11", "full_screen"),
     I("Mobile UI", "", "mobile_ui"),
-    I("Movement Gizmos", "", "fly_pad"),
+    Sub("Movement Gizmos", &[
+        I("Show Movement Gizmos", "", "fly_pad"),
+        I("Customize Movement Gizmos…", "", "customize_fly_pad"),
+    ]),
     S,
+    I("Show Status Bar", "", "show_status_bar"),
     I("Show View Selector", "", "view_selector"),
     I("Show Wind Direction", "", "wind_direction"),
     Sub("Show Grid", &[
@@ -405,6 +435,7 @@ pub const VIEW: &[M] = &[
     I("Show Constraint Details", "Alt+D", "constraint_details"),
     I("Draw On Top", "", "draw_constraints_on_top"),
     I("Show Light Guides", "", "show_light_guides"),
+    I("Show Part Comments", "", "show_part_comments"),
     S,
     I("Expand Script Folds", "Ctrl+E", "expand_folds"),
     I("Collapse Script Folds", "Ctrl+Shift+E", "collapse_folds"),
@@ -419,9 +450,9 @@ pub const VIEW: &[M] = &[
 
 pub const PLUGINS: &[M] = &[
     I("Manage Plugins", "", "manage_plugins"),
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
     I("Import Local Plugin…", "", "plugins_folder"),
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     I("Plugins Folder", "", "plugins_folder"),
     S,
     I("Save as Local Plugin", "", "save_local_plugin"),
@@ -676,5 +707,15 @@ mod tests {
             walk(items, &mut bad);
         }
         assert!(bad.is_empty(), "unparsed shortcuts: {bad:?}");
+    }
+
+    #[test]
+    fn compact_phone_default_ui_zoom() {
+        assert_eq!(default_ui_zoom_for_sw_dp(0.0), 1.0);
+        assert_eq!(default_ui_zoom_for_sw_dp(320.0), 0.8);
+        assert_eq!(default_ui_zoom_for_sw_dp(360.0), 0.85);
+        assert_eq!(default_ui_zoom_for_sw_dp(412.0), 0.85);
+        assert_eq!(default_ui_zoom_for_sw_dp(420.0), 1.0);
+        assert_eq!(default_ui_zoom_for_sw_dp(600.0), 1.0);
     }
 }

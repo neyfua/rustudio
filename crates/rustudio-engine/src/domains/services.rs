@@ -1103,8 +1103,18 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
 
         // ---------------------------------------------------- HttpService
         ("HttpService", "GetSecret") => {
-            arg_str(args, 1, "string")?;
-            Err(rt_err("Can't find secret with given key"))
+            let key = arg_str(args, 1, "string")?;
+            let Some((value, domain)) = rustudio_core::experience_security::lookup_local_secret(&key) else {
+                return Err(rt_err("Can't find secret with given key"));
+            };
+            let ud = lua.create_userdata(LSecret {
+                key,
+                value,
+                domain,
+                prefix: String::new(),
+                suffix: String::new(),
+            })?;
+            ok(Value::UserData(ud))
         }
         ("HttpService", "CreateWebStreamClient") => create_stream(lua, this, args),
         ("WebStreamClient", "Send") => {
@@ -1434,6 +1444,61 @@ pub fn on_leave(lua: &Lua) {
 
 // ------------------------------------------------------------------ HTTP
 
+/// Roblox `Secret` datatype returned by `HttpService:GetSecret(key)`.
+/// Never exposes its plaintext via `tostring()` or indexing; only resolved
+/// inside `HttpService` (`RequestAsync` / `GetAsync` / `PostAsync` / `CreateWebStreamClient`)
+/// after validating the request hostname against `domain`.
+#[derive(Clone)]
+struct LSecret {
+    key: String,
+    value: String,
+    domain: String,
+    prefix: String,
+    suffix: String,
+}
+
+impl LSecret {
+    fn assembled(&self) -> String {
+        format!("{}{}{}", self.prefix, self.value, self.suffix)
+    }
+
+    fn resolve_for_url(&self, url: &str) -> mlua::Result<String> {
+        let host = rustudio_core::experience_security::url_host(url);
+        if !rustudio_core::experience_security::domain_matches(&self.domain, &host) {
+            return Err(rt_err(format!(
+                "Secret \"{}\" is not allowed for domain \"{}\"",
+                self.key, host
+            )));
+        }
+        Ok(self.assembled())
+    }
+
+    fn resolve_as_url(&self) -> mlua::Result<String> {
+        let url = self.assembled();
+        self.resolve_for_url(&url)
+    }
+}
+
+impl mlua::UserData for LSecret {
+    fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field("__type", "Secret");
+    }
+
+    fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(mlua::MetaMethod::ToString, |_, _, ()| Ok("Secret"));
+        methods.add_method("AddPrefix", |_, this, prefix: String| {
+            let mut next = this.clone();
+            next.prefix = format!("{prefix}{}", this.prefix);
+            Ok(next)
+        });
+        methods.add_method("AddSuffix", |_, this, suffix: String| {
+            let mut next = this.clone();
+            next.suffix = format!("{}{suffix}", this.suffix);
+            Ok(next)
+        });
+    }
+}
+
 fn http_enabled_check(lua: &Lua, hs: Ref) -> mlua::Result<()> {
     let on = matches!(world(lua)?.d().prop(hs, "HttpEnabled"), Some(Variant::Bool(true)));
     // Plugins reach the web with HttpEnabled off (measured in Studio: a local
@@ -1474,6 +1539,12 @@ fn http_start_inner(lua: &Lua, (hs, method, url, headers, body): (LInst, String,
     // 0.746 with HttpEnabled off still gives these).
     let url = match url {
         Value::String(s) => s.to_str()?.to_string(),
+        Value::UserData(u) => {
+            let sec = u
+                .borrow::<LSecret>()
+                .map_err(|_| rt_err("Invalid URL type, URL should be a string or secret."))?;
+            sec.resolve_as_url()?
+        }
         _ => return Err(rt_err("Invalid URL type, URL should be a string or secret.")),
     };
     let mut hv = Vec::new();
@@ -1485,6 +1556,12 @@ fn http_start_inner(lua: &Lua, (hs, method, url, headers, body): (LInst, String,
             }
             let v = match v {
                 Value::String(s) => s.to_str()?.to_string(),
+                Value::UserData(u) => {
+                    let sec = u
+                        .borrow::<LSecret>()
+                        .map_err(|_| rt_err(format!("Header {k} must have its value be a string or secret!")))?;
+                    sec.resolve_for_url(&url)?
+                }
                 _ => return Err(rt_err(format!("Header {k} must have its value be a string or secret!"))),
             };
             hv.push((k, v));
@@ -1573,7 +1650,7 @@ fn http_poll(lua: &Lua, id: u64) -> mlua::Result<MultiValue> {
     match r {
         Ok(resp) => {
             out.push_back(Value::Boolean(true));
-            out.push_back(Value::Integer(resp.status as i64));
+            out.push_back(crate::lua_int(resp.status as i64));
             out.push_back(s(lua, resp.status_message)?);
             let h = lua.create_table()?;
             for (k, v) in resp.headers {
@@ -1643,6 +1720,12 @@ fn create_stream(lua: &Lua, hs: Ref, args: &MultiValue) -> mlua::Result<MultiVal
     };
     let url = match opts.get::<Value>("Url")? {
         Value::String(u) => u.to_str()?.to_string(),
+        Value::UserData(u) => {
+            let sec = u
+                .borrow::<LSecret>()
+                .map_err(|_| rt_err("Invalid URL type, URL should be a string or secret."))?;
+            sec.resolve_as_url()?
+        }
         Value::Nil => return Err(rt_err("Invalid request options")),
         _ => return Err(rt_err("Invalid URL type, URL should be a string or secret.")),
     };
@@ -1661,6 +1744,12 @@ fn create_stream(lua: &Lua, hs: Ref, args: &MultiValue) -> mlua::Result<MultiVal
                 }
                 let v = match v {
                     Value::String(v) => v.to_str()?.to_string(),
+                    Value::UserData(u) => {
+                        let sec = u
+                            .borrow::<LSecret>()
+                            .map_err(|_| rt_err(format!("Header {k} must have its value be a string or secret!")))?;
+                        sec.resolve_for_url(&url)?
+                    }
                     _ => return Err(rt_err(format!("Header {k} must have its value be a string or secret!"))),
                 };
                 hv.push((k, v));
@@ -1755,13 +1844,13 @@ fn pump_streams(lua: &Lua) -> mlua::Result<()> {
                 match ev {
                     stream::Event::Opened(code, headers) => {
                         o.state = 1;
-                        fires.push((*r, "Opened", vec![Value::Integer(code as i64), s(lua, headers)?]));
+                        fires.push((*r, "Opened", vec![crate::lua_int(code as i64), s(lua, headers)?]));
                     }
                     stream::Event::Message(m) => fires.push((*r, "MessageReceived", vec![s(lua, m)?])),
                     stream::Event::Error(code, m) => {
                         o.state = 2;
                         ended = true;
-                        fires.push((*r, "Error", vec![Value::Integer(code), s(lua, m)?]));
+                        fires.push((*r, "Error", vec![crate::lua_int(code), s(lua, m)?]));
                     }
                     stream::Event::Closed => {
                         o.state = 3;
@@ -1985,7 +2074,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             enum_val(lua, "WebStreamClientState", v)?
         }
         "SchedulerDutyCycle" | "SchedulerRate" if class == "TaskScheduler" => Value::Number(0.0),
-        "ThreadPoolSize" if class == "TaskScheduler" => Value::Integer(
+        "ThreadPoolSize" if class == "TaskScheduler" => crate::lua_int(
             std::thread::available_parallelism().map(|n| n.get() as i64).unwrap_or(1),
         ),
         _ if class == "Stats" => match stats_prop(lua, key)? {
@@ -2025,7 +2114,7 @@ fn stats_prop(lua: &Lua, key: &str) -> mlua::Result<Option<Value>> {
         "InstanceCount" => {
             let w = world(lua)?;
             let d = w.d();
-            Value::Integer(d.dom.descendants_of(d.dom.root_ref()).count() as i64)
+            crate::lua_int(d.dom.descendants_of(d.dom.root_ref()).count() as i64)
         }
         "PrimitivesCount" | "MovingPrimitivesCount" => {
             let w = world(lua)?;
@@ -2039,9 +2128,9 @@ fn stats_prop(lua: &Lua, key: &str) -> mlua::Result<Option<Value>> {
                     .filter(|i| w.velocities.get(&i.referent()).is_some_and(|v| v.length_squared() > 1e-6))
                     .count()
             };
-            Value::Integer(n as i64)
+            crate::lua_int(n as i64)
         }
-        "ContactsCount" => Value::Integer(perf::contacts(world(lua)?.d().id) as i64),
+        "ContactsCount" => crate::lua_int(perf::contacts(world(lua)?.d().id) as i64),
         "MemoryTrackingEnabled" => Value::Boolean(true),
         "FrameTime" => Value::Number(st(|s| s.frame_time)?),
         "HeartbeatTime" => Value::Number(st(|s| s.heartbeat_time)?),
@@ -2066,14 +2155,14 @@ fn stats_prop(lua: &Lua, key: &str) -> mlua::Result<Option<Value>> {
             match key {
                 "RenderCPUFrameTime" => Value::Number(f.cpu_s),
                 "RenderGPUFrameTime" => Value::Number(f.gpu_s),
-                "SceneDrawcallCount" => Value::Integer(f.n[0] as i64),
-                "SceneTriangleCount" => Value::Integer(f.n[1] as i64),
-                "ShadowsDrawcallCount" => Value::Integer(f.n[2] as i64),
-                "ShadowsTriangleCount" => Value::Integer(f.n[3] as i64),
-                "UI2DDrawcallCount" => Value::Integer(f.n[4] as i64),
-                "UI2DTriangleCount" => Value::Integer(f.n[5] as i64),
-                "UI3DDrawcallCount" => Value::Integer(f.n[6] as i64),
-                "UI3DTriangleCount" => Value::Integer(f.n[7] as i64),
+                "SceneDrawcallCount" => crate::lua_int(f.n[0] as i64),
+                "SceneTriangleCount" => crate::lua_int(f.n[1] as i64),
+                "ShadowsDrawcallCount" => crate::lua_int(f.n[2] as i64),
+                "ShadowsTriangleCount" => crate::lua_int(f.n[3] as i64),
+                "UI2DDrawcallCount" => crate::lua_int(f.n[4] as i64),
+                "UI2DTriangleCount" => crate::lua_int(f.n[5] as i64),
+                "UI3DDrawcallCount" => crate::lua_int(f.n[6] as i64),
+                "UI3DTriangleCount" => crate::lua_int(f.n[7] as i64),
                 _ => return Ok(None),
             }
         }

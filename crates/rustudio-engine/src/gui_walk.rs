@@ -561,7 +561,7 @@ pub(super) struct LocalHit {
     pub sink: bool,
     pub scrolling: bool,
     pub page_layout: Option<Ref>,
-    /// Draggable, or holds an enabled UIDragDetector.
+    /// Draggable (with Active), or holds an enabled UIDragDetector.
     pub drag: bool,
     /// Drew something of its own (background, image, text, stroke…); an
     /// empty transparent container isn't picked by edit-mode clicks.
@@ -708,9 +708,16 @@ impl Walk<'_, '_> {
         let mut kids = Vec::new();
         gui_children(d, parent, &mut kids, self.gui, self.cur);
         let placed = self.place_children(parent, content, dn.scale, false);
-        // Sibling order: ZIndex, then child order.
+        // Under ZIndexBehavior.Sibling, siblings draw and hit-test in ZIndex
+        // order (ties by child order). Under ZIndexBehavior.Global, items and
+        // hits are stably sorted by ZIndex across the entire root after walking,
+        // so walking children in DOM order preserves equal-ZIndex tree order
+        // (preventing a lower-ZIndex container's higher-ZIndex child buttons
+        // from being pushed behind an earlier sibling with the same ZIndex).
         let mut sorted = kids;
-        sorted.sort_by_key(|k| num(d, *k, "ZIndex", 1.0) as i32);
+        if !self.global_z {
+            sorted.sort_by_key(|k| num(d, *k, "ZIndex", 1.0) as i32);
+        }
         for k in sorted {
             self.object_memo(k, content, placed.get(&k).copied(), dn);
         }
@@ -2149,10 +2156,12 @@ impl Walk<'_, '_> {
             }
         }
         let signed = self.own_size_signed(r, parent, dn.scale, 0);
-        let size = signed.max(egui::Vec2::ZERO);
-        let rect = match laid {
+        // Normalize negative Size axes for painting and hit-testing (e.g.
+        // Load Character Lite's Exit button uses Size = UDim2.new(0, -30, 0, 30))
+        // while preserving signed `AbsoluteSize` / `AbsolutePosition` below.
+        let (rect, abs_min, abs_size) = match laid {
             // Layouts own both position and size (UIGridLayout overrides Size).
-            Some(l) => l,
+            Some(l) => (l, l.min, l.size()),
             None => {
                 let p = udim2(d, r, "Position");
                 let anchor = anchor_point(d, r);
@@ -2160,10 +2169,11 @@ impl Walk<'_, '_> {
                     parent.left() + p[0] * parent.width() + p[1] * dn.scale,
                     parent.top() + p[2] * parent.height() + p[3] * dn.scale,
                 );
-                Rect::from_min_size(
-                    Pos2::new(at.x - anchor[0] * size.x, at.y - anchor[1] * size.y),
-                    size,
-                )
+                let origin = Pos2::new(
+                    at.x - anchor[0] * signed.x,
+                    at.y - anchor[1] * signed.y,
+                );
+                (Rect::from_two_pos(origin, origin + signed), origin, signed)
             }
         };
         // An object a UIListLayout / UIGridLayout places doesn't turn
@@ -2197,17 +2207,6 @@ impl Walk<'_, '_> {
         // Studio's box under turned ancestors: its centre turned with them,
         // the size unturned; AbsoluteRotation is every Rotation summed.
         // (a negative size is reported, and places the box, as in Studio)
-        let (abs_min, abs_size) = match laid {
-            Some(_) => (rect.min, rect.size()),
-            None => {
-                let anchor = anchor_point(d, r);
-                let shift = egui::vec2(
-                    anchor[0] * (size.x - signed.x),
-                    anchor[1] * (size.y - signed.y),
-                );
-                (rect.min + shift, signed)
-            }
-        };
         let centre = dn.aff.apply(abs_min + abs_size * 0.5);
         let mut gb = GuiBox {
             pos: [
@@ -2239,10 +2238,17 @@ impl Walk<'_, '_> {
                 .map(|u| u[0] * rect.width().min(rect.height()) + u[1] * me.scale)
                 .fold(0.0f32, f32::max)
         });
-        // Frame.Style RobloxSquare (2) / RobloxRound (3): Studio's
-        // blackBkg_square/_round.png, black at 179/255 with an 8 px
-        // corner, in place of the frame's own colour and border.
+        // Frame.Style: RobloxSquare (2) / RobloxRound (3) draw black at
+        // 179/255; ChatBlue (1) / ChatGreen (4) / ChatRed (5) / DropShadow (6)
+        // draw Studio's 9-sliced textures in place of BackgroundColor3/border.
+        // GuiButton.Style (1..=5) draws Studio's 9-sliced button textures.
+        let is_button = doc::is_a(&class, "GuiButton");
         let frame_style = if class == "Frame" {
+            rustudio_render::scene::enum_u32(d.prop(r, "Style")).unwrap_or(0)
+        } else {
+            0
+        };
+        let button_style = if is_button {
             rustudio_render::scene::enum_u32(d.prop(r, "Style")).unwrap_or(0)
         } else {
             0
@@ -2256,29 +2262,44 @@ impl Walk<'_, '_> {
             self.shadow(r, rect, corner.unwrap_or(0.0), &me);
         }
         let gradient = child_of_class(d, r, "UIGradient");
-        let is_button = doc::is_a(&class, "GuiButton");
         let mut bg_t = num(d, r, "BackgroundTransparency", 0.0);
         let mut bg = color(d, r, "BackgroundColor3", [1.0, 1.0, 1.0]);
         if styled {
             bg_t = 1.0 - 179.0 / 255.0;
             bg = [0.0, 0.0, 0.0];
         }
-        if is_button && boolp(d, r, "AutoButtonColor", true) {
-            let k = if self.gui.pressed.is_some_and(|(p, _)| p == r) {
+        let btn_pressed = is_button && self.gui.pressed.is_some_and(|(p, _)| p == r);
+        let btn_hovered = is_button && self.gui.hovered.contains(&r);
+        if is_button && button_style == 0 && boolp(d, r, "AutoButtonColor", true) {
+            let k = if btn_pressed {
                 mech::GUI_BUTTON_PRESS_DARKEN
-            } else if self.gui.hovered.contains(&r) {
+            } else if btn_hovered {
                 mech::GUI_BUTTON_HOVER_DARKEN
             } else {
                 0.0
             };
             bg = [bg[0] * (1.0 - k), bg[1] * (1.0 - k), bg[2] * (1.0 - k)];
         }
-        // Frame.Style ChatBlue (1) / ChatGreen (4) / ChatRed (5): Studio's
-        // dialog_*.png 9-sliced over the box (gui_fx.rs), not the colour.
+        // Frame.Style ChatBlue (1) / ChatGreen (4) / ChatRed (5) / DropShadow (6):
+        // Studio's 9-sliced textures (gui_fx.rs) replace the background colour.
         let chat_style = matches!(frame_style, 1 | 4 | 5);
-        if chat_style {
+        let drop_shadow_style = frame_style == 6;
+        if chat_style || drop_shadow_style {
             if !culled {
-                self.chat_frame(frame_style, rect, &me);
+                self.styled_frame(frame_style, rect, &me);
+            }
+            bg_t = 1.0;
+        }
+        if matches!(button_style, 1..=5) {
+            if !culled {
+                let auto_color = boolp(d, r, "AutoButtonColor", true);
+                self.styled_button(
+                    button_style,
+                    rect,
+                    auto_color && btn_hovered,
+                    auto_color && btn_pressed,
+                    &me,
+                );
             }
             bg_t = 1.0;
         }
@@ -2483,6 +2504,7 @@ impl Walk<'_, '_> {
             })
             .flatten();
         let active = boolp(d, r, "Active", false);
+        let draggable = interactable && active && boolp(d, r, "Draggable", false);
         if !self.input.playing || interactable || active {
             self.hits.push(LocalHit {
                 z: me.z,
@@ -2495,9 +2517,9 @@ impl Walk<'_, '_> {
                 sink: (interactable && (is_button || textbox)) || active,
                 scrolling: scrolling_enabled,
                 page_layout,
-                drag: interactable
-                    && (boolp(d, r, "Draggable", false)
-                        || child_of_class(d, r, "UIDragDetector")
+                drag: draggable
+                    || (interactable
+                        && child_of_class(d, r, "UIDragDetector")
                             .is_some_and(|dd| boolp(d, dd, "Enabled", true))),
                 painted: self.items.len() > items_before,
             });
@@ -2510,10 +2532,19 @@ impl Walk<'_, '_> {
 
         // Children: inside the padding; clipped by ClipsDescendants (not when turned).
         let mut content = padded(d, r, rect, me.scale);
-        // Chat-styled frames hold their children 17 px in (Studio: a
-        // child at (-11, -8) of a ChatBlue frame lands at (+6, +9)).
+        // Built-in Roblox Frame.Style / GuiButton.Style inner content insets:
+        // - ChatBlue/Green/Red hold children 17 px in.
+        // - DropShadow (`newBkg_square.png`) holds children 8 px in on all 4 sides.
+        // - RobloxRound* buttons (`btn_new*.png`) hold children 8 px horizontally
+        //   and 4 px vertically inside their rounded border + drop shadow.
         if chat_style {
             content = content.shrink(17.0 * me.scale);
+        } else if drop_shadow_style {
+            content = content.shrink(8.0 * me.scale);
+        } else if matches!(button_style, 3..=5) {
+            content = content.shrink2(egui::vec2(8.0 * me.scale, 4.0 * me.scale));
+        } else if matches!(button_style, 1 | 2) {
+            content = content.shrink(6.0 * me.scale);
         }
         if (boolp(d, r, "ClipsDescendants", false) || scrolling || class == "CanvasGroup") && me.aff.is_id() {
             let mut clip_box = rect;
@@ -5040,6 +5071,68 @@ mod layout_tests {
             tb_w <= 74.5,
             "empty TextBox PlaceholderText must not widen AutomaticSize.X past its 74px container (got {tb_w})"
         );
+    }
+
+    #[test]
+    fn drop_shadow_frame_and_negative_size_styled_button_match_studio() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rbx_dom_weak::types::{Enum, UDim, UDim2};
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let sg_parent = doc.find_child(root, "StarterGui").unwrap();
+        let screen = doc.dom.insert(sg_parent, InstanceBuilder::new("ScreenGui"));
+        let main = doc.dom.insert(
+            screen,
+            InstanceBuilder::new("Frame")
+                .with_property("Position", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 50)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 320)))
+                .with_property("Style", Enum::from_u32(6)), // FrameStyle.DropShadow
+        );
+        let container = doc.dom.insert(
+            main,
+            InstanceBuilder::new("Frame")
+                .with_property("Position", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 30)))
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, -30))),
+        );
+        let exit = doc.dom.insert(
+            main,
+            InstanceBuilder::new("TextButton")
+                .with_property("Position", UDim2::new(UDim::new(1.0, 12), UDim::new(0.0, -12)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, -30), UDim::new(0.0, 30)))
+                .with_property("Style", Enum::from_u32(3)) // ButtonStyle.RobloxRoundButton
+                .with_property("Text", "X"),
+        );
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut container_box = GuiBox::default();
+        let mut exit_box = GuiBox::default();
+        let mut exit_hit_rect = Rect::NOTHING;
+        let mut exit_painted = false;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(screen, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha: 1.0, tint: [1.0; 3], turn: 0.0 });
+            container_box = walk.boxes.iter().find(|(k, _)| *k == container).unwrap().1;
+            exit_box = walk.boxes.iter().find(|(k, _)| *k == exit).unwrap().1;
+            let hit = walk.hits.iter().find(|h| h.r == exit).unwrap();
+            exit_hit_rect = hit.rect;
+            exit_painted = hit.painted;
+        });
+        out.textures_delta.clear();
+        // DropShadow insets children by 8 px on all 4 sides: 200-16 = 184, 320-16-30 = 274.
+        assert!((container_box.pos[0] - 108.0).abs() < 0.1, "container x={}", container_box.pos[0]);
+        assert!((container_box.pos[1] - 88.0).abs() < 0.1, "container y={}", container_box.pos[1]);
+        assert!((container_box.size[0] - 184.0).abs() < 0.1, "container w={}", container_box.size[0]);
+        assert!((container_box.size[1] - 274.0).abs() < 0.1, "container h={}", container_box.size[1]);
+        // Negative-width Exit button preserves signed AbsoluteSize (-30, 30) while painting & hit-testing a 30x30 box.
+        assert!((exit_box.size[0] - (-30.0)).abs() < 0.1);
+        assert!((exit_hit_rect.width() - 30.0).abs() < 0.1, "exit hit w={}", exit_hit_rect.width());
+        assert!((exit_hit_rect.height() - 30.0).abs() < 0.1, "exit hit h={}", exit_hit_rect.height());
+        assert!((exit_hit_rect.max.x - 304.0).abs() < 0.1, "exit right={}", exit_hit_rect.max.x);
+        assert!(exit_painted, "styled negative-width Exit button must paint its background");
     }
 
 }

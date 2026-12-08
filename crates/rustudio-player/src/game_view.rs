@@ -1069,11 +1069,8 @@ impl Game {
                     // scale by current Size / stored InitialSize (MeshSize).
                     // The upload normalized by extent, so restore that factor.
                     if asset.fit_to_part && self.doc.class_of(sp.r).is_some_and(|c| c == "MeshPart") {
-                        if let Some(rbx_dom_weak::types::Variant::Vector3(v)) = self.doc.prop(sp.r, "InitialSize") {
-                            let initial = glam::Vec3::new(v.x, v.y, v.z);
-                            if initial.is_finite() && initial.min_element() > 1e-4 {
-                                d.size *= m.extent / initial;
-                            }
+                        if let Some(initial) = rustudio_render::skin::initial_size_of(&self.doc, sp.r) {
+                            d.size *= m.extent / initial;
                         }
                     }
                     if !asset.fit_to_part {
@@ -2295,6 +2292,9 @@ impl Game {
             return;
         }
         if self.renderer.is_none() || self.render_state.is_none() {
+            if let Some(brushed) = brushed {
+                self.terrain_brushed = Some(brushed);
+            }
             return;
         }
         // A shared grid's stand-in (rustudio_core::terrain_store): the drawn
@@ -2913,24 +2913,11 @@ impl Game {
         // WireframeHandleAdornments (domains/world_misc.rs).
         let (wire_lines, wire_texts) = rustudio_engine::runtime::domains::world::misc::wire_geometry(&self.doc);
         lines.extend(wire_lines.into_iter().map(|(pos, color)| LineVertex { pos, color }));
-        let mut ppp = ctx.pixels_per_point();
-        // On high-DPI mobile browsers (e.g. iPhone 3x Retina = ~2778x1284),
-        // rendering 12+ HDR/depth/postfx targets at native 3x DPR consumes
-        // ~240 MB of unified GPU memory and triggers iOS Safari WebKit Jetsam
-        // OOM kills. Cap the 3D scene target at 1.5x DPR while keeping egui HUD
-        // text & icons crisp at full native DPR.
-        #[cfg(target_arch = "wasm32")]
-        if rustudio_core::rustudio_settings::mobile_ui() && ppp > 1.25 {
-            ppp = 1.25;
-        }
-        // On native 3x Retina iOS displays (e.g. 2778x1284 = 3.57M pixels),
-        // cap the 3D scene target at 1.75x DPR (~1620x749 = 1.21M pixels, ~3x
-        // lower fragment fillrate & ~130 MiB less HDR/depth Metal VRAM) while
-        // keeping all egui UI, HUD, and text crisp at native 3x DPR.
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        if ppp > 1.75 {
-            ppp = 1.75;
-        }
+        let ppp = capped_render_ppp(
+            ctx.pixels_per_point(),
+            ctx.native_pixels_per_point().unwrap_or_else(|| ctx.pixels_per_point()),
+            mobile_render_dpr_cap(),
+        );
         let mut size = [
             (rect.width() * ppp).round().max(1.0) as u32,
             (rect.height() * ppp).round().max(1.0) as u32,
@@ -3105,6 +3092,8 @@ impl Game {
                 .and_then(|p| p.parent())
                 .map(|p| p.to_path_buf());
             let (topbar_chat, topbar_inset) = self.play_topbar();
+            let hide_touch_cursor =
+                self.touch_mode() && self.input_flip != crate::game::InputFlip::Mouse;
             let Game { doc, cam, assets, play, gui, game_grab, fixed_dt, show_core_gui, .. } = self;
             let show_core_gui = *show_core_gui;
             gui.hide_core_gui = !show_core_gui;
@@ -3165,6 +3154,10 @@ impl Game {
                         }),
                         Some(rect.center()),
                     )
+                } else if hide_touch_cursor {
+                    // Touch-only devices have no mouse pointer; don't paint a PC
+                    // `Mouse.Icon` (e.g. classic Dragger gear) at the last tap.
+                    (None, None)
                 } else {
                     (
                         play.as_ref()
@@ -3234,31 +3227,75 @@ impl Game {
                     Some(l) => l == vp_layer || l.order == egui::Order::Background,
                 }
             };
+            let hotbar_rects = self.native_hotbar_rects(rect);
             let took = if use_multi_touch {
                 let t = ctx.input(|i| i.time);
                 let mut gui_touches = Vec::with_capacity(real_touches.len());
                 let mut resolved = Vec::with_capacity(real_touches.len());
+                let mut hotbar_claimed: std::collections::HashSet<u32> =
+                    std::collections::HashSet::new();
                 for (tid, phase, pos) in &real_touches {
                     if matches!(phase, egui::TouchPhase::Start) && !is_game_layer(*pos) {
                         continue;
                     }
                     if let Some(id) = self.multi_touch.resolve_id(*tid, *phase) {
-                        let phase_u8 = match phase {
-                            egui::TouchPhase::Start => 0u8,
-                            egui::TouchPhase::Move => 1u8,
-                            egui::TouchPhase::End | egui::TouchPhase::Cancel => 2u8,
+                        let slot_hit = hotbar_rects.iter().position(|r| r.contains(*pos));
+                        let claimed_by_hotbar = match phase {
+                            egui::TouchPhase::Start => {
+                                if let Some(slot) = slot_hit {
+                                    self.hotbar_touch_slot.insert(id, (slot, *pos));
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            egui::TouchPhase::Move => {
+                                if let Some(entry) = self.hotbar_touch_slot.get_mut(&id) {
+                                    entry.1 = *pos;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            egui::TouchPhase::End => {
+                                if let Some((start_slot, _)) = self.hotbar_touch_slot.remove(&id) {
+                                    if slot_hit == Some(start_slot) {
+                                        self.pending_hotbar_touch_slots.push(start_slot);
+                                    } else if let Some(end_slot) = slot_hit {
+                                        self.pending_hotbar_slot_moves.push((start_slot, end_slot));
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            egui::TouchPhase::Cancel => {
+                                self.hotbar_touch_slot.remove(&id).is_some()
+                            }
                         };
-                        gui_touches.push((id, phase_u8, *pos));
+                        if claimed_by_hotbar {
+                            hotbar_claimed.insert(id);
+                        } else {
+                            let phase_u8 = match phase {
+                                egui::TouchPhase::Start => 0u8,
+                                egui::TouchPhase::Move => 1u8,
+                                egui::TouchPhase::End | egui::TouchPhase::Cancel => 2u8,
+                            };
+                            gui_touches.push((id, phase_u8, *pos));
+                        }
                         resolved.push((*tid, *phase, *pos, id));
                     }
                 }
                 let gui_hits = self.gui.input_touches(&ctx, gui_rect, &gui_touches);
                 let mut hit_by_id: std::collections::HashMap<u32, bool> =
-                    std::collections::HashMap::with_capacity(gui_hits.len());
-                let mut any_took = false;
+                    std::collections::HashMap::with_capacity(gui_hits.len() + hotbar_claimed.len());
+                let mut any_took = !hotbar_claimed.is_empty();
                 for (id, hit) in gui_hits {
                     hit_by_id.insert(id, hit);
                     any_took |= hit;
+                }
+                for id in hotbar_claimed {
+                    hit_by_id.insert(id, true);
                 }
                 for (tid, phase, win_pos, id) in resolved {
                     let xy = self.view_xy(win_pos);
@@ -3295,7 +3332,11 @@ impl Game {
                 }
                 any_took
             } else {
-                self.gui.input(&ctx, &resp, gui_rect)
+                let over_hotbar = resp
+                    .hover_pos()
+                    .or_else(|| ctx.input(|i| i.pointer.interact_pos()))
+                    .is_some_and(|p| hotbar_rects.iter().any(|r| r.contains(p)));
+                self.gui.input(&ctx, &resp, gui_rect) || over_hotbar
             };
             if self.gui.wheel_sunk() {
                 if let Some(s) = self.play.as_mut() {
@@ -3308,6 +3349,10 @@ impl Game {
         } else {
             if menu_open {
                 self.multi_touch.clear();
+                self.hotbar_touch_slot.clear();
+                self.pending_hotbar_touch_slots.clear();
+                self.pending_hotbar_slot_moves.clear();
+                self.hotbar_mouse_drag = None;
             }
             false
         }
@@ -3500,6 +3545,36 @@ impl LightingState {
 
 }
 
+/// Effective native DPR cap for the 3D scene target on mobile platforms.
+/// Keeps all egui UI, HUD, and text crisp at native DPR while capping the
+/// 3D HDR/depth/postfx framebuffer size so high-DPI 3x displays don't spend
+/// 3x fillrate and ~130–240 MiB of unified VRAM.
+pub(crate) fn mobile_render_dpr_cap() -> Option<f32> {
+    #[cfg(target_arch = "wasm32")]
+    if rustudio_core::rustudio_settings::mobile_ui() {
+        return Some(1.25);
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        return Some(1.75);
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    None
+}
+
+/// Scales egui's `pixels_per_point` (= `native_ppp * zoom_factor`) so that the
+/// 3D scene framebuffer is capped against `native_ppp` rather than zoomed UI
+/// points. Because `rect` is in zoomed points (`phys_size / ppp`), capping
+/// `ppp` directly would inflate the 3D resolution by `1 / zoom_factor` when
+/// UI zoom is < 1.0 (e.g. `zoom = 0.8` inflated a 3x iPhone from 1621×749 to
+/// 2026×936, +57% pixels).
+pub(crate) fn capped_render_ppp(ppp: f32, native_ppp: f32, max_native_dpr: Option<f32>) -> f32 {
+    match max_native_dpr {
+        Some(cap) if native_ppp > cap && native_ppp > 0.0 => ppp * (cap / native_ppp),
+        _ => ppp,
+    }
+}
+
 /// Lighting the viewport keeps between frames.
 #[derive(Default)]
 pub struct LightingState {
@@ -3587,6 +3662,21 @@ pub struct LightingState {
     /// The light particles, beams and trails take (round 26, effects.rs):
     /// this frame's terms, local lights, roof map and light grid.
     pub fx: rustudio_render::effects::SceneLight,
+}
+
+impl LightingState {
+    /// Clears per-place skybox, lightgrid, and light caches when switching
+    /// places while keeping one-time studio asset probes (`studs.dds` and
+    /// `indoor512` irradiance) that stay resident on `Renderer`.
+    pub(crate) fn reset_for_new_place(&mut self) {
+        let studs_tried = self.studs_tried;
+        let indoor_tried = self.indoor_tried;
+        let indoor_irr = self.indoor_irr;
+        *self = Self::default();
+        self.studs_tried = studs_tried;
+        self.indoor_tried = indoor_tried;
+        self.indoor_irr = indoor_irr;
+    }
 }
 
 impl Game {
@@ -5369,7 +5459,11 @@ impl Game {
             }
             let (wire_lines, wire_texts) = rustudio_engine::runtime::domains::world::misc::wire_geometry(&self.doc);
             let lines: Vec<LineVertex> = wire_lines.into_iter().map(|(pos, color)| LineVertex { pos, color }).collect();
-            let ppp = ctx.pixels_per_point();
+            let ppp = capped_render_ppp(
+                ctx.pixels_per_point(),
+                ctx.native_pixels_per_point().unwrap_or_else(|| ctx.pixels_per_point()),
+                mobile_render_dpr_cap(),
+            );
             let scale = rustudio_core::rustudio_settings::performance_value("resolution")
                 .parse::<f32>()
                 .unwrap_or(100.0)
@@ -5654,6 +5748,8 @@ impl Game {
                     for &(k, _) in &win.pending_key_taps {
                         if let Some(slot_idx) = keys.iter().position(|&cand| cand == k) {
                             win.pending_input.slots.push(slot_idx);
+                        } else if k == Backspace {
+                            win.pending_input.drop_tool = true;
                         }
                     }
                 }
@@ -5879,7 +5975,7 @@ mod sky_turn_tests {
 
         let mut game = Game::new(Some(rs));
         game.doc = doc;
-        game.renderer = Some(renderer);
+        game.renderer = Some(Box::new(renderer));
         let ctx = egui::Context::default();
 
         game.scene.sync(&mut game.doc);
@@ -5967,7 +6063,7 @@ mod sky_turn_tests {
         let limb = doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name("LeftLowerLeg").with_property("CFrame", at(0.0)));
         let mut game = Game::new(Some(rs));
         game.doc = doc;
-        game.renderer = Some(renderer);
+        game.renderer = Some(Box::new(renderer));
         let ctx = egui::Context::default();
         game.scene.sync(&mut game.doc);
         game.sync_view_draws(&ctx);
@@ -6059,7 +6155,7 @@ mod sky_turn_tests {
 
         let mut game = Game::new(Some(rs));
         game.doc = doc;
-        game.renderer = Some(renderer);
+        game.renderer = Some(Box::new(renderer));
         game.fixed_dt = Some(1.0 / 60.0);
         game.cam.pos = Vec3::new(32.0, 20.0, 32.0);
         let ctx = egui::Context::default();
@@ -6173,5 +6269,31 @@ mod decal_tests {
                 (f1, egui::TouchPhase::End, egui::pos2(25.0, 12.0)),
             ]
         );
+    }
+
+    #[test]
+    fn capped_render_ppp_is_invariant_under_ui_zoom() {
+        // iPhone 13 Pro Max: 2778×1284 physical pixels at 3.0 native DPR.
+        let phys_w = 2778.0_f32;
+        let phys_h = 1284.0_f32;
+        let native_ppp = 3.0_f32;
+        let cap = Some(1.75_f32);
+        let expected_w = (phys_w * (1.75 / native_ppp)).round() as u32;
+        let expected_h = (phys_h * (1.75 / native_ppp)).round() as u32;
+        assert_eq!((expected_w, expected_h), (1621, 749));
+
+        for zoom in [0.5_f32, 0.8, 1.0, 1.25] {
+            let ppp = native_ppp * zoom;
+            let rect_w = phys_w / ppp;
+            let rect_h = phys_h / ppp;
+            let render_ppp = capped_render_ppp(ppp, native_ppp, cap);
+            let w = (rect_w * render_ppp).round() as u32;
+            let h = (rect_h * render_ppp).round() as u32;
+            assert_eq!((w, h), (expected_w, expected_h), "zoom={zoom} must not change 3D size");
+        }
+
+        // Below the cap (e.g. 1.5x display) or uncapped desktop: unchanged.
+        assert!((capped_render_ppp(1.2, 1.5, cap) - 1.2).abs() < 1e-6);
+        assert!((capped_render_ppp(2.4, 3.0, None) - 2.4).abs() < 1e-6);
     }
 }

@@ -312,6 +312,9 @@ fn create_props(doc: &Document, model: &LiveModel, r: Ref, skipped: &mut Vec<(Re
             if !always && rustudio_core::doc::class_default(class, target_name).as_ref() == Some(value) {
                 continue;
             }
+            if !always && is_materialized_default_base_prop(target_name, value) {
+                continue;
+            }
             if matches!(value, Variant::Ref(_)) {
                 deferred.push((r, target_name.to_string()));
                 continue;
@@ -323,6 +326,34 @@ fn create_props(doc: &Document, model: &LiveModel, r: Ref, skipped: &mut Vec<(Re
         }
     }
     props
+}
+
+/// Base `Instance` / `BasePart` / `Model` properties that `rbx_binary`
+/// materializes at default/empty values during Copy/Paste or Duplicate
+/// round-trips and that should not be sent in `NewObject`.
+fn is_materialized_default_base_prop(name: &str, value: &Variant) -> bool {
+    match (name, value) {
+        ("Tags", Variant::Tags(t)) => t.len() == 0,
+        ("Tags", Variant::BinaryString(b)) => AsRef::<[u8]>::as_ref(b).is_empty(),
+        ("Tags", Variant::SharedString(s)) => s.data().is_empty(),
+        ("Tags", Variant::String(s)) => s.is_empty(),
+        ("Attributes" | "AttributesSerialize" | "AttributesReplicate", Variant::Attributes(a)) => {
+            let mut bytes = Vec::new();
+            a.to_writer(&mut bytes).is_ok_and(|()| bytes.is_empty())
+        }
+        ("Attributes" | "AttributesSerialize" | "AttributesReplicate", Variant::BinaryString(b)) => {
+            AsRef::<[u8]>::as_ref(b).is_empty()
+        }
+        ("Attributes" | "AttributesSerialize" | "AttributesReplicate", Variant::String(s)) => {
+            s.is_empty()
+        }
+        ("SourceAssetId", Variant::Int64(-1) | Variant::Int32(-1)) => true,
+        ("Capabilities", Variant::SecurityCapabilities(c)) => c.bits() == 0,
+        ("DefinesCapabilities" | "Sandboxed", Variant::Bool(false)) => true,
+        (_, Variant::PhysicalProperties(rbx_types::PhysicalProperties::Default)) => true,
+        (_, Variant::OptionalCFrame(None)) => true,
+        _ => false,
+    }
 }
 
 /// A new script (not yet on the server) whose ScriptGuid another script in
@@ -395,6 +426,7 @@ fn canonical_live_props<'a>(class: &str, name: &'a str) -> Vec<&'a str> {
         ("BodyColors", "RightLegColor") => return vec!["RightLegColor3"],
         ("BodyColors", "TorsoColor") => return vec!["TorsoColor3"],
         ("Humanoid", "Health") => return vec!["Health_XML"],
+        ("Sound", "Pitch") => return vec!["PlaybackSpeed"],
         ("TrussPart", "style") => return vec!["Style"],
         ("Model", "WorldPivot") => return vec!["WorldPivotData"],
         ("UICorner", "CornerRadius") => {
@@ -1249,6 +1281,45 @@ mod studio_parity_tests {
         assert_eq!(rustudio_net::writer::wire_name_for("Model", "Scale"), "ScaleFactor");
         assert_eq!(rustudio_net::writer::wire_name_for("TrussPart", "Style"), "style");
         assert_eq!(rustudio_net::writer::wire_name_for("Humanoid", "Health"), "Health_XML");
+        assert_eq!(rustudio_net::writer::wire_name_for("Sound", "PlaybackSpeed"), "Pitch");
+        assert!(!server_owned("Sound", "PlaybackSpeed"));
+    }
+
+    #[test]
+    fn create_props_strips_materialized_default_base_properties() {
+        let mut doc = Document::new_place();
+        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
+        let mut model = LiveModel::new();
+        model.bind_local(1, ws);
+
+        let part = doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name("PastedPart"));
+        {
+            let inst = doc.dom.get_by_ref_mut(part).unwrap();
+            inst.properties.insert("Tags".into(), Variant::Tags(rbx_types::Tags::new()));
+            inst.properties.insert("Attributes".into(), Variant::Attributes(rbx_types::Attributes::new()));
+            inst.properties.insert("SourceAssetId".into(), Variant::Int64(-1));
+            inst.properties.insert("Capabilities".into(), Variant::SecurityCapabilities(rbx_types::SecurityCapabilities::from_bits(0)));
+            inst.properties.insert("DefinesCapabilities".into(), Variant::Bool(false));
+            inst.properties.insert("CustomPhysicalProperties".into(), Variant::PhysicalProperties(rbx_types::PhysicalProperties::Default));
+            inst.properties.insert("WorldPivotData".into(), Variant::OptionalCFrame(None));
+            inst.properties.insert("Size".into(), Variant::Vector3(rbx_types::Vector3::new(6.0, 2.0, 4.0)));
+        }
+        let mut deferred = Vec::new();
+        let mut skipped = Vec::new();
+        let props = create_props(&doc, &model, part, &mut deferred, &mut skipped);
+        let names: Vec<&str> = props.iter().map(|(n, _)| n.as_str()).collect();
+        for forbidden in [
+            "Tags",
+            "Attributes",
+            "SourceAssetId",
+            "Capabilities",
+            "DefinesCapabilities",
+            "CustomPhysicalProperties",
+            "WorldPivotData",
+        ] {
+            assert!(!names.contains(&forbidden), "default/empty {forbidden} should be stripped; got {names:?}");
+        }
+        assert!(names.contains(&"Size"), "non-default Size should be kept; got {names:?}");
     }
 
     #[test]

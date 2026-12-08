@@ -49,6 +49,10 @@ unsafe extern "C" {
     fn rustudio_ios_alert(title: *const c_char, body: *const c_char);
     fn rustudio_ios_fallback_fonts() -> *mut c_char;
     fn rustudio_ios_is_ipad() -> bool;
+    fn rustudio_ios_has_hardware_keyboard() -> bool;
+    fn rustudio_ios_modifier_flags() -> u32;
+    fn rustudio_ios_pop_input_event() -> *mut c_char;
+    fn rustudio_ios_set_input_wake_cb(cb: Option<extern "C" fn()>);
 }
 
 fn take_owned_string(ptr: *mut c_char) -> Option<String> {
@@ -178,4 +182,50 @@ pub fn fallback_font_files() -> Vec<String> {
 pub fn is_ipad() -> bool {
     static IS_IPAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *IS_IPAD.get_or_init(|| unsafe { rustudio_ios_is_ipad() })
+}
+
+/// True when a hardware keyboard is connected (`GCKeyboard.coalesced != nil`)
+/// or has delivered a physical key press during this session.
+pub fn has_hardware_keyboard() -> bool {
+    unsafe { rustudio_ios_has_hardware_keyboard() }
+}
+
+/// Live hardware keyboard modifier bitmask:
+/// bit 0 = Shift, bit 1 = Control, bit 2 = Alt/Option, bit 3 = Command.
+pub fn modifier_flags() -> u32 {
+    unsafe { rustudio_ios_modifier_flags() }
+}
+
+/// Drains queued hardware keyboard, `UITextInput` (text/backspace/floating cursor),
+/// and UIKit edit-action events from `IosBridge.swift`.
+pub fn take_input_events() -> Vec<String> {
+    let mut out = Vec::new();
+    for _ in 0..256 {
+        let Some(ev) = take_owned_string(unsafe { rustudio_ios_pop_input_event() }) else {
+            break;
+        };
+        out.push(ev);
+    }
+    out
+}
+
+static INPUT_WAKE: std::sync::RwLock<Option<Box<dyn Fn() + Send + Sync>>> =
+    std::sync::RwLock::new(None);
+
+extern "C" fn ios_input_wake_trampoline() {
+    if let Ok(guard) = INPUT_WAKE.read() {
+        if let Some(cb) = guard.as_ref() {
+            cb();
+        }
+    }
+}
+
+/// Registers a callback invoked by `IosBridge.swift` whenever hardware keyboard,
+/// `UITextInput` (text/backspace/floating cursor), or UIKit edit-action events
+/// are enqueued, waking an idle winit/egui loop.
+pub fn set_input_wake_callback(cb: impl Fn() + Send + Sync + 'static) {
+    if let Ok(mut guard) = INPUT_WAKE.write() {
+        *guard = Some(Box::new(cb));
+    }
+    unsafe { rustudio_ios_set_input_wake_cb(Some(ios_input_wake_trampoline)) };
 }

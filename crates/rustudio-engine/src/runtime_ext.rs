@@ -102,9 +102,15 @@ pub struct Inputs {
     pub mouse_target: Option<Ref>,
     pub mouse_ray: (Vec3, Vec3),
     pub mouse_xy: [f32; 2],
+    /// Held mouse buttons: `[MouseButton1, MouseButton2, MouseButton3]`.
+    pub mouse_buttons: [bool; 3],
     pub view_size: [f32; 2],
     /// The Player's Mouse object, once a script asked for it.
     pub mouse: Option<Ref>,
+    /// Per-equip Tool Mouse handed to `Tool.Equipped(mouse)`: automatically
+    /// disconnected and cleared when the tool is unequipped so gears never
+    /// keep firing `Button1Down`/`KeyDown` after unequipping.
+    pub tool_mouse: Option<Ref>,
     /// Sound playback position / length by Sound.
     pub sound_pos: HashMap<Ref, f64>,
     pub sound_listener: Option<(u32, Option<Xform>, Option<Ref>)>,
@@ -157,6 +163,45 @@ pub fn canonical(key: &str) -> Option<&'static str> {
         "GetModelCFrame" => return None,
         "lerp" => "Lerp",
         "getPluginPolicy" => "GetPluginPolicy",
+        _ => return None,
+    })
+}
+
+/// Returns the static deprecated method spelling when `key` is a separate
+/// deprecated descriptor in Roblox reflection (distinct C function from the
+/// PascalCase method, e.g. `getChildren ~= GetChildren`, `isA ~= IsA`).
+pub fn deprecated_name(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "findFirstChild" => "findFirstChild",
+        "getChildren" => "getChildren",
+        "children" => "children",
+        "clone" => "clone",
+        "destroy" => "destroy",
+        "remove" => "remove",
+        "isA" => "isA",
+        "isDescendantOf" => "isDescendantOf",
+        "getFullName" => "getFullName",
+        "clearAllChildren" => "clearAllChildren",
+        "getPlayers" => "getPlayers",
+        "playerFromCharacter" => "playerFromCharacter",
+        "getPlayerFromCharacter" => "getPlayerFromCharacter",
+        "breakJoints" => "breakJoints",
+        "makeJoints" => "makeJoints",
+        "move" => "move",
+        "moveTo" => "moveTo",
+        "takeDamage" => "takeDamage",
+        "loadAnimation" => "loadAnimation",
+        "addItem" => "addItem",
+        "service" => "service",
+        "getService" => "getService",
+        "findPartOnRay" => "findPartOnRay",
+        "findPartsInRegion3" => "findPartsInRegion3",
+        "getMouse" => "getMouse",
+        "isKeyDown" => "isKeyDown",
+        "resize" => "resize",
+        "getMass" => "getMass",
+        "lerp" => "lerp",
+        "getPluginPolicy" => "getPluginPolicy",
         _ => return None,
     })
 }
@@ -887,7 +932,7 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
                                             .map(|e| crate::ltypes::enum_value(lua, e))
                                             .transpose()?
                                             .unwrap_or(Value::Nil),
-                                        "SolidMaterialIndex" => Value::Integer(m as i64),
+                                        "SolidMaterialIndex" => crate::lua_int(m as i64),
                                         "SolidOccupancy" => Value::Number(so as f64),
                                         "LiquidMaterial" => {
                                             let lm = if lo > 0.0 { "Water" } else { "Air" };
@@ -4010,22 +4055,39 @@ fn break_joints(lua: &Lua, r: Ref) -> mlua::Result<()> {
     Ok(())
 }
 
-fn model_bounds(lua: &Lua, r: Ref) -> mlua::Result<(Vec3, Vec3)> {
+/// Computes Roblox's `Model:GetBoundingBox()` `(orientationCFrame, size)`:
+/// the minimum bounding box of all descendant `BasePart`s (excluding Terrain)
+/// aligned to `PrimaryPart`'s rotation if set, or world axes otherwise.
+/// Both `Model:GetModelCFrame()` (returns `cf`) and `Model:GetExtentsSize()`
+/// (returns `size`) share this exact box in Roblox.
+fn model_bounding_box(lua: &Lua, r: Ref) -> mlua::Result<(Xform, Vec3)> {
+    let rot = {
+        let w = world(lua)?;
+        let d = w.d();
+        match d.prop(r, "PrimaryPart") {
+            Some(Variant::Ref(pp)) if pp.is_some() => rustudio_render::scene::xform_of(d, pp)
+                .map(|xf| xf.rot)
+                .unwrap_or(glam::Mat3::IDENTITY),
+            _ => glam::Mat3::IDENTITY,
+        }
+    };
+    let inv_rot = rot.transpose();
     let boxes = super::model_parts_map(lua, r, |d, p, class| {
+        if class == "Terrain" {
+            return None;
+        }
         let xf = rustudio_render::scene::xform_of(d, p)?;
         let size = rustudio_render::scene::vec3_of(d.prop(p, "Size")).unwrap_or(Vec3::ONE);
         let xf = geometry_box(d, p, class, xf, size);
-        Some(part_aabb(&QPart {
-            r: p,
-            xf,
-            size,
-            collide: true,
-            query: true,
-            mesh: false,
-            shape: 0,
-            cvx: 0,
-            initial: Vec3::ONE,
-        }))
+        let c_local = inv_rot * xf.pos;
+        let rel = inv_rot * xf.rot;
+        let half = size * 0.5;
+        let ext = Vec3::new(
+            rel.x_axis.x.abs() * half.x + rel.y_axis.x.abs() * half.y + rel.z_axis.x.abs() * half.z,
+            rel.x_axis.y.abs() * half.x + rel.y_axis.y.abs() * half.y + rel.z_axis.y.abs() * half.z,
+            rel.x_axis.z.abs() * half.x + rel.y_axis.z.abs() * half.y + rel.z_axis.z.abs() * half.z,
+        );
+        Some((c_local - ext, c_local + ext))
     })?;
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = Vec3::splat(f32::NEG_INFINITY);
@@ -4034,9 +4096,11 @@ fn model_bounds(lua: &Lua, r: Ref) -> mlua::Result<(Vec3, Vec3)> {
         hi = hi.max(b);
     }
     if !lo.is_finite() {
-        return Ok((Vec3::ZERO, Vec3::ZERO));
+        return Ok((Xform { pos: Vec3::ZERO, rot }, Vec3::ZERO));
     }
-    Ok((lo, hi))
+    let center_local = (lo + hi) * 0.5;
+    let center_world = rot * center_local;
+    Ok((Xform { pos: center_world, rot }, hi - lo))
 }
 
 fn character_root(d: &Document, player: Ref) -> Option<Vec3> {
@@ -4277,6 +4341,32 @@ fn load_asset(lua: &Lua, id: u64) -> mlua::Result<Ref> {
     Ok(model)
 }
 
+/// Maps an Enum.AssetType name to `(Enum.AccessoryType name, is_layered)`.
+fn accessory_type_info(kind: &str) -> Option<(&'static str, bool)> {
+    Some(match kind {
+        "Hat" => ("Hat", false),
+        "HairAccessory" => ("Hair", false),
+        "FaceAccessory" => ("Face", false),
+        "NeckAccessory" => ("Neck", false),
+        "ShoulderAccessory" => ("Shoulder", false),
+        "FrontAccessory" => ("Front", false),
+        "BackAccessory" => ("Back", false),
+        "WaistAccessory" => ("Waist", false),
+        "TShirtAccessory" => ("TShirt", true),
+        "ShirtAccessory" => ("Shirt", true),
+        "PantsAccessory" => ("Pants", true),
+        "JacketAccessory" => ("Jacket", true),
+        "SweaterAccessory" => ("Sweater", true),
+        "ShortsAccessory" => ("Shorts", true),
+        "LeftShoeAccessory" => ("LeftShoe", true),
+        "RightShoeAccessory" => ("RightShoe", true),
+        "DressSkirtAccessory" => ("DressSkirt", true),
+        "EyebrowAccessory" => ("Eyebrow", true),
+        "EyelashAccessory" => ("Eyelash", true),
+        _ => return None,
+    })
+}
+
 /// The rigid accessory property of a HumanoidDescription an Enum.AssetType
 /// name's ids go in (Hat → HatAccessory, ShoulderAccessory → ShouldersAccessory).
 fn accessory_prop(kind: &str) -> Option<&'static str> {
@@ -4312,18 +4402,24 @@ struct WornDescription {
     /// head, torso, left arm, right arm, left leg, right leg.
     colors: [[u8; 3]; 6],
     scales: [(&'static str, f32); 6],
-    /// (Enum.AssetType name, asset id).
-    items: Vec<(String, u64)>,
+    /// (Enum.AssetType name, asset id, per-accessory adjustment meta).
+    items: Vec<(String, u64, rustudio_account::avatar::AccessoryMeta)>,
 }
 
 impl WornDescription {
     fn from_look(look: &crate::avatar::AvatarLook) -> Self {
         let (c, s) = (look.colors, look.scales);
         let ids = [("Shirt", look.shirt_id), ("Pants", look.pants_id), ("TShirt", look.tshirt_id), ("Face", look.face_id), ("Head", look.head_id)];
-        let items = ids.into_iter().filter_map(|(k, id)| Some((k.to_string(), id?)))
-            .chain(look.body_part_ids.iter().cloned())
-            .chain(look.animations.iter().map(|(k, id, _)| (k.clone(), *id)))
-            .chain(look.accessory_ids.iter().cloned())
+        let dmeta = || rustudio_account::avatar::AccessoryMeta::default();
+        let items = ids
+            .into_iter()
+            .filter_map(|(k, id)| Some((k.to_string(), id?, dmeta())))
+            .chain(look.body_part_ids.iter().map(|(k, id)| (k.clone(), *id, dmeta())))
+            .chain(look.animations.iter().map(|(k, id, _)| (k.clone(), *id, dmeta())))
+            .chain(look.accessory_ids.iter().enumerate().map(|(i, (k, id))| {
+                let meta = look.accessory_meta.get(i).cloned().unwrap_or_default();
+                (k.clone(), *id, meta)
+            }))
             .collect();
         WornDescription {
             r15: look.r15,
@@ -4340,7 +4436,11 @@ impl WornDescription {
             colors: info.colors,
             scales: [("HeightScale", info.height), ("WidthScale", info.width), ("DepthScale", info.depth), ("HeadScale", info.head),
                 ("BodyTypeScale", info.body_type), ("ProportionScale", info.proportion)],
-            items: info.assets.iter().map(|a| (crate::avatar::asset_type_name(&a.type_name, a.type_id), a.id)).collect(),
+            items: info
+                .assets
+                .iter()
+                .map(|a| (crate::avatar::asset_type_name(&a.type_name, a.type_id), a.id, a.meta.clone()))
+                .collect(),
         }
     }
 }
@@ -4389,18 +4489,40 @@ fn description_from_user_id(lua: &Lua, uid: f64) -> mlua::Result<Ref> {
             i.properties.insert(ustr(k), Variant::Float32(v));
         }
         let mut lists: Vec<(&'static str, Vec<String>)> = Vec::new();
-        for (kind, id) in &worn.items {
+        let mut acc_blob: Vec<serde_json::Value> = Vec::new();
+        for (kind, id, meta) in &worn.items {
             if let Some(p) = description_prop(kind) {
                 i.properties.insert(ustr(p), Variant::Int64(*id as i64));
-            } else if let Some(p) = accessory_prop(kind) {
-                match lists.iter_mut().find(|(q, _)| *q == p) {
-                    Some((_, ids)) => ids.push(id.to_string()),
-                    None => lists.push((p, vec![id.to_string()])),
+            } else {
+                if let Some(p) = accessory_prop(kind) {
+                    match lists.iter_mut().find(|(q, _)| *q == p) {
+                        Some((_, ids)) => ids.push(id.to_string()),
+                        None => lists.push((p, vec![id.to_string()])),
+                    }
+                }
+                if let Some((ty, layered)) = accessory_type_info(kind) {
+                    let entry = crate::runtime::domains::avatar::desc::Acc {
+                        asset_id: *id as i64,
+                        ty: ty.to_string(),
+                        layered,
+                        order: meta.order,
+                        puffiness: meta.puffiness,
+                        pos: meta.position,
+                        rot: meta.rotation,
+                        scale: meta.scale,
+                    };
+                    acc_blob.push(entry.to_json());
                 }
             }
         }
         for (p, ids) in lists {
             i.properties.insert(ustr(p), Variant::String(ids.join(",")));
+        }
+        if !acc_blob.is_empty() {
+            i.properties.insert(
+                ustr("AccessoryBlob"),
+                Variant::String(serde_json::Value::Array(acc_blob).to_string()),
+            );
         }
     }
     for (n, part) in BODY_PARTS.into_iter().enumerate() {
@@ -4566,10 +4688,18 @@ pub fn dress_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Result<
                     d.dom.insert(handle, InstanceBuilder::new("Vector3Value").with_name("OriginalPosition").with_property("Value", Variant::Vector3(DV3::new(p.x, p.y, p.z))));
                 }
             }
+            let meta = rustudio_account::avatar::AccessoryMeta {
+                position: a.pos,
+                rotation: a.rot,
+                scale: a.scale,
+                order: a.order,
+                puffiness: a.puffiness,
+            };
             if r15 {
-                crate::avatar::hold_accessory(&mut d.dom, model, acc);
+                crate::avatar::hold_accessory_refined(&mut d.dom, model, acc, &meta);
             } else {
-                crate::avatar::weld_accessory(&mut d.dom, model, acc);
+                let head_scale = glam::Vec3::ONE;
+                crate::avatar::weld_accessory_refined(&mut d.dom, model, acc, head_scale, &meta);
             }
             d.mark_tree(acc);
         }
@@ -6815,10 +6945,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     }
     if key == "LocalTransparencyModifier"
         && (doc::is_a(class, "BasePart")
-            || matches!(
-                class,
-                "Fire" | "Smoke" | "Sparkles" | "Explosion" | "ParticleEmitter" | "Beam" | "Trail"
-            ))
+            || matches!(class, "Fire" | "Smoke" | "Sparkles" | "Explosion" | "ParticleEmitter" | "Beam" | "Trail"))
     {
         // Client-only (never saved): 0 until a script sets it.
         let v = rustudio_render::scene::f32_of(
@@ -6861,15 +6988,48 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     }
     if doc::is_a(class, "Mouse") {
         let inp = world(lua)?.input.clone();
-        let hit = inp.mouse_hit.unwrap_or(Xform {
-            pos: inp.mouse_ray.0 + inp.mouse_ray.1 * 1000.0,
-            rot: glam::Mat3::IDENTITY,
+        let target_filter = world(lua).ok().and_then(|w| match w.d().prop(r, "TargetFilter") {
+            Some(Variant::Ref(tf)) if tf.is_some() && w.d().exists(tf) => Some(tf),
+            _ => None,
         });
+        let ray_rot = |dir: Vec3| -> glam::Mat3 {
+            let f = dir.normalize_or_zero();
+            if f.length_squared() < 1e-6 {
+                return glam::Mat3::IDENTITY;
+            }
+            let up = if f.y.abs() > 0.999 { Vec3::Z } else { Vec3::Y };
+            let right = f.cross(up).normalize_or_zero();
+            let true_up = right.cross(f).normalize_or_zero();
+            glam::Mat3::from_cols(right, true_up, -f)
+        };
+        let rot = ray_rot(inp.mouse_ray.1);
+        let (mouse_target, mouse_hit_pos) = if matches!(key, "Hit" | "hit" | "Target" | "target" | "TargetSurface")
+            && inp.mouse_ray.1.length_squared() > 0.25
+            && (target_filter.is_some() || inp.mouse_target.is_none())
+        {
+            let filter = Filter {
+                list: FilterRefs::from_iter_refs(target_filter.into_iter()),
+                include: false,
+                respect_collide: false,
+                skip_groups: None,
+                ignore_water: true,
+            };
+            match cast(lua, inp.mouse_ray.0, inp.mouse_ray.1 * 10000.0, &filter)? {
+                Some((part, pt, _, _)) => (Some(part), Some(pt)),
+                None => (None, None),
+            }
+        } else {
+            (inp.mouse_target, inp.mouse_hit.map(|h| h.pos))
+        };
+        let hit = Xform {
+            pos: mouse_hit_pos.unwrap_or_else(|| inp.mouse_ray.0 + inp.mouse_ray.1 * 10000.0),
+            rot,
+        };
         return Ok(Some(match key {
             "Hit" | "hit" => cframe_value(lua, hit)?,
             // The face of Target the mouse is over (the hit's nearest face).
             "TargetSurface" => {
-                let face = inp.mouse_target.and_then(|t| {
+                let face = mouse_target.and_then(|t| {
                     let w = world(lua).ok()?;
                     let d = w.d();
                     let txf = rustudio_render::scene::xform_of(d, t)?;
@@ -6889,7 +7049,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 });
                 enum_item(lua, "NormalId", face.unwrap_or("Top"))?
             }
-            "Target" | "target" => match inp.mouse_target {
+            "Target" | "target" => match mouse_target {
                 Some(t) => inst_value(lua, t)?,
                 None => Value::Nil,
             },
@@ -6897,15 +7057,13 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 lua,
                 Xform {
                     pos: inp.mouse_ray.0,
-                    rot: glam::Mat3::IDENTITY,
+                    rot,
                 },
             )?,
-            "UnitRay" => {
-                let t = lua.create_table()?;
-                t.set("Origin", vec3_value(lua, inp.mouse_ray.0)?)?;
-                t.set("Direction", vec3_value(lua, inp.mouse_ray.1)?)?;
-                Value::Table(t)
-            }
+            "UnitRay" => Value::UserData(lua.create_userdata(crate::ltypes::LRay {
+                origin: inp.mouse_ray.0,
+                direction: inp.mouse_ray.1.normalize_or_zero(),
+            })?),
             "X" => Value::Number(inp.mouse_xy[0] as f64),
             "Y" => Value::Number(inp.mouse_xy[1] as f64),
             "ViewSizeX" => Value::Number(inp.view_size[0] as f64),
@@ -7229,6 +7387,94 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             let set: mlua::Function = lua.globals().get("__rs_track_set")?;
             set.call::<bool>((inst_value(lua, r)?, key, value.clone()))
         }
+        ("VehicleSeat", "ThrottleFloat" | "SteerFloat") => {
+            let Some(raw) = num(value) else {
+                return Err(rt_err(format!(
+                    "Unable to assign property {key}. Number expected, got {}",
+                    value.type_name()
+                )));
+            };
+            let f = if raw.is_finite() { (raw as f32).clamp(-1.0, 1.0) } else { 0.0 };
+            let int_key = if key == "ThrottleFloat" { "Throttle" } else { "Steer" };
+            let i_val = if f.abs() >= 0.5 { f.signum() as i32 } else { 0 };
+            let (old_f, old_i) = {
+                let w = world(lua)?;
+                let d = w.d();
+                let of = match d.prop(r, key) {
+                    Some(Variant::Float32(v)) => v,
+                    Some(Variant::Int32(n)) => n as f32,
+                    _ => 0.0,
+                };
+                let oi = match d.prop(r, int_key) {
+                    Some(Variant::Int32(n)) => n,
+                    Some(Variant::Float32(v)) => v as i32,
+                    _ => 0,
+                };
+                (of, oi)
+            };
+            store_prop(lua, r, key, Variant::Float32(f))?;
+            if old_i != i_val {
+                store_prop(lua, r, int_key, Variant::Int32(i_val))?;
+            }
+            let mut w = world(lua)?;
+            if (old_f - f).abs() > 1e-6 {
+                let s = Value::String(lua.create_string(key)?);
+                w.fire(r, "Changed", vec![s]);
+                w.fire(r, &format!("Changed:{key}"), vec![]);
+            }
+            if old_i != i_val {
+                let s = Value::String(lua.create_string(int_key)?);
+                w.fire(r, "Changed", vec![s]);
+                w.fire(r, &format!("Changed:{int_key}"), vec![]);
+            }
+            Ok(true)
+        }
+        ("VehicleSeat", "Throttle" | "Steer") => {
+            let Some(raw) = num(value) else {
+                return Err(rt_err(format!(
+                    "Unable to assign property {key}. Number expected, got {}",
+                    value.type_name()
+                )));
+            };
+            let i_val = if raw.is_finite() {
+                (raw.trunc() as i32).clamp(-1, 1)
+            } else {
+                0
+            };
+            let float_key = if key == "Throttle" { "ThrottleFloat" } else { "SteerFloat" };
+            let f_val = i_val as f32;
+            let (old_i, old_f) = {
+                let w = world(lua)?;
+                let d = w.d();
+                let oi = match d.prop(r, key) {
+                    Some(Variant::Int32(n)) => n,
+                    Some(Variant::Float32(v)) => v as i32,
+                    _ => 0,
+                };
+                let of = match d.prop(r, float_key) {
+                    Some(Variant::Float32(v)) => v,
+                    Some(Variant::Int32(n)) => n as f32,
+                    _ => 0.0,
+                };
+                (oi, of)
+            };
+            store_prop(lua, r, key, Variant::Int32(i_val))?;
+            if (old_f - f_val).abs() > 1e-6 {
+                store_prop(lua, r, float_key, Variant::Float32(f_val))?;
+            }
+            let mut w = world(lua)?;
+            if old_i != i_val {
+                let s = Value::String(lua.create_string(key)?);
+                w.fire(r, "Changed", vec![s]);
+                w.fire(r, &format!("Changed:{key}"), vec![]);
+            }
+            if (old_f - f_val).abs() > 1e-6 {
+                let s = Value::String(lua.create_string(float_key)?);
+                w.fire(r, "Changed", vec![s]);
+                w.fire(r, &format!("Changed:{float_key}"), vec![]);
+            }
+            Ok(true)
+        }
         ("Humanoid", "WalkToPoint") => {
             if let Some(p) = opt_ud::<LVector3>(value) {
                 world(lua)?.requests.move_to.push((r, p.0));
@@ -7344,25 +7590,18 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             none()
         }
         "GetModelCFrame" => {
-            let xf = model_pivot(&*world(lua)?, this);
+            let (xf, _) = model_bounding_box(lua, this)?;
             one(cframe_value(lua, xf)?)
         }
         "GetModelSize" | "GetExtentsSize" => {
-            let (lo, hi) = model_bounds(lua, this)?;
-            one(vec3_value(lua, hi - lo)?)
+            let (_, size) = model_bounding_box(lua, this)?;
+            one(vec3_value(lua, size)?)
         }
         "GetBoundingBox" => {
-            let (lo, hi) = model_bounds(lua, this)?;
-            let rot = model_pivot(&*world(lua)?, this).rot;
+            let (xf, size) = model_bounding_box(lua, this)?;
             Ok(MultiValue::from_iter([
-                cframe_value(
-                    lua,
-                    Xform {
-                        pos: (lo + hi) * 0.5,
-                        rot,
-                    },
-                )?,
-                vec3_value(lua, hi - lo)?,
+                cframe_value(lua, xf)?,
+                vec3_value(lua, size)?,
             ]))
         }
         "TranslateBy" => {
@@ -8195,7 +8434,18 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         rustudio_core::doc::is_a(&i.class, "Model")
                             && i.children().iter().any(|c| d.class_of(*c).is_some_and(|k| k == "Humanoid"))
                     });
-                if !equipped || matches!(d.prop(this, "Enabled"), Some(Variant::Bool(false))) {
+                let requires_handle = !matches!(d.prop(this, "RequiresHandle"), Some(Variant::Bool(false)));
+                let has_handle = d.dom.get_by_ref(this).is_some_and(|i| {
+                    i.children().iter().any(|c| {
+                        d.dom
+                            .get_by_ref(*c)
+                            .is_some_and(|ch| ch.name == "Handle" && rustudio_core::doc::is_a(&ch.class, "BasePart"))
+                    })
+                });
+                if !equipped
+                    || matches!(d.prop(this, "Enabled"), Some(Variant::Bool(false)))
+                    || (requires_handle && !has_handle)
+                {
                     return none();
                 }
             }
@@ -8379,8 +8629,30 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 lua.create_userdata(LVector2(glam::Vec2::new(xy[0], xy[1])))?,
             ))
         }
-        "IsMouseButtonPressed" => one(Value::Boolean(false)),
-        "GetKeysPressed" => one(Value::Table(lua.create_table()?)),
+        "IsMouseButtonPressed" => {
+            let down = opt_ud::<LEnumItem>(&arg(args, 1))
+                .filter(|e| e.enum_type == "UserInputType")
+                .and_then(|e| match e.name.as_str() {
+                    "MouseButton1" => Some(0),
+                    "MouseButton2" => Some(1),
+                    "MouseButton3" => Some(2),
+                    _ => None,
+                })
+                .map(|i| world(lua).map(|w| w.input.mouse_buttons[i]).unwrap_or(false))
+                .unwrap_or(false);
+            one(Value::Boolean(down))
+        }
+        "GetKeysPressed" => {
+            let mut keys: Vec<String> = world(lua)?.keys_down.iter().cloned().collect();
+            keys.sort();
+            let out = lua.create_table_with_capacity(keys.len(), 0)?;
+            let make: Function = lua.globals().get("__rs_input_object")?;
+            for (i, k) in keys.into_iter().enumerate() {
+                let io: Value = make.call(("Begin", "Keyboard", k, 0.0f64, 0.0f64, 0.0f64))?;
+                out.raw_set(i + 1, io)?;
+            }
+            one(Value::Table(out))
+        }
         "RemoveDefaultLoadingScreen" => none(),
         "RegisterKeyframeSequence" | "RegisterActiveKeyframeSequence" => {
             // A temporary content id for the sequence (Studio hands out a hash id).
@@ -8964,6 +9236,34 @@ mod tests {
             local b9 = mk(false) b9.CFrame = CFrame.new(0, 180, -2) weld(a9, b9)
             a9:PivotTo(CFrame.new(2, 180, 0))
             near(b9, 2, 180, -2, "PivotTo")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn get_model_cframe_returns_bounding_box_center_not_primary_part_pos() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local tree = Instance.new("Model", workspace)
+            local base = Instance.new("Part", tree)
+            base.Name = "Base"
+            base.Size = Vector3.new(2, 1, 2)
+            base.CFrame = CFrame.new(0, 0.5, 0)
+            local canopy = Instance.new("Part", tree)
+            canopy.Name = "Canopy"
+            canopy.Size = Vector3.new(10, 6, 10)
+            canopy.CFrame = CFrame.new(0, 13, 0)
+            tree.PrimaryPart = base
+
+            -- Total Y span is [0, 16] => center Y = 8, extents Y = 16 (even though PrimaryPart is at Y = 0.5).
+            local cf = tree:GetModelCFrame()
+            local ext = tree:GetExtentsSize()
+            local bcf, bsz = tree:GetBoundingBox()
+            assert(math.abs(cf.Position.Y - 8) < 1e-3, "GetModelCFrame Y=" .. tostring(cf.Position.Y))
+            assert(math.abs(ext.Y - 16) < 1e-3, "GetExtentsSize Y=" .. tostring(ext.Y))
+            assert(math.abs(bcf.Position.Y - 8) < 1e-3, "GetBoundingBox Y=" .. tostring(bcf.Position.Y))
+            assert(math.abs(bsz.Y - 16) < 1e-3, "GetBoundingBox size Y=" .. tostring(bsz.Y))
         "#).exec().unwrap();
     }
 
@@ -11261,12 +11561,11 @@ end
         );
     }
 
-    /// Roblox's Backpack CoreScript equips with `tool.Parent = Character`:
-    /// on the client that is the character's Humanoid equipping the tool, and
-    /// a move back to the Backpack its unequip, as EquipTool / UnequipTools
-    /// ask for them. Other moves, and the server side, ask for nothing.
+    /// Setting `tool.Parent = Character` on either Client or Server requests
+    /// that character's Humanoid to equip the tool, and moving it back to a
+    /// Backpack requests unequip — matching `Humanoid:EquipTool` / `UnequipTools`.
     #[test]
-    fn client_tool_parent_into_character_asks_to_equip() {
+    fn script_tool_parent_into_character_asks_to_equip_on_both_sides() {
         let run = |side: crate::runtime::Side| {
             let rt = Runtime::new().unwrap();
             let mut w = World::new(Document::new_place(), RunMode::Play);
@@ -11290,10 +11589,10 @@ end
             let requests = std::mem::take(&mut world(&rt.lua).unwrap().requests.equip);
             (requests, humanoid, tool)
         };
-        let (requests, humanoid, tool) = run(crate::runtime::Side::Client);
-        assert_eq!(requests, vec![(humanoid, Some(tool)), (humanoid, None)]);
-        let (requests, _, _) = run(crate::runtime::Side::Server);
-        assert!(requests.is_empty(), "{requests:?}");
+        for side in [crate::runtime::Side::Client, crate::runtime::Side::Server] {
+            let (requests, humanoid, tool) = run(side);
+            assert_eq!(requests, vec![(humanoid, Some(tool)), (humanoid, None)], "side={side:?}");
+        }
     }
 }
 
@@ -11342,7 +11641,7 @@ fn equip_now(lua: &Lua, humanoid: Ref, tool: Option<Ref>) -> mlua::Result<()> {
     Ok(())
 }
 
-/// A client script setting a Tool's Parent: into a character with a
+/// A script setting a Tool's Parent: into a character with a
 /// Humanoid it is that Humanoid's equip, from a character into a Backpack its
 /// unequip, as when the Humanoid itself did it (`Humanoid:EquipTool` /
 /// `UnequipTools`). The play session takes the request the same way: the
@@ -11355,7 +11654,7 @@ fn equip_now(lua: &Lua, humanoid: Ref, tool: Option<Ref>) -> mlua::Result<()> {
 /// the move; None when it is neither.
 pub(crate) fn script_tool_move(lua: &Lua, tool: Ref, new_parent: Ref) -> mlua::Result<Option<(Ref, Option<Ref>)>> {
     let w = world(lua)?;
-    if w.side != Side::Client || w.mode == RunMode::Edit {
+    if w.mode == RunMode::Edit {
         return Ok(None);
     }
     let d = w.d();

@@ -434,13 +434,18 @@ impl StreamEvent {
                         e.as_str()
                             .map(str::to_string)
                             .or_else(|| e.get("type").and_then(|s| s.as_str()).map(str::to_string))
+                            .or_else(|| e.get("code").and_then(|s| s.as_str()).map(str::to_string))
                     })
                     .unwrap_or_else(|| "server_error".to_string());
                 let message = v
                     .get("message")
                     .or_else(|| v.pointer("/error/message"))
+                    .or_else(|| v.get("details"))
+                    .or_else(|| v.get("detail"))
                     .and_then(|s| s.as_str())
-                    .unwrap_or(&code)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != code)
+                    .unwrap_or("")
                     .to_string();
                 Self::Error { code, message }
             }

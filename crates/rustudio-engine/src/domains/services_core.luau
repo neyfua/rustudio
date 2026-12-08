@@ -481,9 +481,9 @@ for _, n in {
 } do
 	M["SafetyService." .. n] = function() end
 end
-M["PermissionsService.GetIsThirdPartyAssetAllowed"] = function() return true end
-M["PermissionsService.GetIsThirdPartyPurchaseAllowed"] = function() return true end
-M["PermissionsService.GetIsThirdPartyTeleportAllowed"] = function() return true end
+M["PermissionsService.GetIsThirdPartyAssetAllowed"] = function() return rs.third_party_asset_allowed() end
+M["PermissionsService.GetIsThirdPartyPurchaseAllowed"] = function() return rs.third_party_purchase_allowed() end
+M["PermissionsService.GetIsThirdPartyTeleportAllowed"] = function() return rs.third_party_teleport_allowed() end
 M["PermissionsService.GetPermissions"] = function() return {} end
 M["PermissionsService.SetPermissions"] = function() end
 

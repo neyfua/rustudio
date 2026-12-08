@@ -304,7 +304,7 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
                     | "Axis" | "SecondaryAxis" | "WorldAxis" | "WorldSecondaryAxis"
             ),
         set_part: doc::is_a(c, "BasePart")
-            && matches!(key, "Position" | "Orientation" | "Rotation" | "BrickColor" | "AssemblyLinearVelocity" | "Velocity"),
+            && matches!(key, "Position" | "Orientation" | "Rotation" | "BrickColor" | "brickColor" | "AssemblyLinearVelocity" | "Velocity"),
         set,
         // (a script-hidden property may yield to a child: the full path)
         plain: plain && !restricted && !prop_hidden_from_scripts(c, key),

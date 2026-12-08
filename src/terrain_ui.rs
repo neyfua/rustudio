@@ -23,6 +23,45 @@ pub const LABEL_W: f32 = 105.0;
 pub const ROW_H: f32 = 24.0;
 pub const ROW_GAP: f32 = 10.0;
 
+fn is_touch_ui(ui: &Ui) -> bool {
+    cfg!(target_os = "android")
+        || rustudio_core::rustudio_settings::mobile_ui()
+        || rustudio_core::rustudio_settings::touch_device()
+        || ui.input(|i| i.has_touch_screen())
+}
+
+fn row_indent(ui: &Ui) -> f32 {
+    if ui.available_width() < 340.0 { 18.0 } else { INDENT }
+}
+
+fn row_label_w(ui: &Ui) -> f32 {
+    if ui.available_width() < 340.0 { 92.0 } else { LABEL_W }
+}
+
+pub(crate) fn tile_layout(avail_w: f32, touch: bool) -> (usize, f32) {
+    if touch {
+        // Stable 3-column grid on mobile drawers (with hysteresis well above
+        // scrollbar width) so opening a tool's settings never flips 4 <-> 3 cols.
+        let cols = if avail_w >= 390.0 {
+            4
+        } else if avail_w >= 210.0 {
+            3
+        } else {
+            2
+        };
+        let tile_w = ((avail_w - 6.0) / cols as f32).clamp(64.0, 96.0);
+        (cols, tile_w)
+    } else {
+        let cols = (((avail_w + 2.0) / 86.0).floor() as usize).max(1);
+        (cols, 86.0)
+    }
+}
+
+pub(crate) fn material_cell_size(avail_w: f32, indent: f32, cols: usize) -> f32 {
+    let inner = (avail_w - indent - 8.0).max(180.0);
+    (inner / cols.max(1) as f32).floor().clamp(36.0, 50.0)
+}
+
 pub fn font() -> FontId {
     FontId::proportional(14.0)
 }
@@ -39,6 +78,7 @@ fn header_font(_ui: &Ui) -> FontId {
 /// The Create / Edit strip: the picked tab has a 2 px accent line on top
 /// and the panel's colour; the strip is a shade lighter.
 pub fn tabs(ui: &mut Ui, names: &[&str], current: &mut usize) -> bool {
+    let touch = is_touch_ui(ui);
     let w = ui.available_width();
     let (r, _) = ui.allocate_exact_size(vec2(w, 31.0), Sense::hover());
     let p = ui.painter();
@@ -61,7 +101,7 @@ pub fn tabs(ui: &mut Ui, names: &[&str], current: &mut usize) -> bool {
             if i > 0 {
                 p.line_segment([tab.left_top(), tab.left_bottom()], Stroke::new(1.0, border()));
             }
-        } else if resp.hovered() {
+        } else if !touch && resp.hovered() {
             p.rect_filled(tab, 0.0, theme::hover_bg());
         }
         p.text(tab.center() + vec2(0.0, 1.0), Align2::CENTER_CENTER, n, font(), theme::text());
@@ -85,12 +125,13 @@ pub struct TileIcon {
 
 pub fn tiles<T: Copy + PartialEq>(ui: &mut Ui, items: &[(T, &str, TileIcon)], current: Option<T>) -> Option<T> {
     let mut clicked = None;
-    // Studio's Grid: 84 × 60 cells, 2 px apart, floor((W + 2) / 86) across.
-    let cols = (((ui.available_width() + 2.0) / 86.0).floor() as usize).max(1);
-    let tile = vec2(86.0, 60.0);
+    let touch = is_touch_ui(ui);
+    let avail_w = ui.available_width();
+    let (cols, tile_w) = tile_layout(avail_w, touch);
+    let tile = vec2(tile_w, 60.0);
     let left = ui.min_rect().min.x + 3.0;
     for row in items.chunks(cols) {
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), tile.y + 2.0), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(vec2(avail_w, tile.y + 2.0), Sense::hover());
         for (i, (t, name, icon)) in row.iter().enumerate() {
             let tr = Rect::from_min_size(pos2(left + i as f32 * tile.x, r.min.y + 1.0), tile);
             let resp = ui.interact(tr, ui.id().with(("te_tile", name)), Sense::click());
@@ -98,7 +139,7 @@ pub fn tiles<T: Copy + PartialEq>(ui: &mut Ui, items: &[(T, &str, TileIcon)], cu
             let on = current == Some(*t);
             if on {
                 p.rect_filled(tr, 3.0, tile_on());
-            } else if resp.hovered() {
+            } else if !touch && resp.hovered() {
                 p.rect_filled(tr, 3.0, theme::hover_bg());
             }
             let ic = Rect::from_center_size(pos2(tr.center().x, tr.min.y + 21.0), Vec2::splat(26.0));
@@ -119,6 +160,7 @@ pub fn tiles<T: Copy + PartialEq>(ui: &mut Ui, items: &[(T, &str, TileIcon)], cu
 /// A section header ("Brush Settings") with its chevron; click folds it.
 /// Returns whether it is open.
 pub fn section(ui: &mut Ui, title: &str) -> bool {
+    let indent = row_indent(ui);
     let id = ui.id().with(("te_section", title));
     let mut open = ui.data_mut(|d| *d.get_persisted_mut_or_insert_with(id, || true));
     ui.add_space(4.0);
@@ -128,25 +170,28 @@ pub fn section(ui: &mut Ui, title: &str) -> bool {
         ui.data_mut(|d| d.insert_persisted(id, open));
     }
     let p = ui.painter();
-    let chev = Rect::from_center_size(pos2(r.min.x + 17.0, r.center().y), Vec2::splat(14.0));
+    let chev_x = (indent - 11.0).max(8.0);
+    let chev = Rect::from_center_size(pos2(r.min.x + chev_x, r.center().y), Vec2::splat(14.0));
     rustudio_engine::ti::paint(p, chev, if open { "chevron-down" } else { "chevron-right" }, theme::text());
-    p.text(pos2(r.min.x + INDENT, r.center().y), Align2::LEFT_CENTER, title, header_font(ui), Color32::WHITE);
+    p.text(pos2(r.min.x + indent, r.center().y), Align2::LEFT_CENTER, title, header_font(ui), Color32::WHITE);
     open
 }
 
 /// One settings row: the label in its column (top aligned) and `add`'s
 /// controls in the rest, `h` tall.
 pub fn row<R>(ui: &mut Ui, label: &str, h: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let indent = row_indent(ui);
+    let label_w = row_label_w(ui);
     let w = ui.available_width();
     let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     ui.painter().text(
-        pos2(r.min.x + INDENT, r.min.y + ROW_H * 0.5 - 1.0),
+        pos2(r.min.x + indent, r.min.y + ROW_H * 0.5 - 1.0),
         Align2::LEFT_CENTER,
         label,
         font(),
         theme::text(),
     );
-    let ctl = Rect::from_min_max(pos2(r.min.x + INDENT + LABEL_W, r.min.y), pos2(r.max.x - 8.0, r.max.y));
+    let ctl = Rect::from_min_max(pos2(r.min.x + indent + label_w, r.min.y), pos2(r.max.x - 8.0, r.max.y));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ctl).layout(egui::Layout::left_to_right(egui::Align::Min)));
     let out = add(&mut child);
     ui.add_space(ROW_GAP);
@@ -155,8 +200,9 @@ pub fn row<R>(ui: &mut Ui, label: &str, h: f32, add: impl FnOnce(&mut Ui) -> R) 
 
 /// A label on its own line across the panel ("Source Material").
 pub fn caption(ui: &mut Ui, label: &str) {
+    let indent = row_indent(ui);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
-    ui.painter().text(pos2(r.min.x + INDENT, r.center().y), Align2::LEFT_CENTER, label, font(), theme::text());
+    ui.painter().text(pos2(r.min.x + indent, r.center().y), Align2::LEFT_CENTER, label, font(), theme::text());
     ui.add_space(4.0);
 }
 
@@ -169,6 +215,7 @@ pub enum Seg {
 /// Studio's segmented control: an outlined bar split evenly, the picked
 /// segment filled. Text segments are 24 tall, icon ones 52.
 pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, opts: &[(T, Seg)]) -> bool {
+    let touch = is_touch_ui(ui);
     let icons = opts.iter().any(|(_, s)| matches!(s, Seg::Icon(_)));
     let h = if icons { 52.0 } else { ROW_H };
     let w = ui.available_width();
@@ -188,7 +235,7 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, opts: &[(T, Se
         let p = ui.painter();
         if *value == *v {
             p.rect_filled(sr, 0.0, selected());
-        } else if resp.hovered() {
+        } else if !touch && resp.hovered() {
             p.rect_filled(sr, 0.0, theme::hover_bg());
         }
         if i > 0 {
@@ -290,6 +337,7 @@ pub fn slider(ui: &mut Ui, id: &str, value: &mut f32, range: (f32, f32), step: f
 
 /// Studio's checkbox: an outlined 18 px square, white with a dark tick when on.
 pub fn checkbox(ui: &mut Ui, value: &mut bool, text: Option<&str>) -> bool {
+    let touch = is_touch_ui(ui);
     let tw = text.map(|t| text_w(ui, t, &font()) + 10.0).unwrap_or(0.0);
     let (r, resp) = ui.allocate_exact_size(vec2(22.0 + tw, ROW_H - 2.0), Sense::click());
     let b = Rect::from_center_size(pos2(r.min.x + 9.0, r.center().y), Vec2::splat(17.0));
@@ -298,7 +346,7 @@ pub fn checkbox(ui: &mut Ui, value: &mut bool, text: Option<&str>) -> bool {
         p.rect_filled(b, 3.0, Color32::WHITE);
         rustudio_engine::ti::paint(p, b.shrink(2.0), "check", if theme::is_dark() { theme::panel() } else { theme::selection_text() });
     } else {
-        p.rect_stroke(b, 3.0, Stroke::new(1.0, if resp.hovered() { theme::text_dim() } else { border() }), StrokeKind::Inside);
+        p.rect_stroke(b, 3.0, Stroke::new(1.0, if !touch && resp.hovered() { theme::text_dim() } else { border() }), StrokeKind::Inside);
     }
     if let Some(t) = text {
         p.text(pos2(b.max.x + 10.0, r.center().y), Align2::LEFT_CENTER, t, font(), theme::text());
@@ -363,13 +411,15 @@ pub fn seed_field(ui: &mut Ui, id: &str, value: &mut i64) -> bool {
 /// The full-width blue button (Generate, Fill, Create …), or the grey
 /// disabled one (Clear All Terrain while there is none).
 pub fn primary(ui: &mut Ui, text: &str, enabled: bool) -> bool {
-    let w = ui.available_width() - INDENT - 8.0;
+    let touch = is_touch_ui(ui);
+    let indent = row_indent(ui);
+    let w = (ui.available_width() - indent - 8.0).max(80.0);
     ui.horizontal(|ui| {
-        ui.add_space(INDENT);
+        ui.add_space(indent);
         let (r, resp) = ui.allocate_exact_size(vec2(w, 32.0), if enabled { Sense::click() } else { Sense::hover() });
         let p = ui.painter();
         let (bg, fg) = if enabled {
-            { let bg = if resp.hovered() { Color32::from_rgb(78, 117, 255) } else { theme::accent() }; (bg, theme::text_on(bg)) }
+            { let bg = if !touch && resp.hovered() { Color32::from_rgb(78, 117, 255) } else { theme::accent() }; (bg, theme::text_on(bg)) }
         } else {
             (selected(), theme::text_dim())
         };
@@ -383,9 +433,10 @@ pub fn primary(ui: &mut Ui, text: &str, enabled: bool) -> bool {
 /// A grey bordered box for an image (Import's Heightmap / Colormap):
 /// shows the file name once one is picked; click to choose.
 pub fn image_box(ui: &mut Ui, name: Option<&str>, preview: Option<&egui::TextureHandle>) -> egui::Response {
+    let touch = is_touch_ui(ui);
     let (r, resp) = ui.allocate_exact_size(vec2(100.0, 100.0), Sense::click());
     let p = ui.painter();
-    p.rect_filled(r, 0.0, if resp.hovered() { theme::hover_bg() } else { field() });
+    p.rect_filled(r, 0.0, if !touch && resp.hovered() { theme::hover_bg() } else { field() });
     if let Some(t) = preview {
         p.image(t.id(), r.shrink(2.0), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
     } else if let Some(n) = name {
@@ -396,20 +447,23 @@ pub fn image_box(ui: &mut Ui, name: Option<&str>, preview: Option<&egui::Texture
     resp
 }
 
-/// The material grid: 48 px cells, six across, each a lit ball in the
-/// material's colour; the picked one outlined in the accent blue.
+/// The material grid: up to 50 px cells, six across (shrinking cleanly on
+/// narrower mobile drawers so the 6th column never clips), each a lit ball in
+/// the material's colour; the picked one outlined in the accent blue.
 /// Returns the material clicked.
 pub fn material_grid(ui: &mut Ui, id: &str, items: &[u8], current: u8) -> Option<u8> {
-    let cell = 50.0;
+    let touch = is_touch_ui(ui);
+    let indent = row_indent(ui);
     let cols = 6usize;
+    let cell = material_cell_size(ui.available_width(), indent, cols);
     let mut out = None;
     for (ri, row) in items.chunks(cols).enumerate() {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), cell), Sense::hover());
         for (ci, m) in row.iter().enumerate() {
-            let cr = Rect::from_min_size(pos2(r.min.x + INDENT + ci as f32 * cell, r.min.y), Vec2::splat(cell)).shrink(1.0);
+            let cr = Rect::from_min_size(pos2(r.min.x + indent + ci as f32 * cell, r.min.y), Vec2::splat(cell)).shrink(1.0);
             let resp = ui.interact(cr, ui.id().with((id, ri, ci)), Sense::click());
             let p = ui.painter();
-            p.rect_filled(cr, 4.0, if resp.hovered() { theme::hover_bg() } else { field() });
+            p.rect_filled(cr, 4.0, if !touch && resp.hovered() { theme::hover_bg() } else { field() });
             let r = cell * 0.42;
             if let Some(tex) = textured_ball(ui.ctx(), *m) {
                 let br = Rect::from_center_size(cr.center(), Vec2::splat(r * 2.0));
@@ -420,7 +474,12 @@ pub fn material_grid(ui: &mut Ui, id: &str, items: &[u8], current: u8) -> Option
             }
             let stroke = if *m == current { Stroke::new(1.0, theme::accent()) } else { Stroke::new(1.0, border()) };
             p.rect_stroke(cr, 4.0, stroke, StrokeKind::Inside);
-            if resp.on_hover_text(rustudio_core::terrain::material_name(*m)).clicked() {
+            let clicked = if touch {
+                resp.clicked()
+            } else {
+                resp.on_hover_text(rustudio_core::terrain::material_name(*m)).clicked()
+            };
+            if clicked {
                 out = Some(*m);
             }
         }
@@ -601,5 +660,35 @@ mod seg_tests {
         frame(vec![press(false)], &mut a, &mut b, &mut second);
         frame(vec![], &mut a, &mut b, &mut second);
         assert_eq!((a, b), (0, 1), "only the clicked bar changes");
+    }
+
+    #[test]
+    fn mobile_tile_grid_is_stable_across_scrollbar_width_changes() {
+        // Without scrollbar (~342dp) and with scrollbar (~330dp), mobile drawers
+        // must stay pinned at 3 columns instead of jumping 4 <-> 3 on every tap.
+        let (cols_no_bar, w_no_bar) = tile_layout(342.0, true);
+        let (cols_with_bar, w_with_bar) = tile_layout(330.0, true);
+        assert_eq!(cols_no_bar, 3);
+        assert_eq!(cols_with_bar, 3);
+        assert!(cols_no_bar as f32 * w_no_bar <= 342.0);
+        assert!(cols_with_bar as f32 * w_with_bar <= 330.0);
+
+        // Desktop keeps exact 86dp 4-column layout.
+        assert_eq!(tile_layout(350.0, false), (4, 86.0));
+    }
+
+    #[test]
+    fn mobile_material_grid_fits_six_columns_without_clipping() {
+        for avail_w in [270.0_f32, 300.0, 320.0, 336.0] {
+            let indent = if avail_w < 340.0 { 18.0 } else { INDENT };
+            let cell = material_cell_size(avail_w, indent, 6);
+            assert!(
+                indent + 6.0 * cell <= avail_w,
+                "6 material balls (cell={cell}) at indent={indent} overflow avail_w={avail_w}"
+            );
+            assert!(cell >= 36.0);
+        }
+        // Desktop stays at 50dp cells.
+        assert_eq!(material_cell_size(360.0, INDENT, 6), 50.0);
     }
 }

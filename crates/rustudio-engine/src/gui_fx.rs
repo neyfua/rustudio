@@ -518,35 +518,163 @@ impl Walk<'_, '_> {
         }
     }
 
-    /// Frame.Style ChatBlue / ChatGreen / ChatRed: textures/ui/dialog_*.png
-    /// (40 px, 10 px corners) 9-sliced over the frame (offline Studio: the image
-    /// fills the frame's box exactly, its 6 px bar on the left).
-    pub(super) fn chat_frame(&mut self, style: u32, rect: Rect, me: &Down) {
-        let file = match style {
-            4 => "rbxasset://textures/ui/dialog_green.png",
-            5 => "rbxasset://textures/ui/dialog_red.png",
-            _ => "rbxasset://textures/ui/dialog_blue.png",
-        };
-        let Some((tex, size)) = self.gui.texture(self.ctx, self.input.store, self.input.doc_dir, file) else {
-            return;
+    /// 9-sliced Roblox built-in `Frame.Style` / `GuiButton.Style` image helper.
+    /// Returns `true` if the texture loaded and was pushed, `false` if the
+    /// asset was unavailable so callers can render a crisp vector fallback.
+    pub(super) fn nine_slice_texture(
+        &mut self,
+        file: &str,
+        corner_px: f32,
+        rect: Rect,
+        me: &Down,
+        tint_mul: [f32; 3],
+    ) -> bool {
+        let Some((tex, size)) =
+            self.gui.texture(self.ctx, self.input.store, self.input.doc_dir, file)
+        else {
+            return false;
         };
         let (iw, ih) = (size[0] as f32, size[1] as f32);
-        let c = 10.0f32.min(rect.width() * 0.5).min(rect.height() * 0.5);
-        let a = (me.alpha * 255.0) as u8;
-        let col = Color32::from_rgba_unmultiplied((me.tint[0] * 255.0) as u8, (me.tint[1] * 255.0) as u8, (me.tint[2] * 255.0) as u8, a);
+        if iw <= 0.0 || ih <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return true;
+        }
+        let c = (corner_px * me.scale)
+            .min(rect.width() * 0.5)
+            .min(rect.height() * 0.5);
+        let u_slice = (corner_px / iw).min(0.5);
+        let v_slice = (corner_px / ih).min(0.5);
+        let a = (me.alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        let col = Color32::from_rgba_unmultiplied(
+            (me.tint[0] * tint_mul[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+            (me.tint[1] * tint_mul[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+            (me.tint[2] * tint_mul[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+            a,
+        );
         let xs = [rect.min.x, rect.min.x + c, rect.max.x - c, rect.max.x];
         let ys = [rect.min.y, rect.min.y + c, rect.max.y - c, rect.max.y];
-        let us = [0.0, 10.0 / iw, 1.0 - 10.0 / iw, 1.0];
-        let vs = [0.0, 10.0 / ih, 1.0 - 10.0 / ih, 1.0];
+        let us = [0.0, u_slice, 1.0 - u_slice, 1.0];
+        let vs = [0.0, v_slice, 1.0 - v_slice, 1.0];
         let mut mesh = egui::epaint::Mesh::with_texture(tex);
         for j in 0..3 {
             for i in 0..3 {
-                let r = Rect::from_min_max(egui::pos2(xs[i], ys[j]), egui::pos2(xs[i + 1], ys[j + 1]));
-                let uv = Rect::from_min_max(egui::pos2(us[i], vs[j]), egui::pos2(us[i + 1], vs[j + 1]));
+                let r = Rect::from_min_max(
+                    egui::pos2(xs[i], ys[j]),
+                    egui::pos2(xs[i + 1], ys[j + 1]),
+                );
+                if r.width() <= 0.0 || r.height() <= 0.0 {
+                    continue;
+                }
+                let uv = Rect::from_min_max(
+                    egui::pos2(us[i], vs[j]),
+                    egui::pos2(us[i + 1], vs[j + 1]),
+                );
                 mesh.add_rect_with_uv(r, uv, col);
             }
         }
         self.push_item(Shape::Mesh(mesh.into()), me);
+        true
+    }
+
+    /// Frame.Style ChatBlue (1) / ChatGreen (4) / ChatRed (5) / DropShadow (6):
+    /// 9-sliced Roblox studio UI textures (`dialog_*.png` 40x40 with 10 px
+    /// corners, `newBkg_square.png` 40x40 with 10 px corners + drop shadow).
+    pub(super) fn styled_frame(&mut self, style: u32, rect: Rect, me: &Down) {
+        let (file, corner_px, fallback_col, fallback_alpha, fallback_r) = match style {
+            4 => ("rbxasset://textures/ui/dialog_green.png", 10.0, [0.18, 0.55, 0.25], 0.90, 6.0),
+            5 => ("rbxasset://textures/ui/dialog_red.png", 10.0, [0.65, 0.18, 0.18], 0.90, 6.0),
+            6 => ("rbxasset://textures/ui/newBkg_square.png", 10.0, [50.0 / 255.0; 3], 179.0 / 255.0, 0.0),
+            _ => ("rbxasset://textures/ui/dialog_blue.png", 10.0, [0.16, 0.42, 0.72], 0.90, 6.0),
+        };
+        if self.nine_slice_texture(file, corner_px, rect, me, [1.0, 1.0, 1.0]) {
+            return;
+        }
+        // Fallback when Studio UI textures aren't present on disk (e.g. headless tests).
+        let draw_rect = if style == 6 { rect.shrink(6.0 * me.scale) } else { rect };
+        if draw_rect.width() <= 0.0 || draw_rect.height() <= 0.0 {
+            return;
+        }
+        let col = rgba(
+            [
+                fallback_col[0] * me.tint[0],
+                fallback_col[1] * me.tint[1],
+                fallback_col[2] * me.tint[2],
+            ],
+            fallback_alpha * me.alpha,
+        );
+        self.push_item(
+            Shape::rect_filled(draw_rect, fallback_r * me.scale, col),
+            me,
+        );
+    }
+
+    /// GuiButton.Style RobloxButtonDefault (1) / RobloxButton (2) /
+    /// RobloxRoundButton (3) / RobloxRoundDefaultButton (4) /
+    /// RobloxRoundDropdownButton (5): Roblox's 9-sliced button textures
+    /// (`btn_white.png`, `btn_grey.png`, `btn_newGrey*.png`, `btn_newBlue*.png`,
+    /// `btn_newWhite*.png`).
+    pub(super) fn styled_button(
+        &mut self,
+        style: u32,
+        rect: Rect,
+        hovered: bool,
+        pressed: bool,
+        me: &Down,
+    ) {
+        let (file, corner_px, fallback_col, fallback_r) = match style {
+            1 => ("rbxasset://textures/ui/btn_white.png", 8.0, [0.88, 0.88, 0.88], 4.0),
+            2 => ("rbxasset://textures/ui/btn_grey.png", 8.0, [0.45, 0.45, 0.45], 4.0),
+            3 => (
+                if hovered && !pressed {
+                    "rbxasset://textures/ui/btn_newGreyGlow.png"
+                } else {
+                    "rbxasset://textures/ui/btn_newGrey.png"
+                },
+                7.0,
+                [132.0 / 255.0; 3],
+                4.0,
+            ),
+            4 => (
+                if hovered && !pressed {
+                    "rbxasset://textures/ui/btn_newBlueGlow.png"
+                } else {
+                    "rbxasset://textures/ui/btn_newBlue.png"
+                },
+                7.0,
+                [90.0 / 255.0, 142.0 / 255.0, 233.0 / 255.0],
+                4.0,
+            ),
+            5 => (
+                if hovered && !pressed {
+                    "rbxasset://textures/ui/btn_newWhiteGlow.png"
+                } else {
+                    "rbxasset://textures/ui/btn_newWhite.png"
+                },
+                7.0,
+                [0.95, 0.95, 0.95],
+                4.0,
+            ),
+            _ => return,
+        };
+        let mul = if pressed { [0.85, 0.85, 0.85] } else { [1.0, 1.0, 1.0] };
+        if self.nine_slice_texture(file, corner_px, rect, me, mul) {
+            return;
+        }
+        let draw_rect = rect.shrink(2.0 * me.scale);
+        if draw_rect.width() <= 0.0 || draw_rect.height() <= 0.0 {
+            return;
+        }
+        let col = rgba(
+            [
+                fallback_col[0] * mul[0] * me.tint[0],
+                fallback_col[1] * mul[1] * me.tint[1],
+                fallback_col[2] * mul[2] * me.tint[2],
+            ],
+            me.alpha,
+        );
+        self.push_item(
+            Shape::rect_filled(draw_rect, fallback_r * me.scale, col),
+            me,
+        );
     }
 
     fn push_item(&mut self, shape: Shape, dn: &Down) {

@@ -5773,7 +5773,7 @@ fn doc_node_to_lua(lua: &Lua, node: &DocNode) -> LuaResult<Table> {
 fn doc_value_to_lua(lua: &Lua, v: &DocValue) -> LuaResult<Value> {
     match v {
         DocValue::Bool(b) => Ok(Value::Boolean(*b)),
-        DocValue::Int(n) => Ok(Value::Integer(*n)),
+        DocValue::Int(n) => Ok(rustudio_engine::lua_int(*n)),
         DocValue::Float(f) => Ok(Value::Number(*f)),
         DocValue::String(s) | DocValue::Ref(s) => Ok(Value::String(lua.create_string(s)?)),
         DocValue::Vector3([x, y, z]) => {
@@ -5796,7 +5796,7 @@ fn doc_value_to_lua(lua: &Lua, v: &DocValue) -> LuaResult<Value> {
 fn lua_to_doc_value(val: Value) -> LuaResult<Option<DocValue>> {
     match val {
         Value::Boolean(b) => Ok(Some(DocValue::Bool(b))),
-        Value::Integer(n) => Ok(Some(DocValue::Int(n))),
+        Value::Integer(n) => Ok(Some(DocValue::Int(n as i64))),
         Value::Number(f) if f.is_finite() => Ok(Some(DocValue::Float(f))),
         Value::String(s) => Ok(Some(DocValue::String(s.to_str()?.to_string()))),
         Value::Table(t) => {

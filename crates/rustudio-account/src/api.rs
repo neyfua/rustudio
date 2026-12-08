@@ -699,6 +699,11 @@ impl Client {
         crate::cloud::create_place(&self.session, &crate::Endpoints::default(), universe, name)
     }
 
+    /// Renames an existing place this account can edit.
+    pub fn rename_place(&self, place: u64, name: &str) -> Result<()> {
+        crate::cloud::rename_place(&self.session, &crate::Endpoints::default(), place, name)
+    }
+
     /// Saves or publishes a place through the signed-in session and returns
     /// the confirmed revision number. The place ID identifies the upload target.
     pub fn publish_place(

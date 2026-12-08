@@ -117,7 +117,10 @@ impl Editor {
     /// Bound plugin shortcuts pressed this frame fire their action /
     /// button (not while a text field has the keyboard).
     pub fn plugin_shortcut_keys(&mut self, ctx: &egui::Context) {
-        if self.plugin_bar.shortcuts.open || ctx.egui_wants_keyboard_input() {
+        if self.plugin_bar.shortcuts.open
+            || ctx.egui_wants_keyboard_input()
+            || self.plugin_ui.has_text_focus()
+        {
             return;
         }
         let labels = self.plugin_bar.shortcuts.labels();

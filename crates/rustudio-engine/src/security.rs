@@ -657,8 +657,13 @@ pub fn check_set_quality(lua: &Lua) -> mlua::Result<()> {
 pub fn check_create(lua: &Lua, class: &str) -> mlua::Result<()> {
     // Identity only: rustudio's Lua wraps Instance.new (assets_cloud
     // gates), so the nearest frame says nothing; no engine Lua makes Players.
-    if class == "Player" {
-        if let Some(cap) = (Req { legacy: WRITE_PLAYER, sandbox: 0 }).missing(current(lua)) {
+    let req = match class {
+        "Player" => Some(Req { legacy: WRITE_PLAYER, sandbox: 0 }),
+        "NetworkClient" => Some(Req { legacy: PLUGIN, sandbox: 0 }),
+        _ => None,
+    };
+    if let Some(req) = req {
+        if let Some(cap) = req.missing(current(lua)) {
             let th = lua.current_thread();
             let l = state_of(&th);
             let rust = caller_is_internal(l).is_none() && unsafe { ffi::lua_mainthread(l) == l };

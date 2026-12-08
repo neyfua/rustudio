@@ -1753,7 +1753,11 @@ impl Editor {
                 r.is_error = true;
                 r
             }
-            Op::Shot { .. } => ToolResult::error("The screenshot didn't come back"),
+            Op::Shot { .. } => ToolResult::error(if self.app_suspended {
+                "The screenshot didn't come back because Rustudio is in the background; bring Rustudio to the foreground and retry"
+            } else {
+                "The screenshot didn't come back"
+            }),
             Op::Play { want: true } => ToolResult::error(format!("Play didn't start in 2 minutes ({}); read_output may say why", self.mcp_mode())),
             Op::Play { want: false } => ToolResult::error("Play didn't stop in a minute"),
             Op::Input { .. } => ToolResult::error("The input wasn't all sent in time"),
@@ -1776,6 +1780,11 @@ impl Editor {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn mcp_poll_shot(&mut self, ctx: &egui::Context, save: Option<PathBuf>, requested: &mut bool, settled: &mut bool, asked: Instant) -> Option<ToolResult> {
+        // Never submit GPU readback / screenshot commands while iOS or Android
+        // is suspended with no surface.
+        if self.app_suspended {
+            return None;
+        }
         if !*requested {
             let ready = self.game.viewport_rect.is_positive()
                 && !self.place_loading()

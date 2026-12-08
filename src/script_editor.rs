@@ -2006,7 +2006,19 @@ impl Editor {
         // ----------------------------------------- Code Canvas + Overview Ruler + Bottom Problems Drawer + Status Footer
         let mobile = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
         let touch_scroll_mode = mobile && !self.mobile_ui.script_touch_select;
-        let full_avail = ui.available_rect_before_wrap();
+        let zoom = ui.ctx().zoom_factor().max(0.5);
+        let ime_h_raw = crate::android_bridge::ime_height_dp(ui.ctx().pixels_per_point());
+        let ime_h = ime_h_raw / zoom;
+        let screen_rect = ui.ctx().content_rect();
+        let ime_visible_bottom = if ime_h > 0.0 {
+            (screen_rect.bottom() - ime_h - 4.0).max(screen_rect.top() + 56.0)
+        } else {
+            screen_rect.bottom()
+        };
+        let mut full_avail = ui.available_rect_before_wrap();
+        if ime_h > 0.0 {
+            full_avail.max.y = full_avail.max.y.min(ime_visible_bottom).max(full_avail.min.y + 40.0);
+        }
         let compact_mobile = mobile && full_avail.height() < 180.0;
         let footer_h = if compact_mobile { 0.0 } else { 22.0 };
         let problems_h = if !compact_mobile && buf.show_diags && !all_diags.is_empty() {
@@ -3086,7 +3098,13 @@ impl Editor {
         if focused && !buf.autocomplete.open && !(compact_mobile && code_rect.height() < 120.0) {
             if let (Some(cb), Some(cr)) = (cursor_byte, caret_rect) {
                 if let Some(sig) = analysis::signature_help_at(&buf.text, cb, &buf.analysis) {
-                    decor::paint_signature_popup(ui.ctx(), cr, &sig);
+                    let mut sig_cr = cr;
+                    if ime_h > 0.0 && sig_cr.min.y > ime_visible_bottom - 4.0 {
+                        let h = sig_cr.height();
+                        sig_cr.min.y = (ime_visible_bottom - 4.0).max(screen_rect.top() + 34.0);
+                        sig_cr.max.y = sig_cr.min.y + h;
+                    }
+                    decor::paint_signature_popup(ui.ctx(), sig_cr, &sig);
                 }
             }
         }
@@ -3324,9 +3342,12 @@ impl Editor {
                 }
             }
 
-            // Render floating completion popup anchored at the caret.
+            // Render floating completion popup anchored at the caret (clamped above mobile IME).
+            let popup_caret = caret_rect.map(|cr| {
+                clamp_autocomplete_anchor(cr, screen_rect, ime_h_raw, zoom, b.autocomplete.items.len())
+            });
             let clicked = if ac_cfg.enabled {
-                autocomplete::show_popup(ui.ctx(), editor_id, caret_rect, &mut b.autocomplete, &font, &ac_colors)
+                autocomplete::show_popup(ui.ctx(), editor_id, popup_caret, &mut b.autocomplete, &font, &ac_colors)
             } else {
                 None
             };
@@ -3630,6 +3651,49 @@ fn word_at_byte(text: &str, byte: usize) -> String {
         e += 1;
     }
     text.get(s..e).unwrap_or("").to_string()
+}
+
+fn clamp_autocomplete_anchor(
+    caret: egui::Rect,
+    screen: egui::Rect,
+    ime_h_raw: f32,
+    zoom: f32,
+    item_count: usize,
+) -> egui::Rect {
+    if ime_h_raw <= 0.0 || item_count == 0 {
+        return caret;
+    }
+    const ROW_H: f32 = 22.0;
+    const MAX_ROWS: usize = 10;
+    const POPUP_W: f32 = 340.0;
+    let ime_h = ime_h_raw / zoom.max(0.5);
+    let visible_bottom = (screen.bottom() - ime_h - 4.0).max(screen.top() + 56.0);
+    let raw_bottom = (screen.bottom() - ime_h_raw - 4.0).max(screen.top() + 56.0);
+    let raw_avail_h = (raw_bottom - screen.top() - 8.0).max(ROW_H + 6.0);
+    let raw_max_rows = ((raw_avail_h - 6.0) / ROW_H).floor().max(1.0) as usize;
+    let visible_rows = item_count.min(MAX_ROWS).min(raw_max_rows);
+    let popup_h = visible_rows as f32 * ROW_H + 6.0;
+    let popup_w = POPUP_W.min((screen.width() - 16.0).max(160.0));
+
+    if caret.bottom() + 2.0 + popup_h <= visible_bottom {
+        return caret;
+    }
+    let desired_top = if caret.top() - popup_h - 2.0 >= screen.top() + 4.0 {
+        (caret.top() - popup_h - 2.0).min((visible_bottom - popup_h).max(screen.top() + 4.0))
+    } else {
+        (visible_bottom - popup_h).max(screen.top() + 4.0)
+    };
+    let mut x = caret.left();
+    if desired_top + popup_h > caret.top() && desired_top < caret.bottom() {
+        if caret.right() + 12.0 + popup_w <= screen.right() - 4.0 {
+            x = caret.right() + 12.0;
+        }
+    }
+    let anchor_bottom = desired_top - 2.0;
+    egui::Rect::from_min_max(
+        egui::pos2(x, anchor_bottom - caret.height()),
+        egui::pos2(x + caret.width(), anchor_bottom),
+    )
 }
 
 #[cfg(test)]

@@ -231,7 +231,7 @@ impl Thread {
             None
         };
 
-        let mut out = Vec::new();
+        let mut out: Vec<ApiMessage> = Vec::new();
         for (mi, msg) in self.messages.iter().enumerate() {
             if msg.role == "user" {
                 let mut text = msg.text.clone();
@@ -241,18 +241,27 @@ impl Thread {
                     }
                 }
                 if !text.trim().is_empty() {
-                    out.push(ApiMessage {
-                        role: "user".into(),
-                        content: vec![ContentBlock::Text { text }],
-                    });
+                    let block = ContentBlock::Text { text };
+                    if out.last().is_some_and(|prev| prev.role == "user") {
+                        out.last_mut().unwrap().content.push(block);
+                    } else {
+                        out.push(ApiMessage {
+                            role: "user".into(),
+                            content: vec![block],
+                        });
+                    }
                 }
             } else if msg.role == "assistant" {
                 let mut blocks = Vec::new();
+                // Upstream Anthropic/Roblox rejects Thinking blocks with missing or
+                // empty signatures (e.g. if an earlier turn errored mid-thinking).
                 if !msg.thinking.is_empty() {
-                    blocks.push(ContentBlock::Thinking {
-                        thinking: msg.thinking.clone(),
-                        signature: msg.thinking_signature.clone().unwrap_or_default(),
-                    });
+                    if let Some(sig) = msg.thinking_signature.as_deref().filter(|s| !s.is_empty()) {
+                        blocks.push(ContentBlock::Thinking {
+                            thinking: msg.thinking.clone(),
+                            signature: sig.to_string(),
+                        });
+                    }
                 }
                 if !msg.text.is_empty() {
                     blocks.push(ContentBlock::Text {
@@ -261,40 +270,44 @@ impl Thread {
                 }
                 let mut completed_tools = Vec::new();
                 for (ti, tc) in msg.tool_calls.iter().enumerate() {
+                    // Never emit a dangling ToolUse without a matching ToolResult
+                    // (e.g. from an interrupted or errored mid-stream turn), which
+                    // causes upstream `api_status_error` / HTTP 400 on future turns.
+                    if !matches!(
+                        tc.status,
+                        ToolCallStatus::Done | ToolCallStatus::Error | ToolCallStatus::Denied
+                    ) {
+                        continue;
+                    }
                     blocks.push(ContentBlock::ToolUse {
                         id: tc.id.clone(),
                         name: tc.name.clone(),
                         input: tc.input.clone(),
                         thought_signature: tc.thought_signature.clone(),
                     });
-                    if matches!(
-                        tc.status,
-                        ToolCallStatus::Done | ToolCallStatus::Error | ToolCallStatus::Denied
-                    ) {
-                        let keep_img = latest_img_loc == Some((mi, ti));
-                        let mut content: Vec<J> = tc
-                            .result_content
-                            .iter()
-                            .filter(|b| {
-                                keep_img || b.get("type").and_then(|v| v.as_str()) != Some("image")
-                            })
-                            .cloned()
-                            .collect();
-                        if content.is_empty() {
-                            let fallback = if tc.output_preview.trim().is_empty() {
-                                "[Tool completed]".to_string()
-                            } else {
-                                tc.output_preview.clone()
-                            };
-                            content.push(json!({ "type": "text", "text": fallback }));
-                        }
-                        completed_tools.push(ContentBlock::ToolResult {
-                            id: tc.id.clone(),
-                            name: tc.name.clone(),
-                            content,
-                            is_error: Some(tc.is_error || tc.status == ToolCallStatus::Denied),
-                        });
+                    let keep_img = latest_img_loc == Some((mi, ti));
+                    let mut content: Vec<J> = tc
+                        .result_content
+                        .iter()
+                        .filter(|b| {
+                            keep_img || b.get("type").and_then(|v| v.as_str()) != Some("image")
+                        })
+                        .cloned()
+                        .collect();
+                    if content.is_empty() {
+                        let fallback = if tc.output_preview.trim().is_empty() {
+                            "[Tool completed]".to_string()
+                        } else {
+                            tc.output_preview.clone()
+                        };
+                        content.push(json!({ "type": "text", "text": fallback }));
                     }
+                    completed_tools.push(ContentBlock::ToolResult {
+                        id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        content,
+                        is_error: Some(tc.is_error || tc.status == ToolCallStatus::Denied),
+                    });
                 }
                 if !blocks.is_empty() {
                     out.push(ApiMessage {
@@ -1337,24 +1350,18 @@ impl Editor {
                 self.assistant.quota = Some(q);
             }
             WorkerEvt::TurnSendError { request_id, message } => {
-                let matches = self
+                let stream_loc = self
                     .assistant
                     .stream
                     .as_ref()
-                    .is_some_and(|s| s.request_id == request_id);
-                if matches {
+                    .filter(|s| s.request_id == request_id)
+                    .map(|s| (s.thread_id.clone(), s.msg_index));
+                if let Some((thread_id, msg_index)) = stream_loc {
                     self.assistant.stream = None;
+                    log::warn!(target: "rustudio::assistant", "Turn send error: {message}");
                     self.assistant.last_error = Some(message);
-                    // Remove empty placeholder assistant message if nothing arrived.
-                    if let Some(t) = self.assistant.active_thread_mut() {
-                        if t.messages.last().is_some_and(|m| {
-                            m.role == "assistant"
-                                && m.text.is_empty()
-                                && m.thinking.is_empty()
-                                && m.tool_calls.is_empty()
-                        }) {
-                            t.messages.pop();
-                        }
+                    if let Some(t) = self.assistant.threads.iter_mut().find(|t| t.id == thread_id) {
+                        cleanup_failed_assistant_turn(t, msg_index);
                     }
                     self.assistant.save_store();
                 }
@@ -1627,7 +1634,16 @@ impl Editor {
                 finish_turn = true;
             }
             StreamEvent::Error { code, message } => {
-                error_msg = Some(format!("Roblox Assistant error ({code}): {message}"));
+                log::warn!(
+                    target: "rustudio::assistant",
+                    "Roblox Assistant stream error: code={code} message={message}"
+                );
+                let msg = if message.is_empty() || message == code {
+                    format!("Roblox Assistant error ({code}) — upstream error, try sending again.")
+                } else {
+                    format!("Roblox Assistant error ({code}): {message}")
+                };
+                error_msg = Some(msg);
                 finish_turn = true;
             }
             StreamEvent::Unknown(_) => {}
@@ -1656,6 +1672,9 @@ impl Editor {
             }
             if let Some(err) = error_msg {
                 self.assistant.last_error = Some(err);
+                if let Some(t) = self.assistant.threads.iter_mut().find(|t| t.id == thread_id) {
+                    cleanup_failed_assistant_turn(t, msg_index);
+                }
             } else {
                 let has_tools = self
                     .assistant
@@ -3142,7 +3161,8 @@ fn summarize_tool_content(content: &[J]) -> String {
     }
     let joined = parts.join("\n");
     if joined.len() > 2400 {
-        format!("{}… ({} chars)", &joined[..2400], joined.len())
+        let end = joined.floor_char_boundary(2400);
+        format!("{}… ({} chars)", &joined[..end], joined.len())
     } else {
         joined
     }
@@ -3158,6 +3178,27 @@ fn make_thread_title(prompt: &str) -> String {
         "New chat".into()
     } else {
         title
+    }
+}
+
+/// Cleans up an assistant message whose stream aborted with an error: drops any
+/// half-streamed, never-executed tool calls so they don't spin forever or
+/// poison subsequent turns, and removes the message entirely if nothing remains.
+fn cleanup_failed_assistant_turn(thread: &mut Thread, msg_index: usize) {
+    let Some(msg) = thread.messages.get_mut(msg_index) else {
+        return;
+    };
+    if msg.role != "assistant" {
+        return;
+    }
+    msg.tool_calls.retain(|tc| {
+        matches!(
+            tc.status,
+            ToolCallStatus::Done | ToolCallStatus::Error | ToolCallStatus::Denied
+        )
+    });
+    if msg.text.is_empty() && msg.thinking.is_empty() && msg.tool_calls.is_empty() {
+        thread.messages.remove(msg_index);
     }
 }
 
@@ -3294,5 +3335,83 @@ mod tests {
         assert_eq!(mime, "image/jpeg");
         let bytes = base64_decode(&jpg_b64).expect("decode failed");
         assert!(bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+    }
+
+    #[test]
+    fn failed_stream_cleanup_and_to_api_messages_never_poison_thread() {
+        let mut t = Thread::new(AssistantMode::Agent);
+        t.messages.push(ChatMessage {
+            id: "u1".into(),
+            role: "user".into(),
+            text: "make me a sword".into(),
+            thinking: String::new(),
+            thinking_signature: None,
+            tool_calls: Vec::new(),
+            model_name: None,
+            context_note: None,
+            thinking_expanded: false,
+        });
+        // Simulated mid-stream `api_status_error`: unsigned thinking + partial text
+        // + half-streamed `ask_questions` still in `Running`.
+        t.messages.push(ChatMessage {
+            id: "a1".into(),
+            role: "assistant".into(),
+            text: "I want to make sure I fix the right thing.".into(),
+            thinking: "partial thought without signature".into(),
+            thinking_signature: None,
+            tool_calls: vec![ToolCallRecord {
+                id: "call_q".into(),
+                name: "ask_questions".into(),
+                input: json!({}),
+                thought_signature: None,
+                status: ToolCallStatus::Running,
+                output_preview: String::new(),
+                result_content: Vec::new(),
+                is_error: false,
+                expanded: false,
+            }],
+            model_name: Some("Assistant/test".into()),
+            context_note: None,
+            thinking_expanded: false,
+        });
+
+        // Even before cleanup, to_api_messages must strip unsigned Thinking and
+        // dangling Running ToolUse blocks so upstream API never gets HTTP 400.
+        let before = t.to_api_messages(false);
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[1].role, "assistant");
+        assert_eq!(before[1].content.len(), 1);
+        assert!(matches!(&before[1].content[0], ContentBlock::Text { .. }));
+
+        // Cleanup removes the stuck spinning tool call while keeping streamed text.
+        cleanup_failed_assistant_turn(&mut t, 1);
+        assert_eq!(t.messages.len(), 2);
+        assert!(t.messages[1].tool_calls.is_empty());
+
+        // An assistant turn with ONLY a half-streamed tool call is popped completely,
+        // and a follow-up user message merges cleanly rather than creating invalid history.
+        t.messages.push(ChatMessage {
+            id: "a2".into(),
+            role: "assistant".into(),
+            text: String::new(),
+            thinking: String::new(),
+            thinking_signature: None,
+            tool_calls: vec![ToolCallRecord {
+                id: "call_q2".into(),
+                name: "ask_questions".into(),
+                input: json!({}),
+                thought_signature: None,
+                status: ToolCallStatus::Running,
+                output_preview: String::new(),
+                result_content: Vec::new(),
+                is_error: false,
+                expanded: false,
+            }],
+            model_name: None,
+            context_note: None,
+            thinking_expanded: false,
+        });
+        cleanup_failed_assistant_turn(&mut t, 2);
+        assert_eq!(t.messages.len(), 2);
     }
 }

@@ -1303,7 +1303,7 @@ pub fn show_toasts(
                 show_secs,
                 fade_secs,
             } => {
-                if *started_at_secs <= 0.0 {
+                if *started_at_secs <= 0.0 || *started_at_secs > now + 1.0 {
                     *started_at_secs = now;
                 }
                 let elapsed = (now - *started_at_secs).max(0.0);

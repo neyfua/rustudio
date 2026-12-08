@@ -12,6 +12,9 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
     <uses-feature android:name="android.hardware.vulkan.level" android:version="0" android:required="false" />
@@ -25,6 +28,7 @@
         android:extractNativeLibs="true"
         android:hardwareAccelerated="true"
         android:largeHeap="true"
+        android:resizeableActivity="true"
         android:allowBackup="true">
 
         <activity
@@ -33,8 +37,9 @@
             android:exported="true"
             android:launchMode="singleTask"
             android:screenOrientation="fullUser"
+            android:resizeableActivity="true"
             android:windowSoftInputMode="adjustNothing|stateHidden"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|layoutDirection"
+            android:configChanges="mcc|mnc|locale|touchscreen|orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|layoutDirection|colorMode"
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
 
             <meta-data
@@ -67,5 +72,15 @@
                 <data android:pathPattern=".*\\.rbxmx" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name="io.github.rippelz.rustudio.KeepAliveService"
+            android:exported="false"
+            android:stopWithTask="true"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the active Rustudio 3D editor session, unsaved place state, and Team Create connection alive while switching between apps." />
+        </service>
     </application>
 </manifest>

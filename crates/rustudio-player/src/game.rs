@@ -83,6 +83,14 @@ pub struct Game {
     pub multi_touch: crate::touch::MultiTouchTracker,
     pub(crate) multi_touch_active_frame: bool,
     pub(crate) multi_touch_frame_events: Vec<(crate::touch::TouchEvent, bool)>,
+    /// Native hotbar slot captured by an active touch finger (`touch_id -> (start_slot, cur_pos)`).
+    pub(crate) hotbar_touch_slot: std::collections::HashMap<u32, (usize, egui::Pos2)>,
+    /// Native hotbar slots tapped via direct touch this frame (drained in `game_viewport`).
+    pub(crate) pending_hotbar_touch_slots: Vec<usize>,
+    /// Native hotbar slot drag-to-reorder moves `(from, to)` queued via touch this frame.
+    pub(crate) pending_hotbar_slot_moves: Vec<(usize, usize)>,
+    /// Active mouse drag source slot index on the native hotbar.
+    pub(crate) hotbar_mouse_drag: Option<usize>,
     /// A key (or a console's mouse) was used on a device without them.
     pub input_flip: InputFlip,
     /// The modifier keys last frame (LeftAlt, Shift and Ctrl count as keys
@@ -112,7 +120,7 @@ pub struct Game {
     /// `update_game_mouse`).
     pub right_pan: bool,
     pub render_state: Option<egui_wgpu::RenderState>,
-    pub renderer: Option<Renderer>,
+    pub renderer: Option<Box<Renderer>>,
     pub(crate) automatic_quality: rustudio_render::quality::Automatic,
     pub(crate) quality_frame_at: Option<(rustudio_core::time::Instant, bool)>,
     pub(crate) quality_cpu_ms: f32,
@@ -271,6 +279,17 @@ impl Game {
         if self.device.is_none() && self.force_native_touch {
             return true;
         }
+        #[cfg(target_os = "android")]
+        if rustudio_core::android_ffi::is_chromeos() && !rustudio_core::rustudio_settings::mobile_ui() {
+            return false;
+        }
+        #[cfg(target_os = "ios")]
+        if rustudio_core::ios_ffi::is_ipad()
+            && rustudio_core::ios_ffi::has_hardware_keyboard()
+            && !rustudio_core::rustudio_settings::mobile_ui()
+        {
+            return false;
+        }
         self.device.is_none()
             && (cfg!(any(target_os = "android", target_os = "ios"))
                 || (cfg!(target_arch = "wasm32")
@@ -315,7 +334,7 @@ impl Game {
             }
             None => Default::default(),
         };
-        if d.simulated && !(d.flags.keyboard && d.flags.mouse) && self.input_flip != InputFlip::None {
+        if (d.simulated || self.native_touch_mode()) && !(d.flags.keyboard && d.flags.mouse) && self.input_flip != InputFlip::None {
             d.flip = true;
             d.flags.keyboard = true;
             d.flags.mouse = true;
@@ -396,7 +415,7 @@ impl Game {
             // The driver's pipeline cache from the last run, before the
             // first pipelines are made (pipeline_cache.rs).
             rustudio_render::pipeline_cache::init(&rs.device, &rs.adapter.get_info(), rustudio_core::assets::cache_dir());
-            Renderer::with_caps(&rs.device, &rs.queue, &caps)
+            Renderer::with_caps_boxed(&rs.device, &rs.queue, &caps)
         });
         Self {
             phys: Default::default(),
@@ -435,6 +454,10 @@ impl Game {
             multi_touch: Default::default(),
             multi_touch_active_frame: false,
             multi_touch_frame_events: Vec::new(),
+            hotbar_touch_slot: std::collections::HashMap::new(),
+            pending_hotbar_touch_slots: Vec::new(),
+            pending_hotbar_slot_moves: Vec::new(),
+            hotbar_mouse_drag: None,
             input_flip: InputFlip::None,
             mods_prev: egui::Modifiers::NONE,
             controller_on: false,
@@ -610,7 +633,9 @@ impl Game {
             let pressed = |on: bool, was: bool| on && !was;
             let mod_down = pressed(mods.alt, self.mods_prev.alt) || pressed(mods.shift, self.mods_prev.shift) || pressed(mods.ctrl, self.mods_prev.ctrl);
             self.mods_prev = mods;
-            if (!taps.is_empty() || mod_down) && !self.controller_on && self.device.as_ref().is_some_and(|v| !v.device.flags().keyboard) {
+            let can_flip = self.device.as_ref().is_some_and(|v| !v.device.flags().keyboard)
+                || self.native_touch_mode();
+            if (!taps.is_empty() || mod_down) && !self.controller_on && can_flip {
                 self.input_flip = InputFlip::Key;
             }
             // The open menu takes the keys (R, L); the game hears none.
@@ -904,6 +929,69 @@ impl Game {
         );
     }
 
+    /// Drops per-place GPU and CPU caches (part textures, material texture
+    /// arrays, mesh pool slabs, terrain chunks/voxels, lighting/skybox state,
+    /// skinning slots, and geometry/collision/audio caches) when switching to
+    /// another place, then returns freed heap pages to the OS.
+    pub fn reset_place_caches(&mut self) {
+        rustudio_render::render_thread::wait();
+        if self.play.is_none() {
+            if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
+                renderer.reset_for_new_place(rs);
+            }
+        }
+        self.scene = Scene::default();
+        self.draw_cache = Default::default();
+        self.vf_scene = Scene::viewport_frames();
+        self.vf_draw_cache = Default::default();
+        self.vf_draws_asset_gen = 0;
+        self.draws_asset_gen = 0;
+        self.draw_stats = [0; 4];
+        self.clothing_meshes.clear();
+        self.wrap_meshes.clear();
+        self.wrap_warned.clear();
+        self.meshes = Default::default();
+        self.textures = Default::default();
+        self.highlight_index = None;
+        self.forcefield_index = None;
+        self.effects = Default::default();
+        self.terrain_tris = 0;
+        self.terrain_drawn = None;
+        self.terrain_grid_sig = None;
+        self.terrain_shared = None;
+        self.terrain_params_dirty = true;
+        self.terrain_params_gen = u64::MAX;
+        self.terrain_present = [false; 23];
+        self.terrain_grass_chunks.clear();
+        self.terrain_grass_built.clear();
+        self.terrain_grass_density = -1.0;
+        self.terrain_grass_length = -1.0;
+        self.terrain_water_look = None;
+        self.terrain_brushed = None;
+        self.terrain_lod = Default::default();
+        self.terrain_lod_meshes.clear();
+        self.env_probe = Default::default();
+        self.lighting.reset_for_new_place();
+
+        rustudio_core::assets::clear_mesh_triangles_cache();
+        rustudio_core::mesh_bvh::clear_cache();
+        rustudio_physics::physics::clear_caches();
+        rustudio_engine::gui::clear_measured_cache();
+        rustudio_engine::runtime::domains::media::clear_pcm_cache();
+
+        // Compact optional GUI/WorldGui/PostFx caches for the previous place
+        // and clear any transient OS memory-pressure step-down latch.
+        rustudio_render::gpu_health::clear_memory_pressure();
+        rustudio_render::gpu_health::bump_pressure_epoch();
+
+        // On memory-constrained platforms, drop raw in-memory asset byte
+        // copies too (they reload fast from local disk cache / studio_vfs).
+        #[cfg(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))]
+        self.assets.trim_memory();
+
+        rustudio_core::heap::trim();
+    }
+
     /// Compact one-line subsystem memory breakdown for iOS Jetsam diagnostics.
     pub fn memory_detail(&self) -> String {
         let render = self
@@ -1179,5 +1267,21 @@ mod native_safe_inset_tests {
         };
         let xf = rustudio_render::scene::xform_of(&g.doc, cam_ref).expect("Camera CFrame");
         assert!((xf.pos - Vec3::new(-12.0, 34.0, 56.0)).length() < 1e-3);
+    }
+
+    #[test]
+    fn native_touch_mode_allows_keyboard_input_flip() {
+        let mut g = Game::new(None);
+        g.force_native_touch = true;
+        g.viewport_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        assert!(g.native_touch_mode());
+        let d0 = g.device_input();
+        assert!(d0.flags.touch && !d0.flags.keyboard);
+
+        g.input_flip = InputFlip::Key;
+        let d1 = g.device_input();
+        assert!(d1.flip);
+        assert!(d1.flags.keyboard && d1.flags.mouse);
+        assert_eq!(d1.flags.preferred, rustudio_core::devices::Preferred::KeyboardAndMouse);
     }
 }

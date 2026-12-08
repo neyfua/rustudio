@@ -368,6 +368,12 @@ impl Editor {
                     } else {
                         (roots.clone(), Vec::new(), Vec::new(), Vec::new())
                     };
+                    // Solve character rig joints (Motor6D / AccessoryWeld)
+                    // before AABB + MoveTo so R15 / NPC rigs with stale limb
+                    // CFrames snap together instead of piling at origin.
+                    if !world.is_empty() {
+                        insert::pose_rigs(&mut dom, &world);
+                    }
                     // Placement: only what goes into Workspace, and not when it
                     // was dropped on an Explorer row (Studio keeps the
                     // model's own position there).

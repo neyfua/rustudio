@@ -21,6 +21,7 @@ use crate::anim_editor::theme::AceTheme;
 pub enum ControlPanelAction {
     None,
     OpenClipMenu(Pos2),
+    OpenClipSelector(Pos2),
     PlayheadChanged,
     EditingLengthChanged(Tick),
 }
@@ -47,9 +48,38 @@ pub fn show_control_panel(
             Stroke::new(1.0, theme.border),
         );
         // Compact left-column transport for Split View / narrow mobile panels:
-        // clip `⋯` menu on the left + all 7 transport controls neatly distributed.
-        let menu_w = 20.0;
-        let menu_rect = Rect::from_min_size(panel_rect.min, Vec2::new(menu_w, TIMELINE_HEIGHT));
+        // clip selector `▼` + clip `⋯` menu on the left + all 7 transport controls.
+        let sel_w = 18.0;
+        let menu_w = 18.0;
+        let sel_rect = Rect::from_min_size(panel_rect.min, Vec2::new(sel_w, TIMELINE_HEIGHT));
+        let sel_resp = ui
+            .interact(sel_rect, ui.id().with("clip_selector_btn_compact"), Sense::click())
+            .on_hover_text("Switch Animation");
+        if sel_resp.hovered() || state.menus.show_clip_selector {
+            ui.painter().rect_filled(
+                sel_rect.shrink(2.0),
+                CornerRadius::same(3),
+                theme.scrollbar_hover,
+            );
+        }
+        paint_down_chevron(
+            ui.painter(),
+            sel_rect.center(),
+            if sel_resp.hovered() || state.menus.show_clip_selector {
+                theme.text
+            } else {
+                theme.dimmed_text
+            },
+        );
+        if sel_resp.clicked() {
+            action =
+                ControlPanelAction::OpenClipSelector(Pos2::new(sel_rect.min.x, sel_rect.max.y));
+        }
+
+        let menu_rect = Rect::from_min_size(
+            Pos2::new(sel_rect.max.x, panel_rect.min.y),
+            Vec2::new(menu_w, TIMELINE_HEIGHT),
+        );
         let menu_resp = ui
             .interact(menu_rect, ui.id().with("clip_menu_btn_compact"), Sense::click())
             .on_hover_text("Animation Clip Menu");
@@ -85,8 +115,8 @@ pub fn show_control_panel(
             (5, "skip_end_c", "Jump to End", false),
             (6, "loop_c", "Toggle Looping", is_looping),
         ];
-        let rem_w = (panel_rect.width() - menu_w - 2.0).max(20.0);
-        let btn_w = (rem_w / compact_btns.len() as f32).clamp(16.0, 24.0);
+        let rem_w = (panel_rect.width() - sel_w - menu_w - 2.0).max(20.0);
+        let btn_w = (rem_w / compact_btns.len() as f32).clamp(15.0, 24.0);
         let start_x = menu_rect.max.x + ((rem_w - btn_w * compact_btns.len() as f32) * 0.5).max(0.0);
         for (slot, &(icon_idx, id_key, tooltip, active)) in compact_btns.iter().enumerate() {
             let b_rect = Rect::from_min_size(
@@ -167,9 +197,10 @@ pub fn show_control_panel(
         Vec2::new(TIME_DISPLAY_WIDTH, TIMELINE_HEIGHT),
     );
 
-    // 1. AnimationClipDropdown
-    if let Some(menu_pos) = draw_clip_dropdown(ui, dropdown_rect, state, theme) {
-        action = ControlPanelAction::OpenClipMenu(menu_pos);
+    // 1. AnimationClipDropdown (clip selector + clip menu)
+    let clip_action = draw_clip_dropdown(ui, dropdown_rect, state, theme);
+    if clip_action != ControlPanelAction::None {
+        action = clip_action;
     }
 
     // 2. MediaControls (7 x 24x24 buttons)
@@ -186,20 +217,32 @@ pub fn show_control_panel(
     action
 }
 
+fn paint_down_chevron(painter: &egui::Painter, c: Pos2, color: Color32) {
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(c.x - 3.5, c.y - 1.5),
+            Pos2::new(c.x + 3.5, c.y - 1.5),
+            Pos2::new(c.x, c.y + 2.5),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
 fn draw_clip_dropdown(
     ui: &mut egui::Ui,
     rect: Rect,
     state: &EditorState,
     theme: &AceTheme,
-) -> Option<Pos2> {
+) -> ControlPanelAction {
     let menu_btn_w = 22.0;
     let btn_rect = Rect::from_min_size(
         Pos2::new(rect.max.x - menu_btn_w, rect.min.y),
         Vec2::new(menu_btn_w, rect.height()),
     );
-    let label_rect = Rect::from_min_max(
-        Pos2::new(rect.min.x + 6.0, rect.min.y),
-        Pos2::new(btn_rect.min.x - 2.0, rect.max.y),
+    let selector_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x + 2.0, rect.min.y + 2.0),
+        Pos2::new((btn_rect.min.x - 2.0).max(rect.min.x + 18.0), rect.max.y - 2.0),
     );
 
     let clip_name = state
@@ -220,13 +263,51 @@ fn draw_clip_dropdown(
         clip_name.to_string()
     };
 
-    let painter = ui.painter().with_clip_rect(label_rect);
-    painter.text(
+    let sel_resp = ui
+        .interact(
+            selector_rect,
+            ui.id().with("clip_selector_dropdown"),
+            Sense::click(),
+        )
+        .on_hover_text(format!("{display_name} — Switch Animation"));
+
+    let sel_bg = if sel_resp.hovered() || state.menus.show_clip_selector {
+        theme.scrollbar_hover
+    } else {
+        theme.scrollbar_control
+    };
+    ui.painter()
+        .rect_filled(selector_rect, CornerRadius::same(3), sel_bg);
+
+    let chevron_w = 14.0;
+    let label_rect = Rect::from_min_max(
+        Pos2::new(selector_rect.min.x + 5.0, selector_rect.min.y),
+        Pos2::new(
+            (selector_rect.max.x - chevron_w).max(selector_rect.min.x + 6.0),
+            selector_rect.max.y,
+        ),
+    );
+    let label_painter = ui.painter().with_clip_rect(label_rect);
+    label_painter.text(
         Pos2::new(label_rect.min.x, label_rect.center().y),
         Align2::LEFT_CENTER,
         &display_name,
         FontId::proportional(theme.font_size_track - 1.0),
         theme.text,
+    );
+
+    let chevron_center = Pos2::new(
+        selector_rect.max.x - chevron_w * 0.5,
+        selector_rect.center().y,
+    );
+    paint_down_chevron(
+        ui.painter(),
+        chevron_center,
+        if sel_resp.hovered() || state.menus.show_clip_selector {
+            theme.text
+        } else {
+            theme.dimmed_text
+        },
     );
 
     let resp = ui
@@ -255,10 +336,12 @@ fn draw_clip_dropdown(
         Stroke::new(1.0, theme.border),
     );
 
-    if resp.clicked() {
-        Some(Pos2::new(rect.min.x, rect.max.y))
+    if sel_resp.clicked() {
+        ControlPanelAction::OpenClipSelector(Pos2::new(selector_rect.min.x, rect.max.y))
+    } else if resp.clicked() {
+        ControlPanelAction::OpenClipMenu(Pos2::new(btn_rect.min.x, rect.max.y))
     } else {
-        None
+        ControlPanelAction::None
     }
 }
 
@@ -589,15 +672,20 @@ fn draw_compact_time_edit(
     theme: &AceTheme,
 ) -> Option<String> {
     let buf_id = id.with("buf");
+    let prev_buf = ui.data(|d| d.get_temp::<String>(buf_id));
+    let had_buf = prev_buf.is_some();
     let is_focused = ui.memory(|m| m.has_focus(id));
-    let mut text = if is_focused {
-        ui.data_mut(|d| {
-            d.get_temp::<String>(buf_id)
-                .unwrap_or_else(|| display_value.to_string())
-        })
+    // Preserve the in-progress buffer even when focus was surrendered earlier in
+    // the same frame (e.g. tapping Hide Keyboard on iOS/Android) so the typed
+    // value commits instead of silently reverting to `display_value`.
+    let mut text = if is_focused || had_buf {
+        prev_buf.unwrap_or_else(|| display_value.to_string())
     } else {
         display_value.to_string()
     };
+
+    let enter_key = ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let escape_key = ui.input(|i| i.key_pressed(egui::Key::Escape));
 
     let resp = ui.put(
         rect,
@@ -609,16 +697,32 @@ fn draw_compact_time_edit(
             .margin(egui::Margin::symmetric(2, 1)),
     );
 
-    if resp.gained_focus() || resp.has_focus() {
-        ui.data_mut(|d| d.insert_temp(buf_id, text.clone()));
+    if escape_key && (resp.has_focus() || resp.lost_focus() || had_buf) {
+        ui.data_mut(|d| d.remove::<String>(buf_id));
+        if resp.has_focus() {
+            ui.memory_mut(|m| m.surrender_focus(id));
+        }
+        return None;
     }
 
-    let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    if enter_pressed || resp.lost_focus() {
+    let enter_submit = enter_key && (resp.has_focus() || resp.lost_focus() || is_focused);
+    let lost_or_blurred = resp.lost_focus() || (had_buf && !resp.has_focus() && !resp.gained_focus());
+    if enter_submit || lost_or_blurred {
         ui.data_mut(|d| d.remove::<String>(buf_id));
+        if resp.has_focus() {
+            ui.memory_mut(|m| m.surrender_focus(id));
+        }
+        if enter_submit {
+            crate::android_bridge::hide_keyboard_now();
+        }
         if text != display_value {
             return Some(text);
         }
+        return None;
+    }
+
+    if resp.gained_focus() || resp.has_focus() {
+        ui.data_mut(|d| d.insert_temp(buf_id, text.clone()));
     }
     None
 }

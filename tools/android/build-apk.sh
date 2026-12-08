@@ -3,6 +3,7 @@
 # (no Gradle required).
 #
 #   tools/android/build-apk.sh                 # arm64-v8a release APK (real devices)
+#   tools/android/build-apk.sh --arm32         # armeabi-v7a 32-bit ARM release APK
 #   tools/android/build-apk.sh --x86_64        # x86_64 APK (local Android emulator)
 #   tools/android/build-apk.sh --universal     # arm64-v8a + x86_64 APK
 #   tools/android/build-apk.sh --profile agent # faster incremental build profile
@@ -23,6 +24,10 @@ while [ "$#" -gt 0 ]; do
         --arm64)
             ABIS=("arm64-v8a")
             OUT_SUFFIX="arm64-v8a"
+            ;;
+        --arm32|--armeabi-v7a)
+            ABIS=("armeabi-v7a")
+            OUT_SUFFIX="armeabi-v7a"
             ;;
         --x86_64)
             ABIS=("x86_64")
@@ -110,6 +115,13 @@ for ABI in "${ABIS[@]}"; do
             CARGO_LINKER_VAR="CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
             SYSROOT_TRIPLE="aarch64-linux-android"
             ;;
+        armeabi-v7a)
+            RUST_TARGET="armv7-linux-androideabi"
+            CLANG_PREFIX="armv7a-linux-androideabi${API_LEVEL}"
+            ENV_KEY="armv7_linux_androideabi"
+            CARGO_LINKER_VAR="CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER"
+            SYSROOT_TRIPLE="arm-linux-androideabi"
+            ;;
         x86_64)
             RUST_TARGET="x86_64-linux-android"
             CLANG_PREFIX="x86_64-linux-android${API_LEVEL}"
@@ -178,13 +190,13 @@ if [ -d "$ROOT/plugins" ]; then
     cp -R "$ROOT/plugins" "$STAGE/assets/resources/plugins"
 fi
 
-# 5. Compile Java activity -> DEX.
-echo "==> Compiling RustudioActivity.java -> classes.dex"
+# 5. Compile Java sources -> DEX.
+echo "==> Compiling Android Java sources -> classes.dex"
 javac \
     --release 11 \
     -classpath "$ANDROID_JAR" \
     -d "$STAGE/classes" \
-    "$ROOT/tools/android/java/io/github/rippelz/rustudio/RustudioActivity.java"
+    "$ROOT"/tools/android/java/io/github/rippelz/rustudio/*.java
 
 "$BUILD_TOOLS/d8" \
     --min-api "$API_LEVEL" \

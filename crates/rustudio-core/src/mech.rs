@@ -509,9 +509,7 @@ pub const EXPLOSION_LIFETIME_BASE_S: f32 = 3.0; // Explosion auto-cleanup base d
 pub const EXPLOSION_MIN_TIMESCALE: f32 = 0.01; // minimum TimeScale divisor for Explosion auto-cleanup
 pub const EXPLOSION_CRATER_BOUND_MAX: f32 = 128_004.0; // Explosion terrain crater upper coordinate guard
 pub const EXPLOSION_CRATER_BOUND_MIN: f32 = -128_000.0; // Explosion terrain crater lower coordinate guard
-pub const EXPLOSION_PUSH: f32 = 0.0004; // legacy fallback constant
-pub const EXPLOSION_MAX_SPEED: f32 = 150.0; // legacy fallback constant
-pub const EXPLOSION_FLASH_S: f32 = 0.6; // legacy fallback constant
+pub const EXPLOSION_FLASH_S: f32 = 0.6; // legacy 2D flash timer (unused by 3D ExplosionEmitter)
 pub const CHAT_SHOW_S: f32 = 30.0; // chat lines stay over the viewport this long (estimated)
 pub const THUMB_PENDING_RETRIES: u32 = 5; // an rbxthumb:// thumbnail the API reports Pending is asked for again this many times (Roblox retries Pending items; the count is estimated)
 pub const THUMB_PENDING_WAIT_S: f32 = 1.0; // first wait before asking again, doubling each time (estimated)
@@ -1378,13 +1376,17 @@ impl PhysicalProperties {
             .copied();
         let (_, density, elasticity, friction, ew, fw) =
             row.unwrap_or(("Plastic", 0.7, 0.5, 0.3, 1.0, 1.0));
+        let acoustic_absorption = match name {
+            "Plastic" => 0.3,
+            _ => DEFAULT_ACOUSTIC_ABSORPTION,
+        };
         PhysicalProperties {
             density,
             friction,
             elasticity,
             friction_weight: fw,
             elasticity_weight: ew,
-            acoustic_absorption: DEFAULT_ACOUSTIC_ABSORPTION,
+            acoustic_absorption,
             default: false,
         }
     }

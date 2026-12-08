@@ -49,7 +49,7 @@ use rustudio_core::math::Xform;
 use crate::runtime::*;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Kind {
+pub enum Kind {
     Bool,
     Number(f64, f64),
     Int(f64, f64),
@@ -347,6 +347,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             rt_err(format!("Unable to assign property {key}. Vector3 expected, got {}", value.type_name()))
         })?;
         store_prop(lua, r, key, Variant::Vector3(rbx_dom_weak::types::Vector3::new(v.x, v.y, v.z)))?;
+        if let Ok(doc_id) = world(lua).map(|w| w.d().id) {
+            rustudio_physics::physics::live::queue_air_impulse(doc_id, r, v);
+        }
         return Ok(true);
     }
     Ok(false)
@@ -474,6 +477,51 @@ fn skateboards(lua: &Lua) -> mlua::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Export every `ControlState`'s declared field schema `(cs_ref, [(name, kind, default_val)])`
+/// from this side's document so the owning client can replicate server-declared
+/// fields (e.g. `AvatarAbilities` custom ability fields like `Interact` / `Carry`).
+pub fn export_schemas(lua: &Lua) -> Vec<(Ref, Vec<(String, Kind, Val)>)> {
+    let Ok(id) = world(lua).map(|w| w.d().id) else { return Vec::new() };
+    STATES.with(|s| {
+        s.borrow()
+            .iter()
+            .filter(|((i, _), st)| *i == id && !st.kinds.is_empty())
+            .map(|((_, r), st)| {
+                let fields = st
+                    .kinds
+                    .iter()
+                    .filter_map(|(k, kind)| st.current.get(k).map(|v| (k.clone(), *kind, v.clone())))
+                    .collect();
+                (*r, fields)
+            })
+            .collect()
+    })
+}
+
+/// Mirror server-declared `ControlState` field schemas onto this side's matching
+/// `ControlState` instances without overwriting values already staged or set.
+pub fn import_schemas<S: std::hash::BuildHasher>(
+    lua: &Lua,
+    schemas: &[(Ref, Vec<(String, Kind, Val)>)],
+    s2c: &HashMap<Ref, Ref, S>,
+) {
+    let Ok(id) = world(lua).map(|w| w.d().id) else { return };
+    STATES.with(|s| {
+        let mut s = s.borrow_mut();
+        for (srv_cs, fields) in schemas {
+            let Some(&cli_cs) = s2c.get(srv_cs) else { continue };
+            let st = s.entry((id, cli_cs)).or_default();
+            for (name, kind, val) in fields {
+                if !st.kinds.contains_key(name) {
+                    st.kinds.insert(name.clone(), *kind);
+                    st.current.insert(name.clone(), val.clone());
+                    st.previous.insert(name.clone(), val.clone());
+                }
+            }
+        }
+    });
 }
 
 /// Server Authority (input_stream.rs), on the owner's client: each

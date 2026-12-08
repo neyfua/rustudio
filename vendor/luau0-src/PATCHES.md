@@ -76,5 +76,7 @@ to inspect native IR and x86_64/ARM64 assembly in the Bytecode dock panel.
 
 Also marked `rustudio:`: `lua_setcfunctionname` (a C closure's debug
 name), `lua_getinfoscript` (lua_getinfo as scripts see it: engine
-`=rustudio.*` closures read as C functions), and `getfenv` never handing a
-script the host's own globals table (`lbaselib.cpp`).
+`=rustudio.*` closures read as C functions), `lua_rsthreadenv` (reading the
+running thread's Roblox-visible `getfenv(0)` without clearing `safeenv`,
+honoring registry `rs_thread_envs` for signal connector inheritance), and
+`getfenv` never handing a script the host's own globals table (`lbaselib.cpp`).

@@ -867,6 +867,8 @@ impl Input {
                 p.input.buttons.extend(self.events.buttons);
                 p.input.chat.extend(self.events.chat);
                 p.input.slots.extend(self.events.slots);
+                p.input.slot_moves.extend(self.events.slot_moves);
+                p.input.drop_tool |= self.events.drop_tool;
                 p.gui_events.extend(self.gui_events);
                 s.mouse_delta += self.mouse_delta;
                 s.mouse_moved |= self.mouse_moved;
@@ -901,6 +903,8 @@ impl Input {
             p.input.buttons.extend(self.events.buttons);
             p.input.chat.extend(self.events.chat);
             p.input.slots.extend(self.events.slots);
+            p.input.slot_moves.extend(self.events.slot_moves);
+            p.input.drop_tool |= self.events.drop_tool;
             p.gui_events.extend(self.gui_events);
             if let Some(layout) = self.gui_layout {
                 p.gui_layout = layout;

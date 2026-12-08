@@ -15,7 +15,7 @@ const COLS: usize = 5;
 
 /// Part materials, in Studio's enum order (no terrain-only ones, no Air /
 /// Water).
-fn part_materials() -> Vec<(String, u32)> {
+pub(crate) fn part_materials() -> Vec<(String, u32)> {
     let mut v: Vec<(String, u32)> = rustudio_core::doc::db()
         .enums
         .get("Material")
@@ -28,7 +28,7 @@ fn part_materials() -> Vec<(String, u32)> {
 
 /// A material's tile image: its pack's colour map scaled down (cached in
 /// egui's memory), or None while the pack loads / when it has none.
-fn thumb(ctx: &egui::Context, material: u32, use2022: bool) -> Option<egui::TextureHandle> {
+pub(crate) fn thumb(ctx: &egui::Context, material: u32, use2022: bool) -> Option<egui::TextureHandle> {
     let key = egui::Id::new(("mat_thumb", material, use2022, rustudio_render::matpack::generation()));
     if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
         return Some(t);
@@ -200,6 +200,7 @@ impl Editor {
                     .map(|r| (r, ustr("Color"), Variant::Color3uint8(Color3uint8::new(rgb[0], rgb[1], rgb[2]))))
                     .collect();
                 self.game.doc.set_props("Set Color", edits, None);
+                self.show_mobile_toast("palette", "Color updated", crate::mobile_ui::ActionToastTone::Neutral);
             }
             BrickPick::MoreColors => {
                 let rgb = current.map(rustudio_render::scene::brick_rgb).unwrap_or([163, 162, 165]);

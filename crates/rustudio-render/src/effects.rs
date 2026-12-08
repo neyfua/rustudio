@@ -1155,6 +1155,7 @@ fn explosion_cfgs(d: &Document, r: Ref) -> ([EmitterCfg; 5], Xform, f32, bool) {
     let pos = vec3_of(d.prop(r, "Position")).unwrap_or(Vec3::ZERO);
     let radius = num(d, r, "BlastRadius", 4.0).clamp(0.0, mech::EXPLOSION_BLAST_RADIUS_MAX);
     let visible = flag(d, r, "Visible", true);
+    // Studio renderer clamps TimeScale to [0, 1].
     let time_scale = num(d, r, "TimeScale", 1.0).clamp(0.0, 1.0);
     let xf = Xform { pos, rot: Mat3::IDENTITY };
 
@@ -1931,6 +1932,11 @@ struct View<'a> {
     forward: Vec3,
     /// Screen points per stud at 1 stud away (pixel-size culling).
     px_per_stud: f32,
+    /// NDC units per stud at clip `w = 1` (exact billboard frustum culling and
+    /// clipped screen-area estimation for overdraw budgeting).
+    ndc_x_per_stud: f32,
+    ndc_y_per_stud: f32,
+    ortho: bool,
     /// The scene's light this frame.
     light: &'a SceneLight,
     /// See-through parts this frame (dimming what's behind them).
@@ -1942,7 +1948,40 @@ struct View<'a> {
     glass_idx: std::cell::RefCell<Vec<u32>>,
 }
 
-impl View<'_> {
+impl<'a> View<'a> {
+    fn new(
+        cam: &Camera,
+        rect: Rect,
+        light: &'a SceneLight,
+        glass: &'a [Glass],
+        check: bool,
+        glass_idx: Vec<u32>,
+    ) -> Self {
+        let aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
+        let tan_half = (cam.fov_deg.to_radians() * 0.5).tan().max(1e-4);
+        let (ortho, ndc_x_per_stud, ndc_y_per_stud) = match cam.ortho_half(aspect) {
+            Some((w, h)) => (true, 1.0 / w.max(1e-4), 1.0 / h.max(1e-4)),
+            None => {
+                let ny = 1.0 / tan_half;
+                (false, ny / aspect, ny)
+            }
+        };
+        Self {
+            vp: cam.view_proj_reverse_z(rect),
+            pos: cam.pos,
+            right: cam.right(),
+            up: cam.up(),
+            forward: cam.forward(),
+            px_per_stud: rect.height() / (2.0 * tan_half),
+            ndc_x_per_stud,
+            ndc_y_per_stud,
+            ortho,
+            light,
+            glass,
+            check,
+            glass_idx: std::cell::RefCell::new(glass_idx),
+        }
+    }
     /// The see-through parts in front of an effect (centre `c`, radius
     /// `r`, `glass_between`), listed for the GPU: (first, count) in
     /// FxFrame::glass_idx. The vertex shader dims the effect by each one
@@ -2086,35 +2125,271 @@ fn texture_id(
     }
 }
 
-fn particles_draw(
+/// One frustum-visible particle collected in Pass 1 before frame-wide overdraw
+/// budgeting and far-to-near sorting.
+#[derive(Clone, Copy)]
+struct ParticleCand {
+    depth: f32,
+    idx: u32,
+    center: Vec3,
+    /// Clamped fraction of the viewport area covered by this particle (`0..=1`).
+    area: f32,
+    t: f32,
+    half_x: f32,
+    half_y: f32,
+    alpha: f32,
+    sa: f32,
+    sb: f32,
+    sin: f32,
+    cos: f32,
+}
+
+struct PreparedEmitter {
+    start: usize,
+    end: usize,
+    lo: Vec3,
+    hi: Vec3,
+    area_sum: f32,
+}
+
+/// Stable uniform per-particle rank in `[0, 1)`, decorrelated from flipbook
+/// random seeds. Because each particle keeps its `seed` for life, thinning
+/// large close-up particles never flickers frame to frame.
+#[inline]
+fn particle_rank(seed: u32) -> f32 {
+    let mut x = seed.wrapping_add(0x9E37_79B9);
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^= x >> 16;
+    (x as f32) * (1.0 / 4_294_967_296.0)
+}
+
+/// C⁰-continuous smooth fade for overdraw throttling: returns `1.0` when
+/// `keep >= 1.0`, `0.0` when `rank >= keep`, and smoothly ramps from `1.0`
+/// to `0.0` across the top `min(1 - keep, 0.15 * keep)` band so particles
+/// never pop when the camera moves closer to or farther from a dense cloud.
+#[inline]
+fn overdraw_fade(rank: f32, keep: f32) -> f32 {
+    if keep >= 1.0 {
+        return 1.0;
+    }
+    if keep <= 0.0 || rank >= keep {
+        return 0.0;
+    }
+    let band = (1.0 - keep).min(0.15 * keep);
+    let fade_start = keep - band;
+    if rank <= fade_start || band <= 1e-6 {
+        1.0
+    } else {
+        ((keep - rank) / band).clamp(0.0, 1.0)
+    }
+}
+
+/// Water-filling overdraw threshold `lambda` in `(0, 1]` such that
+/// `sum_i min(cand_i.area, lambda) ≈ budget`. Particles with `area <= lambda`
+/// (small/distant particles) keep `100%` survival; large close-up particles
+/// with `area > lambda` survive with probability `lambda / area`, keeping
+/// total expected screen overdraw bounded by `budget` across all emitters.
+fn solve_overdraw_lambda(cands: &[ParticleCand], budget: f32) -> f32 {
+    if budget <= 0.0 {
+        return 0.0;
+    }
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        let sum: f32 = cands.iter().map(|c| c.area.min(mid)).sum();
+        if sum > budget {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    lo
+}
+
+fn particles_prepare(
+    c: &EmitterCfg,
+    st: &EmitterState,
+    xf: &Xform,
+    view: &View,
+    out_cands: &mut Vec<ParticleCand>,
+) -> Option<PreparedEmitter> {
+    let start = out_cands.len();
+    let mut lo = Vec3::splat(f32::MAX);
+    let mut hi = Vec3::splat(f32::MIN);
+    let mut area_sum = 0.0f32;
+    let clip_near_billboard = !view.ortho && c.orientation == 0 && c.zoffset == 0.0;
+    for (i, p) in st.particles.iter().enumerate() {
+        let center = if c.locked { xf.pos + xf.rot * p.pos } else { p.pos };
+        let depth = (center - view.pos).dot(view.forward);
+        // Behind the camera (Studio culls depth < 0.001), or camera-facing quad
+        // completely in front of the perspective near plane (GPU clips z/w > 1).
+        if depth < 0.001 || (clip_near_billboard && depth < mech::NEAR) {
+            continue;
+        }
+        let t = (p.age / p.life.max(1e-6)).clamp(0.0, 1.0);
+        let growth = c.size_growth.map_or(0.0, |g| g * p.age);
+        let size_x = c.size.at(t, p.env[0]) + growth;
+        let size_y = match &c.size_y {
+            Some(sy) => sy.at(t, p.env[0]) + growth,
+            None => size_x,
+        };
+        if size_x <= 0.0 || size_y <= 0.0 {
+            continue;
+        }
+        let half_x = size_x * mech::FX_PARTICLE_HALF_SIZE;
+        let half_y = size_y * mech::FX_PARTICLE_HALF_SIZE;
+        let half_max = half_x.max(half_y);
+        if half_max * 2.0 * view.px_per_stud / depth < mech::FX_MIN_PIXELS {
+            continue;
+        }
+        let alpha = (1.0 - c.transparency.at(t, p.env[1])).clamp(0.0, 1.0) * c.look.alpha;
+        if alpha <= 0.0 {
+            continue;
+        }
+        let s = c.squash.at(t, p.env[2]);
+        let (sa, sb) = if s <= 0.0 { (1.0 - s, 1.0 / (1.0 - s)) } else { (1.0 / (1.0 + s), 1.0 + s) };
+        let (sin, cos) = p.rot.to_radians().sin_cos();
+
+        // Frustum cull + exact clamped screen-area estimation in NDC [-1, 1]^2.
+        let clip = view.vp * center.extend(1.0);
+        if clip.w <= 1e-4 {
+            continue;
+        }
+        let inv_w = 1.0 / clip.w;
+        let nx = clip.x * inv_w;
+        let ny = clip.y * inv_w;
+        let r_x = (half_x * sa).abs();
+        let r_y = (half_y * sb).abs();
+        let area = if c.orientation == 0 {
+            let rx = (cos.abs() * r_x + sin.abs() * r_y) * view.ndc_x_per_stud * inv_w;
+            let ry = (sin.abs() * r_x + cos.abs() * r_y) * view.ndc_y_per_stud * inv_w;
+            let x0 = (nx - rx).max(-1.0);
+            let x1 = (nx + rx).min(1.0);
+            let y0 = (ny - ry).max(-1.0);
+            let y1 = (ny + ry).min(1.0);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let aabb_area = (x1 - x0) * (y1 - y0) * 0.25;
+            // Each quad axis clipped to the [-1, 1]^2 viewport has half-extent
+            // at most sqrt(2), so a long razor-thin slash extending far past
+            // the screen edges isn't over-counted as covering the whole screen.
+            let ex = (r_x * view.ndc_x_per_stud * inv_w).min(std::f32::consts::SQRT_2);
+            let ey = (r_y * view.ndc_y_per_stud * inv_w).min(std::f32::consts::SQRT_2);
+            let quad_area = ex * ey;
+            aabb_area.min(quad_area).clamp(0.0, 1.0)
+        } else {
+            let r = r_x.hypot(r_y);
+            // Use the bounding radius `r` for conservative frustum culling so
+            // arbitrarily oriented quads are never falsely clipped, but estimate
+            // screen overdraw from the viewport-clamped quad dimensions
+            // `min(ex, sqrt(2)) * min(ey, sqrt(2))` (not an `r × r` square,
+            // which over-counts long thin squashed slashes by 10x–100x).
+            let safe_inv_w = if view.ortho { inv_w } else { 1.0 / clip.w.max(mech::NEAR) };
+            let ex = (r_x * view.ndc_x_per_stud * safe_inv_w).min(std::f32::consts::SQRT_2);
+            let ey = (r_y * view.ndc_y_per_stud * safe_inv_w).min(std::f32::consts::SQRT_2);
+            let quad_area = ex * ey;
+            if view.ortho || clip.w > r {
+                let rx = r * view.ndc_x_per_stud * inv_w;
+                let ry = r * view.ndc_y_per_stud * inv_w;
+                let x0 = (nx - rx).max(-1.0);
+                let x1 = (nx + rx).min(1.0);
+                let y0 = (ny - ry).max(-1.0);
+                let y1 = (ny + ry).min(1.0);
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                let aabb_area = (x1 - x0) * (y1 - y0) * 0.25;
+                aabb_area.min(quad_area).clamp(0.0, 1.0)
+            } else {
+                quad_area.clamp(0.0, 1.0)
+            }
+        };
+
+        lo = lo.min(center);
+        hi = hi.max(center);
+        area_sum += area;
+        out_cands.push(ParticleCand {
+            depth,
+            idx: i as u32,
+            center,
+            area,
+            t,
+            half_x,
+            half_y,
+            alpha,
+            sa,
+            sb,
+            sin,
+            cos,
+        });
+    }
+    let end = out_cands.len();
+    if end == start {
+        return None;
+    }
+    Some(PreparedEmitter { start, end, lo, hi, area_sum })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn particles_build(
     c: &EmitterCfg,
     st: &EmitterState,
     xf: &Xform,
     view: &View,
     tex: (TextureId, bool),
+    cands: &mut [ParticleCand],
+    lo: Vec3,
+    hi: Vec3,
+    lambda: f32,
     budget: &mut usize,
 ) -> Option<Draw> {
+    if cands.is_empty() || *budget == 0 {
+        return None;
+    }
+    // Filter by frame-wide overdraw threshold BEFORE sorting so throttled
+    // close-up clouds skip both CPU sort/vertex-gen and GPU rasterization.
+    // Never thin sparse hero emitters (e.g. a 1–4 particle shockwave/flash
+    // burst) so ability VFX accents don't randomly vanish behind dense clouds.
+    let keep_len = if lambda.is_finite() && cands.len() > 4 {
+        let mut w = 0usize;
+        for i in 0..cands.len() {
+            let mut cand = cands[i];
+            if cand.area > lambda {
+                let keep = (lambda / cand.area).clamp(0.0, 1.0);
+                let rank = particle_rank(st.particles[cand.idx as usize].seed);
+                let fade = overdraw_fade(rank, keep);
+                if fade <= 0.0 {
+                    continue;
+                }
+                let boost = (1.0 / keep).min(2.0);
+                cand.alpha = (1.0 - (1.0 - cand.alpha).powf(boost)) * fade;
+                if cand.alpha <= 0.0 {
+                    continue;
+                }
+            }
+            cands[w] = cand;
+            w += 1;
+        }
+        w
+    } else {
+        cands.len()
+    };
+    let slice = &mut cands[..keep_len];
+    if slice.is_empty() {
+        return None;
+    }
+    // (far first, ties in particle order: the order a stable sort by
+    // distance gives, the index making every key distinct)
+    slice.sort_unstable_by(|a, b| b.depth.total_cmp(&a.depth).then(a.idx.cmp(&b.idx)));
+
     let white = egui::epaint::WHITE_UV;
     let (cols, rows) = (c.grid.0.max(1), c.grid.1.max(1));
     let frames = cols * rows;
-    // (centre, distance) of each live particle, far first; and their
-    // bounding sphere (lights and glass are picked per emitter).
-    let mut lo = Vec3::splat(f32::MAX);
-    let mut hi = Vec3::splat(f32::MIN);
-    let mut order: Vec<(f32, usize, Vec3)> = st
-        .particles
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let w = if c.locked { xf.pos + xf.rot * p.pos } else { p.pos };
-            lo = lo.min(w);
-            hi = hi.max(w);
-            ((w - view.pos).dot(view.forward), i, w)
-        })
-        .collect();
-    // (far first, ties in particle order: the order a stable sort by
-    // distance gives, the index making every key distinct)
-    order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     let growth_pad = c.size_growth.filter(|&g| g > 0.0).map_or(0.0, |g| g * c.life.1.max(0.0) * mech::FX_PARTICLE_HALF_SIZE);
     let max_size_x = c.size.0.iter().map(|k| (k.1 + k.2.abs()) * mech::FX_PARTICLE_HALF_SIZE).fold(0.0f32, f32::max) + growth_pad;
     let max_size_y = c
@@ -2136,34 +2411,17 @@ fn particles_draw(
         _ => None,
     };
     let glass = view.glass_ids(xf.pos, radius + (xf.pos - centre).length(), host);
-    let mut out = Vec::with_capacity(order.len().min(*budget));
-    for (depth, i, center) in order {
+    let mut out = Vec::with_capacity(slice.len().min(*budget));
+    for cand in slice.iter() {
         if *budget == 0 {
             break;
         }
-        let p = &st.particles[i];
-        let t = (p.age / p.life.max(1e-6)).clamp(0.0, 1.0);
-        let growth = c.size_growth.map_or(0.0, |g| g * p.age);
-        let size_x = c.size.at(t, p.env[0]) + growth;
-        let size_y = match &c.size_y {
-            Some(sy) => sy.at(t, p.env[0]) + growth,
-            None => size_x,
-        };
-        if size_x <= 0.0 || size_y <= 0.0 {
-            continue;
-        }
-        let half_x = size_x * mech::FX_PARTICLE_HALF_SIZE;
-        let half_y = size_y * mech::FX_PARTICLE_HALF_SIZE;
-        let half_max = half_x.max(half_y);
-        // Behind the camera (Studio culls depth < 0.001), or too small to colour a pixel.
-        if depth < 0.001 || half_max * 2.0 * view.px_per_stud / depth < mech::FX_MIN_PIXELS {
-            continue;
-        }
-        // (the glass in front dims it on the GPU, at the centre)
-        let alpha = (1.0 - c.transparency.at(t, p.env[1])).clamp(0.0, 1.0) * c.look.alpha;
-        if alpha <= 0.0 {
-            continue;
-        }
+        let p = &st.particles[cand.idx as usize];
+        let center = cand.center;
+        let t = cand.t;
+        let half_x = cand.half_x;
+        let half_y = cand.half_y;
+        let alpha = cand.alpha;
         let (color, p_look) = match c.shader {
             ParticleShader::Sparkles => {
                 let f1 = c.color.at(t) * c.modulate;
@@ -2203,9 +2461,7 @@ fn particles_draw(
         // kept), then the rotation (ParticleCustomVS / ParticleCurveVS).
         // Non-square legacy particles apply (half_x, half_y) in screen space
         // after rotating the quad in texture space.
-        let s = c.squash.at(t, p.env[2]);
-        let (sa, sb) = if s <= 0.0 { (1.0 - s, 1.0 / (1.0 - s)) } else { (1.0 / (1.0 + s), 1.0 + s) };
-        let (sin, cos) = p.rot.to_radians().sin_cos();
+        let (sa, sb, sin, cos) = (cand.sa, cand.sb, cand.sin, cand.cos);
         let m = [cos * half_x * sa, -sin * half_x * sb, sin * half_y * sa, cos * half_y * sb];
         // ParticleOrientation: FacingCamera (0), FacingCameraWorldUp (1),
         // VelocityParallel (2), VelocityPerpendicular (3), FacingEmitter (4)
@@ -2344,6 +2600,20 @@ fn particles_draw(
     // ordered without per-particle drift causing frame-to-frame flickering.
     let emitter_dist = (xf.pos - view.pos).dot(view.forward) - 0.1 - c.zoffset;
     Some(Draw { dist: emitter_dist, order: 0, texture: tex.0, wrap: false, source: Ref::none(), geom })
+}
+
+#[cfg(test)]
+fn particles_draw(
+    c: &EmitterCfg,
+    st: &EmitterState,
+    xf: &Xform,
+    view: &View,
+    tex: (TextureId, bool),
+    budget: &mut usize,
+) -> Option<Draw> {
+    let mut cands = Vec::new();
+    let prep = particles_prepare(c, st, xf, view, &mut cands)?;
+    particles_build(c, st, xf, view, tex, &mut cands[prep.start..prep.end], prep.lo, prep.hi, f32::INFINITY, budget)
 }
 
 /// A strip of (point, side half-vector, t along, u) rows as triangles;
@@ -2639,6 +2909,9 @@ pub struct Effects {
     pose_deps: FxHashMap<Ref, FxHashSet<Ref>>,
     /// Beams' kept strips (dropped with their pose).
     kept: FxHashMap<Ref, Kept>,
+    /// Reusable per-frame particle candidate buffer for frustum culling and
+    /// frame-wide screen-area overdraw budgeting.
+    cands: Vec<ParticleCand>,
 }
 
 fn is_effect(d: &Document, r: Ref) -> bool {
@@ -2650,6 +2923,19 @@ fn is_effect(d: &Document, r: Ref) -> bool {
 fn light_check() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RUSTUDIO_FX_LIGHT_CHECK").is_some())
+}
+
+/// Optional env override (`RUSTUDIO_FX_OVERDRAW_BUDGET`) for testing or tuning
+/// the per-frame particle screen-area overdraw cap (in viewport areas).
+fn overdraw_budget_override() -> Option<f32> {
+    static VAL: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("RUSTUDIO_FX_OVERDRAW_BUDGET")
+            .ok()?
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+    })
 }
 
 /// What a frame needs from the viewport.
@@ -3002,18 +3288,14 @@ impl Effects {
         }
 
         let cam = f.cam;
-        let view = View {
-            light: f.light,
-            glass: f.glass,
-            vp: cam.view_proj_reverse_z(f.rect),
-            pos: cam.pos,
-            right: cam.right(),
-            up: cam.up(),
-            forward: cam.forward(),
-            px_per_stud: f.rect.height() / (2.0 * (cam.fov_deg.to_radians() * 0.5).tan()),
-            check: light_check(),
-            glass_idx: std::cell::RefCell::new(std::mem::take(&mut self.out.glass_idx)),
-        };
+        let view = View::new(
+            cam,
+            f.rect,
+            f.light,
+            f.glass,
+            light_check(),
+            std::mem::take(&mut self.out.glass_idx),
+        );
         view.glass_idx.borrow_mut().clear();
 
         // (one lookup per texture per frame: the GUI's texture map is keyed
@@ -3298,9 +3580,60 @@ impl Effects {
         rustudio_core::bench::add("fx_beams", t_strip, n_beams);
         rustudio_core::bench::add("fx_beams_kept", 0.0, n_kept);
         let _pd = rustudio_core::bench::scope("fx_pdraw");
+        // Step active 5-layer Explosion particle bursts before Pass 1 so all
+        // particle emitters share one frame-wide screen-area overdraw budget.
+        if !self.explosion_bursts.is_empty() {
+            let mut done = Vec::new();
+            for (&r, (layers, states, xf)) in self.explosion_bursts.iter_mut() {
+                let mut any = false;
+                for (c, st) in layers.iter().zip(states.iter_mut()) {
+                    st.step(c, r, xf, Vec3::ZERO, dt, 0, None, wind);
+                    any |= !st.particles.is_empty();
+                }
+                if any {
+                    live = true;
+                } else {
+                    done.push(r);
+                }
+            }
+            for r in done {
+                self.explosion_bursts.remove(&r);
+            }
+        }
         emitters.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let particle_budget = f.quality.map_or(mech::FX_PARTICLES_MAX, |profile| profile.particle_budget());
-        let mut budget = particle_budget;
+        let overdraw_budget = if view.check {
+            f32::INFINITY
+        } else {
+            overdraw_budget_override().unwrap_or_else(|| {
+                f.quality.map_or_else(
+                    crate::quality::default_particle_overdraw_budget,
+                    |profile| profile.particle_overdraw_budget(),
+                )
+            })
+        };
+
+        enum BatchKind {
+            Emitter(Ref),
+            Pair(Ref, usize),
+            ForceField(Ref, usize),
+            Explosion(Ref, usize),
+        }
+        struct PreparedBatch {
+            kind: BatchKind,
+            source: Ref,
+            order: usize,
+            xf: Xform,
+            tex: (TextureId, bool),
+            prep: PreparedEmitter,
+        }
+
+        // Pass 1: frustum-cull every live particle and compute its clamped
+        // screen-space area so we can bound total frame overdraw fairly across
+        // all emitters without starving sparks or small distant particles.
+        self.cands.clear();
+        let mut batches: Vec<PreparedBatch> = Vec::with_capacity(emitters.len() + self.explosion_bursts.len() * 5);
+        let mut total_area = 0.0f32;
         for (_, index, r, xf, _) in emitters {
             match self.cfg.get(&r) {
                 Some(Cfg::Emitter(c)) => {
@@ -3310,10 +3643,16 @@ impl Effects {
                         continue;
                     }
                     let Some(tex) = texture_id(&c.texture, &mut texture) else { continue };
-                    if let Some(mut dr) = particles_draw(c, st, &xf, &view, tex, &mut budget) {
-                        dr.source = r;
-                        dr.order = index * 4;
-                        draws.push(dr);
+                    if let Some(prep) = particles_prepare(c, st, &xf, &view, &mut self.cands) {
+                        total_area += prep.area_sum;
+                        batches.push(PreparedBatch {
+                            kind: BatchKind::Emitter(r),
+                            source: r,
+                            order: index * 4,
+                            xf,
+                            tex,
+                            prep,
+                        });
                     }
                 }
                 Some(Cfg::Sparkles(pair) | Cfg::Fire(pair)) => {
@@ -3330,10 +3669,16 @@ impl Effects {
                         }
                         n_particles += st.particles.len();
                         let Some(tex) = texture_id(&c.texture, &mut texture) else { continue };
-                        if let Some(mut dr) = particles_draw(c, st, &xf, &view, tex, &mut budget) {
-                            dr.source = r;
-                            dr.order = index * 4 + sub;
-                            draws.push(dr);
+                        if let Some(prep) = particles_prepare(c, st, &xf, &view, &mut self.cands) {
+                            total_area += prep.area_sum;
+                            batches.push(PreparedBatch {
+                                kind: BatchKind::Pair(r, sub),
+                                source: r,
+                                order: index * 4 + sub,
+                                xf,
+                                tex,
+                                prep,
+                            });
                         }
                     }
                 }
@@ -3346,51 +3691,104 @@ impl Effects {
                         n_particles += st.particles.len();
                         let Some(tex) = texture_id(&c.texture, &mut texture) else { continue };
                         let layer_xf = Xform { pos: xf.pos + xf.rot * c.local_offset, rot: xf.rot };
-                        if let Some(mut dr) = particles_draw(c, st, &layer_xf, &view, tex, &mut budget) {
-                            dr.source = r;
-                            dr.order = index * 4 + sub;
-                            draws.push(dr);
+                        if let Some(prep) = particles_prepare(c, st, &layer_xf, &view, &mut self.cands) {
+                            total_area += prep.area_sum;
+                            batches.push(PreparedBatch {
+                                kind: BatchKind::ForceField(r, sub),
+                                source: r,
+                                order: index * 4 + sub,
+                                xf: layer_xf,
+                                tex,
+                                prep,
+                            });
                         }
                     }
                 }
                 _ => continue,
             }
         }
-        // Step & draw active 5-layer Explosion particle bursts (even if their
-        // Explosion instance was destroyed/Debris'd right after going off).
         if !self.explosion_bursts.is_empty() {
-            let mut done = Vec::new();
             let base_order = self.list.len().saturating_mul(4) + 1024;
-            for (b_idx, (&r, (layers, states, xf))) in self.explosion_bursts.iter_mut().enumerate() {
-                let mut any = false;
-                for (sub, (c, st)) in layers.iter().zip(states.iter_mut()).enumerate() {
-                    st.step(c, r, xf, Vec3::ZERO, dt, 0, None, wind);
+            for (b_idx, (&r, (layers, states, xf))) in self.explosion_bursts.iter().enumerate() {
+                for (sub, (c, st)) in layers.iter().zip(states.iter()).enumerate() {
                     if st.particles.is_empty() {
                         continue;
                     }
-                    any = true;
                     n_particles += st.particles.len();
                     let tex = texture_id(&c.texture, &mut texture)
                         .unwrap_or((TextureId::default(), false));
-                    if let Some(mut dr) = particles_draw(c, st, xf, &view, tex, &mut budget) {
-                        dr.source = r;
-                        dr.order = base_order + b_idx * 5 + sub;
-                        draws.push(dr);
+                    if let Some(prep) = particles_prepare(c, st, xf, &view, &mut self.cands) {
+                        total_area += prep.area_sum;
+                        batches.push(PreparedBatch {
+                            kind: BatchKind::Explosion(r, sub),
+                            source: r,
+                            order: base_order + b_idx * 5 + sub,
+                            xf: *xf,
+                            tex,
+                            prep,
+                        });
                     }
                 }
-                if any {
-                    live = true;
-                } else {
-                    done.push(r);
-                }
             }
-            for r in done {
-                self.explosion_bursts.remove(&r);
+        }
+
+        let lambda = if total_area > overdraw_budget {
+            solve_overdraw_lambda(&self.cands, overdraw_budget)
+        } else {
+            f32::INFINITY
+        };
+
+        // Pass 2: throttle large close-up particles before sorting, then emit
+        // GPU instances within `particle_budget`.
+        let mut budget = particle_budget;
+        for batch in batches {
+            let (c, st) = match batch.kind {
+                BatchKind::Emitter(r) => {
+                    let Some(Cfg::Emitter(c)) = self.cfg.get(&r) else { continue };
+                    let Some(st) = self.emitters.get(&r) else { continue };
+                    (c.as_ref(), st)
+                }
+                BatchKind::Pair(r, sub) => {
+                    let Some(Cfg::Sparkles(pair) | Cfg::Fire(pair)) = self.cfg.get(&r) else { continue };
+                    let st = if sub == 0 { self.emitters.get(&r) } else { self.sparkles_extra.get(&r) };
+                    let Some(st) = st else { continue };
+                    (&pair[sub], st)
+                }
+                BatchKind::ForceField(r, sub) => {
+                    let Some(Cfg::ForceField(layers)) = self.cfg.get(&r) else { continue };
+                    let Some(states) = self.forcefield_states.get(&r) else { continue };
+                    (&layers[sub], &states[sub])
+                }
+                BatchKind::Explosion(r, sub) => {
+                    let Some((layers, states, _)) = self.explosion_bursts.get(&r) else { continue };
+                    (&layers[sub], &states[sub])
+                }
+            };
+            let slice = &mut self.cands[batch.prep.start..batch.prep.end];
+            if let Some(mut dr) = particles_build(
+                c,
+                st,
+                &batch.xf,
+                &view,
+                batch.tex,
+                slice,
+                batch.prep.lo,
+                batch.prep.hi,
+                lambda,
+                &mut budget,
+            ) {
+                dr.source = batch.source;
+                dr.order = batch.order;
+                draws.push(dr);
             }
         }
         rustudio_core::bench::add("fx_particles", 0.0, n_particles as u64);
         if std::env::var_os("RUSTUDIO_FX_TRACE").is_some() && (now / 5.0).floor() != ((now - dt as f64) / 5.0).floor() {
-            eprintln!("[fx] sim_seconds={now:.2} live={n_particles} submitted={} sim={:.3}", particle_budget - budget, t_sim);
+            eprintln!(
+                "[fx] sim_seconds={now:.2} live={n_particles} submitted={} overdraw={total_area:.1}/{overdraw_budget:.1} sim={:.3}",
+                particle_budget - budget,
+                t_sim
+            );
         }
 
         drop(_pd);
@@ -3848,18 +4246,7 @@ mod tests {
         let cam = Camera { pos: Vec3::new(0.0, 0.0, 10.0), ..Camera::default() };
         let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
         let light = SceneLight::default();
-        let view = View {
-            vp: cam.view_proj_reverse_z(rect),
-            pos: cam.pos,
-            right: cam.right(),
-            up: cam.up(),
-            forward: cam.forward(),
-            px_per_stud: rect.height() / (2.0 * (cam.fov_deg.to_radians() * 0.5).tan()),
-            light: &light,
-            glass: &[],
-            check: false,
-            glass_idx: std::cell::RefCell::new(Vec::new()),
-        };
+        let view = View::new(&cam, rect, &light, &[], false, Vec::new());
         let rot = Mat3::from_rotation_z(0.6) * Mat3::from_rotation_x(0.4);
         let xf = Xform { pos: Vec3::ZERO, rot };
         let tex = (TextureId::User(1), true);
@@ -3916,18 +4303,7 @@ mod tests {
         let cam = Camera { pos: Vec3::new(0.0, 0.0, 10.0), ..Camera::default() };
         let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
         let light = SceneLight::default();
-        let view = View {
-            vp: cam.view_proj_reverse_z(rect),
-            pos: cam.pos,
-            right: cam.right(),
-            up: cam.up(),
-            forward: cam.forward(),
-            px_per_stud: rect.height() / (2.0 * (cam.fov_deg.to_radians() * 0.5).tan()),
-            light: &light,
-            glass: &[],
-            check: false,
-            glass_idx: std::cell::RefCell::new(Vec::new()),
-        };
+        let view = View::new(&cam, rect, &light, &[], false, Vec::new());
         let xf = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
         let tex = (TextureId::User(1), true);
         let sample = |c: &EmitterCfg, age: f32, frame0: f32| -> (u32, u32, f32) {
@@ -4642,6 +5018,8 @@ mod texture_tests {
             _ => Some(TextureId::User(99)),
         };
 
+        // First frame spawns Studio's 5-layer burst (100+50+3+60+2 = 215 particles)
+        // for the visible explosion, and none for Visible=false.
         fx.frame(FrameIn {
             quality: None,
             doc: &mut d,
@@ -4687,7 +5065,7 @@ mod texture_tests {
     }
 
     #[test]
-    fn explosion_five_layers_match_studio_and_cull_negative_size() {
+    fn explosion_five_layers_match_studio_re_and_cull_negative_size() {
         let mut d = Document::new_place();
         let ws = d.workspace().unwrap();
         let e1 = d.dom.insert(
@@ -4740,5 +5118,257 @@ mod texture_tests {
         assert_eq!(st.particles.len(), 50, "still positive size (0.3) at age 0.5 s");
         st.step(&l2[1], e2, &xf1, Vec3::ZERO, 0.2, 0, None, Vec3::ZERO);
         assert_eq!(st.particles.len(), 0, "all particles culled once size < 0 at age 0.7 s");
+    }
+
+    #[test]
+    fn frustum_culling_drops_offscreen_particles_and_keeps_visible_ones() {
+        let cam = test_cam_looking_at(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO);
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let light = SceneLight::default();
+        let view = View::new(&cam, rect, &light, &[], false, Vec::new());
+        let xf = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let part = d.dom.insert(ws, InstanceBuilder::new("Part"));
+        let em = d.dom.insert(part, InstanceBuilder::new("ParticleEmitter"));
+        let mut c = emitter_cfg(&d, em);
+        c.size = Seq(vec![(0.0, 1.0, 0.0)]);
+        c.transparency = Seq(vec![(0.0, 0.0, 0.0)]);
+        let mut st = EmitterState::default();
+        // Particle 0: right in front of camera at origin.
+        st.particles.push(Particle {
+            pos: Vec3::ZERO, vel: Vec3::ZERO, age: 0.1, life: 1.0, rot: 0.0, spin: 0.0,
+            env: [0.0; 3], frame0: 0.0, fps: 1.0, seed: 1,
+        });
+        // Particle 1: far to the right, well outside the camera frustum.
+        st.particles.push(Particle {
+            pos: Vec3::new(50.0, 0.0, 0.0), vel: Vec3::ZERO, age: 0.1, life: 1.0, rot: 0.0, spin: 0.0,
+            env: [0.0; 3], frame0: 0.0, fps: 1.0, seed: 2,
+        });
+        // Particle 2: closer than the perspective near plane (depth = 0.05 < NEAR = 0.1).
+        st.particles.push(Particle {
+            pos: Vec3::new(0.0, 0.0, 9.95), vel: Vec3::ZERO, age: 0.1, life: 1.0, rot: 0.0, spin: 0.0,
+            env: [0.0; 3], frame0: 0.0, fps: 1.0, seed: 3,
+        });
+        let mut cands = Vec::new();
+        let prep = particles_prepare(&c, &st, &xf, &view, &mut cands).unwrap();
+        assert_eq!(prep.end - prep.start, 1, "only the on-screen in-frustum particle should survive");
+        assert_eq!(cands[0].idx, 0);
+        assert!(cands[0].area > 0.0 && cands[0].area < 0.25);
+    }
+
+    #[test]
+    fn closeup_flame_ball_bounds_overdraw_while_keeping_flames_sparks_and_distant_emitters() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        // A dense close-up flame ball at the origin made of 8 large Fire instances.
+        let ball = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("FlameBall")
+                .with_property("CFrame", cf_var(0.0, 0.0, 0.0))
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(2.0, 2.0, 2.0))),
+        );
+        for i in 0..8 {
+            doc.dom.insert(
+                ball,
+                InstanceBuilder::new("Fire")
+                    .with_name(format!("Fire{i}"))
+                    .with_property("Size", 25.0f32)
+                    .with_property("Heat", 5.0f32),
+            );
+        }
+        // Plus a small distant emitter in the view that should NOT be starved.
+        let far_part = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("FarTorch")
+                .with_property("CFrame", cf_var(10.0, 0.0, -80.0)),
+        );
+        let far_em = doc.dom.insert(
+            far_part,
+            InstanceBuilder::new("ParticleEmitter")
+                .with_name("TorchEm")
+                .with_property("Texture", ContentId::from("rbxasset://textures/particles/smoke_main.dds"))
+                .with_property("Rate", 40.0f32)
+                .with_property("Lifetime", rbx_dom_weak::types::NumberRange::new(2.0, 2.0))
+                .with_property("Size", 0.5f32)
+                .with_property("Speed", rbx_dom_weak::types::NumberRange::new(0.0, 0.0)),
+        );
+
+        let mut fx = Effects::default();
+        let light = SceneLight::default();
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        // Camera right up next to the flame ball (2 studs away).
+        let cam = test_cam_looking_at(Vec3::new(0.0, 1.0, 2.5), Vec3::new(0.0, 1.0, 0.0));
+        let mut tex_fn = |id: &str| match id {
+            "rbxasset://textures/particles/fire_main.dds" => Some(TextureId::User(10)),
+            "rbxasset://textures/particles/fire_sparks_main.dds" => Some(TextureId::User(11)),
+            _ => Some(TextureId::User(12)),
+        };
+        let quality = Some(crate::quality::Profile::at(1));
+        for _ in 0..20 {
+            fx.frame(FrameIn {
+                quality,
+                doc: &mut doc,
+                cam: &cam,
+                rect,
+                dt: 0.1,
+                texture: &mut tex_fn,
+                light: &light,
+                glass: &[],
+                server: None,
+            });
+        }
+        let drawn = fx.drawn().expect("effects drawn");
+        // Live fire particles would be ~8 * 246 ≈ 1968 full-screen quads without overdraw budgeting.
+        let far_drawn = drawn.particle_sources.iter().filter(|&&s| s == far_em).count();
+        let close_drawn = drawn.particles.len().saturating_sub(far_drawn);
+        assert!(
+            close_drawn < 150,
+            "close-up flame ball should be bounded to ~overdraw_budget full-screen quads, got {close_drawn} close ({} total)",
+            drawn.particles.len()
+        );
+        assert!(close_drawn >= 10, "flame ball must remain visibly rich, got {close_drawn}");
+        // Distant tiny torch emitter keeps all its particles (area << lambda).
+        assert!(far_drawn >= 50, "small distant emitter should not be wiped out by close-up flame ball (got {far_drawn})");
+    }
+
+    #[test]
+    fn overdraw_fade_is_continuous_at_threshold_and_deterministic() {
+        for &rank in &[0.0f32, 0.25, 0.5, 0.85, 0.95, 0.999] {
+            let mut prev = overdraw_fade(rank, 1.0);
+            assert_eq!(prev, 1.0);
+            for step in 1..=200 {
+                let keep = 1.0 - step as f32 / 200.0;
+                let cur = overdraw_fade(rank, keep);
+                assert!(cur <= prev + 1e-5, "fade must decrease monotonically for rank={rank} keep={keep}: {prev} -> {cur}");
+                assert!(cur >= 0.0 && cur <= 1.0);
+                prev = cur;
+            }
+            assert_eq!(overdraw_fade(rank, 0.0), 0.0);
+        }
+        // Rank for a seed is strictly deterministic and stays in [0, 1).
+        for seed in [0u32, 1, 42, 0xDEAD_BEEF, u32::MAX] {
+            let r = particle_rank(seed);
+            assert!((0.0..1.0).contains(&r), "rank out of range: {r}");
+            assert_eq!(r, particle_rank(seed));
+        }
+    }
+
+    #[test]
+    fn oriented_thin_slashes_use_quad_area_not_bounding_square() {
+        let cam = test_cam_looking_at(Vec3::new(0.0, 0.0, 25.0), Vec3::ZERO);
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        let light = SceneLight::default();
+        let view = View::new(&cam, rect, &light, &[], false, Vec::new());
+        let xf = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let part = d.dom.insert(ws, InstanceBuilder::new("Part"));
+        let em = d.dom.insert(part, InstanceBuilder::new("ParticleEmitter"));
+        // Long thin VelocityParallel slash: Size = 15, Squash = 3 -> r_x = 1.875, r_y = 30.0.
+        // Bounding radius r ≈ 30.06 > clip.w (25.0); previously this hardcoded area = 1.0
+        // and wiped out ~90% of slash VFX on mobile.
+        let mut c = emitter_cfg(&d, em);
+        c.orientation = 2; // VelocityParallel
+        c.size = Seq(vec![(0.0, 15.0, 0.0)]);
+        c.squash = Seq(vec![(0.0, 3.0, 0.0)]);
+        c.transparency = Seq(vec![(0.0, 0.0, 0.0)]);
+        let mut st = EmitterState::default();
+        for i in 0..80u32 {
+            st.particles.push(Particle {
+                pos: Vec3::new((i % 8) as f32 - 3.5, (i / 8) as f32 - 4.5, 0.0),
+                vel: Vec3::new(1.0, 0.5, 0.0),
+                age: 0.1,
+                life: 1.0,
+                rot: 0.0,
+                spin: 0.0,
+                env: [0.0; 3],
+                frame0: 0.0,
+                fps: 1.0,
+                seed: i + 1,
+            });
+        }
+        let mut cands = Vec::new();
+        let prep = particles_prepare(&c, &st, &xf, &view, &mut cands).unwrap();
+        assert_eq!(prep.end - prep.start, 80);
+        // True projected quad area at w=25 is ~0.12, NOT 1.0.
+        for cand in &cands[prep.start..prep.end] {
+            assert!(
+                cand.area < 0.30,
+                "thin oriented slash should use quad area (~0.12), not r*r square (got {})",
+                cand.area
+            );
+        }
+        assert!(
+            prep.area_sum < 20.0,
+            "80 thin slashes should fit comfortably under even L1 budget, got total area {}",
+            prep.area_sum
+        );
+    }
+
+    #[test]
+    fn sparse_hero_burst_survives_dense_overdraw_cloud() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let ball = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("FlameBall")
+                .with_property("CFrame", cf_var(0.0, 0.0, 0.0))
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(2.0, 2.0, 2.0))),
+        );
+        for i in 0..8 {
+            doc.dom.insert(
+                ball,
+                InstanceBuilder::new("Fire")
+                    .with_name(format!("Fire{i}"))
+                    .with_property("Size", 25.0f32)
+                    .with_property("Heat", 5.0f32),
+            );
+        }
+        let hero_part = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("HeroFlash")
+                .with_property("CFrame", cf_var(0.0, 1.0, -2.0)),
+        );
+        let hero_em = doc.dom.insert(
+            hero_part,
+            InstanceBuilder::new("ParticleEmitter")
+                .with_name("FlashEm")
+                .with_property("Texture", ContentId::from("rbxasset://textures/particles/smoke_main.dds"))
+                .with_property("Rate", 1.0f32)
+                .with_property("Lifetime", rbx_dom_weak::types::NumberRange::new(2.0, 2.0))
+                .with_property("Size", 10.0f32)
+                .with_property("Speed", rbx_dom_weak::types::NumberRange::new(0.0, 0.0)),
+        );
+        let mut fx = Effects::default();
+        let light = SceneLight::default();
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        let cam = test_cam_looking_at(Vec3::new(0.0, 1.0, 2.5), Vec3::new(0.0, 1.0, 0.0));
+        let mut tex_fn = |id: &str| match id {
+            "rbxasset://textures/particles/fire_main.dds" => Some(TextureId::User(10)),
+            "rbxasset://textures/particles/fire_sparks_main.dds" => Some(TextureId::User(11)),
+            _ => Some(TextureId::User(12)),
+        };
+        let quality = Some(crate::quality::Profile::at(1));
+        for _ in 0..20 {
+            fx.frame(FrameIn {
+                quality,
+                doc: &mut doc,
+                cam: &cam,
+                rect,
+                dt: 0.1,
+                texture: &mut tex_fn,
+                light: &light,
+                glass: &[],
+                server: None,
+            });
+        }
+        let drawn = fx.drawn().expect("effects drawn");
+        let hero_drawn = drawn.particle_sources.iter().filter(|&&s| s == hero_em).count();
+        assert!(hero_drawn >= 1, "sparse hero VFX burst must not be culled by dense cloud overdraw (got {hero_drawn})");
     }
 }

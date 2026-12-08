@@ -28,10 +28,8 @@ use rustudio_core::time::{Duration, Instant};
 use rustudio_core::time::{SystemTime, UNIX_EPOCH};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc, Arc,
+    mpsc, Arc, Mutex,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::Mutex;
 
 pub(crate) const REP_CONTROL: [u8; 7] = [0x83, 0x23, 0, 0, 0, 0, 0];
 // Studio grants an initial instance quota when the streaming join completes.
@@ -60,7 +58,7 @@ pub(crate) fn initial_stream_request(schema: &Schema, player: u64) -> std::resul
     Ok(frame)
 }
 
-pub(crate) const BATCH_SIZE: usize = 512;
+pub(crate) const BATCH_SIZE: usize = 2048;
 pub(crate) const MAX_FRAME_SIZE: usize = 64 << 20;
 pub(crate) const QUIET_PERIOD: Duration = Duration::from_millis(1500);
 /// Edits written to the replication stream per 20 ms tick, at most: a
@@ -240,9 +238,10 @@ impl LiveSession {
         if universe == 0 || place == 0 {
             return Err(NetError::Other("A universe and place are required".into()));
         }
-        // Generous event queue capacity prevents Play Solo pauses from stalling
-        // incoming QUIC replication streams while still bounding memory.
-        let (tx, events) = mpsc::sync_channel(256);
+        // Generous event queue capacity prevents large initial joins (500k+
+        // instances) and Play Solo pauses from stalling incoming QUIC streams
+        // while still bounding memory.
+        let (tx, events) = mpsc::sync_channel(4096);
         // Unbounded: every queued edit must reach the worker in order (a
         // dropped one leaves the server half-edited); the worker paces them.
         let (commands, command_rx) = mpsc::channel();
@@ -617,31 +616,126 @@ async fn emit(tx: &mpsc::SyncSender<LiveEvent>, cancel: &AtomicBool, mut event: 
             Err(mpsc::TrySendError::Disconnected(_)) => return false,
             Err(mpsc::TrySendError::Full(value)) => event = value,
         }
-        // Yield so QUIC keeps servicing ACKs while the UI catches up.
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        // Yield briefly so QUIC keeps servicing ACKs while the UI catches up.
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
 }
 
+/// Buffered reader for length-prefixed RTCIO frames over a QUIC `RecvStream`.
+/// Pulling 64 KiB chunks eliminates per-frame `read_exact` overhead and lets
+/// `receive_lane` coalesce bursty micro-frames (1–2 instances each) into full
+/// `BATCH_SIZE` batches without adding any idle latency.
 #[cfg(not(target_arch = "wasm32"))]
-async fn read_frame(stream: &mut quinn::RecvStream) -> Result<Vec<u8>> {
-    let mut length = [0; 4];
-    stream
-        .read_exact(&mut length)
-        .await
-        .map_err(|e| NetError::Other(format!("The replication stream ended: {e}")))?;
-    let word = u32::from_be_bytes(length);
-    let size = (word & 0x7fff_ffff) as usize;
-    if word & 0x8000_0000 == 0 || size > MAX_FRAME_SIZE {
-        return Err(NetError::Other(
-            "The server sent an unsupported replication frame".into(),
-        ));
+struct FrameReader {
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FrameReader {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(64 * 1024),
+            pos: 0,
+        }
     }
-    let mut frame = vec![0; size];
-    stream
-        .read_exact(&mut frame)
-        .await
-        .map_err(|_| NetError::Other("The replication stream ended during a frame".into()))?;
-    Ok(frame)
+
+    fn buffered(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos >= 64 * 1024 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+    }
+
+    /// Returns `true` when at least one complete frame is already buffered in memory.
+    fn has_complete_frame(&self) -> bool {
+        if self.buffered() < 4 {
+            return false;
+        }
+        let word = u32::from_be_bytes([
+            self.buf[self.pos],
+            self.buf[self.pos + 1],
+            self.buf[self.pos + 2],
+            self.buf[self.pos + 3],
+        ]);
+        let size = (word & 0x7fff_ffff) as usize;
+        if word & 0x8000_0000 == 0 || size > MAX_FRAME_SIZE {
+            return true; // Let `next_frame` return the framing error.
+        }
+        self.buffered() >= 4 + size
+    }
+
+    fn pop_buffered_frame(&mut self) -> Option<Result<Vec<u8>>> {
+        if self.buffered() < 4 {
+            return None;
+        }
+        let word = u32::from_be_bytes([
+            self.buf[self.pos],
+            self.buf[self.pos + 1],
+            self.buf[self.pos + 2],
+            self.buf[self.pos + 3],
+        ]);
+        let size = (word & 0x7fff_ffff) as usize;
+        if word & 0x8000_0000 == 0 || size > MAX_FRAME_SIZE {
+            return Some(Err(NetError::Other(
+                "The server sent an unsupported replication frame".into(),
+            )));
+        }
+        if self.buffered() < 4 + size {
+            return None;
+        }
+        let start = self.pos + 4;
+        let end = start + size;
+        let frame = self.buf[start..end].to_vec();
+        self.pos = end;
+        self.compact_if_needed();
+        Some(Ok(frame))
+    }
+
+    async fn next_frame(&mut self, stream: &mut quinn::RecvStream) -> Result<Vec<u8>> {
+        let mut scratch = [0u8; 64 * 1024];
+        loop {
+            if let Some(res) = self.pop_buffered_frame() {
+                return res;
+            }
+            if self.pos > 0 && self.buffered() > 0 && self.pos >= 32 * 1024 {
+                self.buf.drain(..self.pos);
+                self.pos = 0;
+            }
+            match stream.read(&mut scratch).await {
+                Ok(Some(n)) => {
+                    self.buf.extend_from_slice(&scratch[..n]);
+                }
+                Ok(None) => {
+                    return Err(NetError::Other(if self.buffered() > 0 {
+                        "The replication stream ended during a frame".into()
+                    } else {
+                        "The replication stream ended: stream finished".into()
+                    }));
+                }
+                Err(e) => {
+                    return Err(NetError::Other(format!("The replication stream ended: {e}")));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn sync_received_shared(decoder: &mut crate::replicator::Decoder, known: &Mutex<crate::writer::SharedSent>) {
+    if !decoder.has_new_shared() {
+        return;
+    }
+    let mut guard = known.lock().unwrap();
+    for hash in decoder.drain_new_shared() {
+        guard.insert(hash);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -655,6 +749,7 @@ async fn receive_lane(
     ready_done: Arc<AtomicBool>,
     lane_ended: Arc<AtomicBool>,
     shared_schema: Arc<Mutex<Option<Schema>>>,
+    shared_known: Arc<Mutex<crate::writer::SharedSent>>,
     next_id: Arc<AtomicU64>,
 ) {
     let Some((channel, tag)) = rtcio::read_header(&mut stream).await else {
@@ -662,6 +757,8 @@ async fn receive_lane(
     };
     let primary = channel == CH_REPLICATION && tag == lane_tag(1);
     let mut decoder = Decoder::new();
+    let mut reader = FrameReader::new();
+    let mut pending: Vec<RepOp> = Vec::with_capacity(BATCH_SIZE);
     let mut schema_frame = Vec::new();
     let mut warned_terrain = false;
     let mut capture = if primary {
@@ -704,10 +801,13 @@ async fn receive_lane(
         })
     };
     loop {
-        let frame = match read_frame(&mut stream).await {
+        let frame = match reader.next_frame(&mut stream).await {
             Ok(frame) => frame,
             Err(error) => {
                 if primary {
+                    if !pending.is_empty() {
+                        let _ = emit(&tx, &cancel, LiveEvent::Batch(std::mem::take(&mut pending))).await;
+                    }
                     emit(&tx, &cancel, LiveEvent::Disconnected(error.to_string())).await;
                     lane_ended.store(true, Ordering::Release);
                 }
@@ -778,6 +878,9 @@ async fn receive_lane(
         }
         let errors = decoder.errors.len();
         let ops = decoder.decode_frame(frame[0], &frame[1..]);
+        if decoder.has_new_shared() {
+            sync_received_shared(&mut decoder, &shared_known);
+        }
         if !decoder.skipped.is_empty() {
             let kinds: Vec<String> = decoder.skipped.drain(..).map(|k| format!("{k:#04x}")).collect();
             let saved = save_unknown_frame(&schema_frame, &frame, &kinds.join("-"));
@@ -800,7 +903,15 @@ async fn receive_lane(
         }
         if decoder.errors.len() != errors {
             if frame[0] == packet_id::TERRAIN {
-                initial.lock().unwrap().delivering = false;
+                if !pending.is_empty() && !reader.has_complete_frame() {
+                    let _ = emit(
+                        &tx,
+                        &cancel,
+                        LiveEvent::Batch(std::mem::replace(&mut pending, Vec::with_capacity(BATCH_SIZE))),
+                    )
+                    .await;
+                }
+                initial.lock().unwrap().delivering = !pending.is_empty();
                 if !warned_terrain {
                     let error = decoder.errors.last().unwrap();
                     log::warn!("Team Create skipped an unreadable terrain packet (place={place}): {error}");
@@ -832,7 +943,15 @@ async fn receive_lane(
                 )
                 .await;
                 decoder.errors.truncate(errors);
-                initial.lock().unwrap().delivering = false;
+                if !pending.is_empty() && !reader.has_complete_frame() {
+                    let _ = emit(
+                        &tx,
+                        &cancel,
+                        LiveEvent::Batch(std::mem::replace(&mut pending, Vec::with_capacity(BATCH_SIZE))),
+                    )
+                    .await;
+                }
+                initial.lock().unwrap().delivering = !pending.is_empty();
                 continue;
             }
             if let Some(error) = decoder.errors.last() {
@@ -901,6 +1020,7 @@ async fn receive_lane(
                 if !ops.is_empty() {
                     let _ = btx.send(BuilderMsg::Ops(ops));
                 }
+                state.delivering = false;
                 None
             } else {
                 Some(ops)
@@ -915,10 +1035,9 @@ async fn receive_lane(
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        let mut pending = Vec::with_capacity(BATCH_SIZE);
         for op in ops {
             pending.push(op);
-            if pending.len() == BATCH_SIZE {
+            if pending.len() >= BATCH_SIZE {
                 if !emit(
                     &tx,
                     &cancel,
@@ -933,9 +1052,25 @@ async fn receive_lane(
                 }
             }
         }
-        if !pending.is_empty() && !emit(&tx, &cancel, LiveEvent::Batch(pending)).await {
+        // Coalesce bursty micro-frames (often 1–2 instances per QUIC frame) that
+        // are already sitting in our 64 KiB read buffer, and flush immediately
+        // as soon as the buffer is caught up or a join boundary arrives.
+        let flush_now = !pending.is_empty()
+            && (!reader.has_complete_frame() || frame[0] == packet_id::MARKER);
+        if flush_now
+            && !emit(
+                &tx,
+                &cancel,
+                LiveEvent::Batch(std::mem::replace(
+                    &mut pending,
+                    Vec::with_capacity(BATCH_SIZE),
+                )),
+            )
+            .await
+        {
             return;
         }
+        initial.lock().unwrap().delivering = !pending.is_empty();
     }
 }
 
@@ -1026,6 +1161,7 @@ async fn run(
         return Ok(());
     }
     let shared_schema = Arc::new(Mutex::new(None::<Schema>));
+    let shared_known = Arc::new(Mutex::new(crate::writer::SharedSent::default()));
     let seen_sync = Arc::new(AtomicBool::new(false));
     let lane_ended = Arc::new(AtomicBool::new(false));
     let builder = build_in_background.then(|| spawn_initial_builder(tx.clone(), cancel.clone()));
@@ -1071,7 +1207,7 @@ async fn run(
     let mut ready = false;
     let mut sent_stream_request = false;
     let mut rejected_document_edit = false;
-    let mut gate = EditGate::default();
+    let mut gate = EditGate::with_shared(shared_known.clone());
     // The last edits written, logged if the server ends the session, so a
     // reset ("Error while receiving data") can be traced to an item.
     let mut recent: std::collections::VecDeque<(Instant, String)> = Default::default();
@@ -1090,7 +1226,7 @@ async fn run(
             incoming = connection.accept_uni() => {
                 match incoming {
                     Ok(stream) => {
-                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), ready_done.clone(), lane_ended.clone(), shared_schema.clone(), next_id.clone()));
+                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), ready_done.clone(), lane_ended.clone(), shared_schema.clone(), shared_known.clone(), next_id.clone()));
                     }
                     Err(_) => {
                         emit(&tx, &cancel, LiveEvent::Disconnected("The Team Create connection ended".into())).await;
@@ -1249,11 +1385,20 @@ pub(crate) enum Outcome {
 #[derive(Default)]
 pub(crate) struct EditGate {
     failed: std::collections::HashSet<u64>,
-    /// Shared strings (script Source) already sent on this connection.
-    shared: crate::writer::SharedSent,
+    /// Shared strings (script Source, Tags, etc.) already received from or sent
+    /// to the server on this connection.
+    shared: Arc<Mutex<crate::writer::SharedSent>>,
 }
 
 impl EditGate {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn with_shared(shared: Arc<Mutex<crate::writer::SharedSent>>) -> Self {
+        Self {
+            failed: std::collections::HashSet::new(),
+            shared,
+        }
+    }
+
     pub(crate) fn encode(&mut self, schema: Option<&Schema>, edit: LiveEdit) -> Vec<Outcome> {
         let Some(schema) = schema else {
             let error = "The live schema is not ready".to_string();
@@ -1283,7 +1428,8 @@ impl EditGate {
                 if self.failed.contains(&id) || failed_ref(&self.failed, &value) {
                     return vec![Outcome::Failed { id, error: format!("{class}.{name} refers to an instance that was not created on the server") }];
                 }
-                vec![match crate::writer::property_with(schema, id, &class, &name, &value, &mut self.shared) {
+                let mut shared = self.shared.lock().unwrap();
+                vec![match crate::writer::property_with(schema, id, &class, &name, &value, &mut shared) {
                     Ok(frame) => Outcome::Frame(frame),
                     Err(error) if document => Outcome::Failed { id, error },
                     Err(error) => Outcome::Notice(error),
@@ -1302,7 +1448,8 @@ impl EditGate {
                     }
                     keep
                 });
-                match crate::writer::create_partial_with(schema, id, &class, parent, &props, &mut self.shared) {
+                let mut shared = self.shared.lock().unwrap();
+                match crate::writer::create_partial_with(schema, id, &class, parent, &props, &mut shared) {
                     Ok((frame, skipped)) => {
                         out.extend(skipped.into_iter().map(|(name, reason)| Outcome::Skipped { id, name, reason }));
                         out.insert(0, Outcome::Frame(frame));
@@ -1534,6 +1681,100 @@ mod tests {
         let LiveEvent::InitialModel(init) = &events[model_idx] else { unreachable!() };
         assert_eq!(init.model.instance_count(), 3);
         assert_eq!(init.selections, vec![(10, vec![3])]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn edit_gate_deduplicates_shared_strings_received_from_server() {
+        let s = schema();
+        let src = "print('hello from replicated script')\n".repeat(12);
+        let initial_frame = crate::writer::create(
+            &s,
+            10,
+            "ModuleScript",
+            1,
+            &[
+                ("Name".into(), PropValue::String("Orig".into())),
+                ("Source".into(), PropValue::String(src.clone())),
+            ],
+        )
+        .unwrap();
+        let mut dec = Decoder::new();
+        dec.schema = Some(s.clone());
+        let _ = dec.decode_frame(initial_frame[0], &initial_frame[1..]);
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+        assert!(!dec.shared.is_empty());
+
+        let shared_known = Arc::new(Mutex::new(crate::writer::SharedSent::default()));
+        sync_received_shared(&mut dec, &shared_known);
+
+        let mut gate = EditGate::with_shared(shared_known);
+        let out = gate.encode(
+            Some(&s),
+            create(
+                11,
+                "ModuleScript",
+                1,
+                vec![
+                    ("Name", PropValue::String("Copy".into())),
+                    ("Source", PropValue::String(src.clone())),
+                ],
+            ),
+        );
+        let Outcome::Frame(copy_frame) = &out[0] else {
+            panic!("expected Frame, got {out:?}");
+        };
+        assert!(
+            copy_frame.len() + 100 < initial_frame.len(),
+            "copy frame ({}) should omit already-replicated inline shared bytes (initial {})",
+            copy_frame.len(),
+            initial_frame.len()
+        );
+        let ops = dec.decode_frame(copy_frame[0], &copy_frame[1..]);
+        assert!(dec.errors.is_empty(), "decode errors: {:?}", dec.errors);
+        match &ops[0] {
+            RepOp::NewInstance { id: 11, props, .. } => {
+                assert!(
+                    props.iter().any(|(n, v)| n == "Source"
+                        && match v {
+                            PropValue::String(t) => t == &src,
+                            PropValue::CachedSharedString { bytes, .. }
+                            | PropValue::SharedString(bytes) => bytes.as_slice() == src.as_bytes(),
+                            _ => false,
+                        }),
+                    "decoded copy should resolve Source from shared table: {props:?}"
+                );
+            }
+            other => panic!("expected NewInstance, got {other:?}"),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn frame_reader_splits_coalesced_frames_and_rejects_bad_header() {
+        let mut r = FrameReader::new();
+        r.buf.extend_from_slice(&rtcio::frame(&[0x83, 1, 2]));
+        r.buf.extend_from_slice(&rtcio::frame(&[0x83, 3, 4, 5]));
+        assert!(r.has_complete_frame());
+        assert_eq!(r.pop_buffered_frame().unwrap().unwrap(), vec![0x83, 1, 2]);
+        assert!(r.has_complete_frame());
+        assert_eq!(r.pop_buffered_frame().unwrap().unwrap(), vec![0x83, 3, 4, 5]);
+        assert!(!r.has_complete_frame());
+        assert!(r.pop_buffered_frame().is_none());
+
+        // Partial frame waits cleanly until remaining bytes arrive.
+        let full = rtcio::frame(&[0x83, 9, 8, 7]);
+        r.buf.extend_from_slice(&full[..5]);
+        assert!(!r.has_complete_frame());
+        assert!(r.pop_buffered_frame().is_none());
+        r.buf.extend_from_slice(&full[5..]);
+        assert!(r.has_complete_frame());
+        assert_eq!(r.pop_buffered_frame().unwrap().unwrap(), vec![0x83, 9, 8, 7]);
+
+        // Unmarked length header (high bit clear) returns an error.
+        r.buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x02, 0xaa, 0xbb]);
+        assert!(r.has_complete_frame());
+        assert!(r.pop_buffered_frame().unwrap().is_err());
     }
 }
 

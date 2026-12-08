@@ -20,8 +20,12 @@ pub enum Poll {
 
 #[cfg(not(target_arch = "wasm32"))]
 type Job = Box<dyn FnOnce(&rustudio_account::Client) -> Result<J, String> + Send>;
+#[cfg(not(target_arch = "wasm32"))]
+type PublicJob = Box<dyn FnOnce(Option<&rustudio_account::Client>) -> Result<J, String> + Send>;
 #[cfg(target_arch = "wasm32")]
 type Job = std::pin::Pin<Box<dyn std::future::Future<Output = Result<J, String>> + 'static>>;
+#[cfg(target_arch = "wasm32")]
+type PublicJob = Job;
 
 static STATE: Mutex<Option<HashMap<String, Option<Result<J, String>>>>> = Mutex::new(None);
 
@@ -95,6 +99,52 @@ pub fn poll(key: &str, job: Job) -> Poll {
                 let c = guard.as_ref().ok_or("HTTP 401 (Unauthorized)")?;
                 job(c)
             })();
+            let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let map = g.get_or_insert_with(HashMap::new);
+            map.insert(key, Some(r));
+        });
+        Poll::Pending
+    }
+}
+
+/// Like [`poll`], for public Roblox APIs (`users.roblox.com`) that work both
+/// signed-in and anonymously (avoids a 20s wait + HTTP 401 when signed out).
+pub fn poll_public(key: &str, job: PublicJob) -> Poll {
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(HashMap::new);
+    match map.get(key) {
+        Some(Some(Ok(v))) => return Poll::Ready(v.clone()),
+        Some(Some(Err(e))) => {
+            let e = e.clone();
+            map.remove(key);
+            return Poll::Failed(e);
+        }
+        Some(None) => return Poll::Pending,
+        None => {}
+    }
+    map.insert(key.to_string(), None);
+    let key = key.to_string();
+    drop(g);
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm_bindgen_futures::spawn_local(async move {
+            let r = job.await;
+            let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let map = g.get_or_insert_with(HashMap::new);
+            map.insert(key, Some(r));
+        });
+        Poll::Pending
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::runtime::domains::spawn_io(move || {
+            let r = match rustudio_core::assets::session_client() {
+                Some(shared) => match shared.lock() {
+                    Ok(guard) => job(guard.as_ref()),
+                    Err(_) => job(None),
+                },
+                None => job(None),
+            };
             let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
             let map = g.get_or_insert_with(HashMap::new);
             map.insert(key, Some(r));
@@ -566,13 +616,25 @@ pub fn friends(uid: i64) -> Job {
 }
 
 /// A user's id from their name (POST users.roblox.com/v1/usernames/users).
-pub fn user_id_from_name(name: String) -> Job {
+pub fn user_id_from_name(name: String) -> PublicJob {
     Box::new(move |c| {
-        let v = post_json(
-            c,
-            "https://users.roblox.com/v1/usernames/users",
-            &serde_json::json!({ "usernames": [name], "excludeBannedUsers": false }),
-        )?;
+        let payload = serde_json::json!({ "usernames": [name], "excludeBannedUsers": false });
+        let url = "https://users.roblox.com/v1/usernames/users";
+        let v = if let Some(c) = c {
+            post_json(c, url, &payload)?
+        } else {
+            let mut resp = rustudio_account::api::agent()
+                .post(url)
+                .header("Content-Type", "application/json")
+                .send(serde_json::to_vec(&payload).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            if status != 200 {
+                return Err(status_text(status));
+            }
+            let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+            serde_json::from_str(&text).map_err(|_| "Invalid response received".to_string())?
+        };
         v["data"]
             .as_array()
             .and_then(|a| a.first())
@@ -583,12 +645,20 @@ pub fn user_id_from_name(name: String) -> Job {
 }
 
 /// A user's name from their id (users.roblox.com/v1/users/{id}).
-pub fn name_from_user_id(id: i64) -> Job {
+pub fn name_from_user_id(id: i64) -> PublicJob {
     Box::new(move |c| {
-        let (status, body) = c
-            .session
-            .get(&format!("https://users.roblox.com/v1/users/{id}"))
-            .map_err(|e| e.to_string())?;
+        let url = format!("https://users.roblox.com/v1/users/{id}");
+        let (status, body) = if let Some(c) = c {
+            c.session.get(&url).map_err(|e| e.to_string())?
+        } else {
+            let mut resp = rustudio_account::api::agent()
+                .get(&url)
+                .call()
+                .map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            let text = resp.body_mut().read_to_string().unwrap_or_default();
+            (status, text)
+        };
         if status == 404 || status == 400 {
             return Err("Unknown user".into());
         }

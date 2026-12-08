@@ -6,8 +6,8 @@
 
 use std::ffi::{c_void, CStr, CString};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use jni_sys::{jclass, jfloatArray, jint, jobject, jstring, JNIEnv, JavaVM, JNI_EDETACHED, JNI_OK, JNI_VERSION_1_6};
 
@@ -19,15 +19,32 @@ struct AndroidRuntime {
     resource_dir: PathBuf,
 }
 
+impl Drop for AndroidRuntime {
+    fn drop(&mut self) {
+        if !self.vm.is_null() && !self.activity.is_null() {
+            unsafe {
+                let _ = with_env_raw(self.vm, |env| {
+                    if let Some(del) = (**env).DeleteGlobalRef {
+                        del(env, self.activity);
+                    }
+                    clear_exc(env);
+                });
+            }
+        }
+    }
+}
+
 // SAFETY: `JavaVM` is process-global and thread-safe; `activity` is a JNI global
 // reference valid for the lifetime of the activity.
 unsafe impl Send for AndroidRuntime {}
 unsafe impl Sync for AndroidRuntime {}
 
-static RUNTIME: OnceLock<AndroidRuntime> = OnceLock::new();
+static RUNTIME: RwLock<Option<Arc<AndroidRuntime>>> = RwLock::new(None);
+static SMALLEST_WIDTH_DP_BITS: AtomicU32 = AtomicU32::new(0);
 static LOW_MEMORY: AtomicBool = AtomicBool::new(false);
 
-/// Initializes the Android runtime bridge from `android_main`.
+/// Initializes (or re-initializes on Activity recreation) the Android runtime
+/// bridge from `android_main`.
 ///
 /// # Safety
 /// `vm` must be a valid `*mut JavaVM` and `activity` must be a valid JNI object
@@ -56,25 +73,29 @@ pub unsafe fn init(
     if global_activity.is_null() {
         return;
     }
-    let _ = RUNTIME.set(AndroidRuntime {
-        vm: vm_ptr,
-        activity: global_activity,
-        files_dir,
-        cache_dir,
-        resource_dir,
+    let prev = RUNTIME.write().ok().and_then(|mut slot| {
+        slot.replace(Arc::new(AndroidRuntime {
+            vm: vm_ptr,
+            activity: global_activity,
+            files_dir,
+            cache_dir,
+            resource_dir,
+        }))
     });
+    SMALLEST_WIDTH_DP_BITS.store(0, Ordering::Relaxed);
+    drop(prev);
 }
 
 pub fn files_dir() -> Option<PathBuf> {
-    RUNTIME.get().map(|r| r.files_dir.clone())
+    RUNTIME.read().ok().and_then(|g| g.as_ref().map(|r| r.files_dir.clone()))
 }
 
 pub fn cache_dir() -> Option<PathBuf> {
-    RUNTIME.get().map(|r| r.cache_dir.clone())
+    RUNTIME.read().ok().and_then(|g| g.as_ref().map(|r| r.cache_dir.clone()))
 }
 
 pub fn resource_dir() -> Option<PathBuf> {
-    RUNTIME.get().map(|r| r.resource_dir.clone())
+    RUNTIME.read().ok().and_then(|g| g.as_ref().map(|r| r.resource_dir.clone()))
 }
 
 pub fn set_low_memory(low: bool) {
@@ -130,7 +151,7 @@ unsafe fn with_env_raw<R>(vm: *mut JavaVM, f: impl FnOnce(*mut JNIEnv) -> R) -> 
 }
 
 fn with_activity<R>(f: impl FnOnce(*mut JNIEnv, jobject, jclass) -> R) -> Option<R> {
-    let rt = RUNTIME.get()?;
+    let rt = RUNTIME.read().ok()?.as_ref().map(Arc::clone)?;
     unsafe {
         with_env_raw(rt.vm, |env| {
             let get_class = (**env).GetObjectClass?;
@@ -497,19 +518,28 @@ pub fn is_test_loop() -> bool {
 /// (`Configuration.smallestScreenWidthDp`), cached after the Android runtime is
 /// initialized so per-frame UI checks stay lock- and JNI-free.
 pub fn smallest_screen_width_dp() -> f32 {
-    static CACHED_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let bits = CACHED_BITS.load(Ordering::Relaxed);
+    let bits = SMALLEST_WIDTH_DP_BITS.load(Ordering::Relaxed);
     if bits != 0 {
         return f32::from_bits(bits);
     }
-    if RUNTIME.get().is_none() {
+    if RUNTIME.read().ok().is_none_or(|g| g.is_none()) {
         return 0.0;
     }
     let dp = call_float("getSmallestScreenWidthDp").max(0.0);
     if dp > 0.0 {
-        CACHED_BITS.store(dp.to_bits(), Ordering::Relaxed);
+        SMALLEST_WIDTH_DP_BITS.store(dp.to_bits(), Ordering::Relaxed);
     }
     dp
+}
+
+/// Returns `true` when running inside ChromeOS's Android container (ARC / ARCVM).
+pub fn is_chromeos() -> bool {
+    call_bool("isChromeOs")
+}
+
+/// Returns `true` when an attached physical QWERTY keyboard is currently active.
+pub fn has_hardware_keyboard() -> bool {
+    call_bool("hasHardwareKeyboard")
 }
 
 /// Returns the `scenario` extra for a Firebase Test Lab Game Loop launch (default 1).

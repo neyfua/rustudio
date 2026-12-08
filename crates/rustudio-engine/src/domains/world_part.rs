@@ -1956,6 +1956,8 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 let p = rustudio_physics::physics::phys_props(world(lua)?.d(), r);
                 Value::UserData(lua.create_userdata(LPhysicalProperties(p))?)
             }
+            "Elasticity" => Value::Number(rustudio_physics::physics::phys_props(world(lua)?.d(), r).elasticity as f64),
+            "Friction" => Value::Number(rustudio_physics::physics::phys_props(world(lua)?.d(), r).friction as f64),
             "SpecificGravity" => Value::Number(rustudio_physics::physics::phys_props(world(lua)?.d(), r).density as f64),
             // The server simulates everything in Studio: no replicated age.
             "ReceiveAge" => Value::Number(0.0),

@@ -28,6 +28,38 @@ pub const LOCKED: &str = "The metatable is locked";
 unsafe extern "C-unwind" {
     // vendor/luau0-src lapi.cpp (rustudio patch)
     fn lua_setcfunctionname(l: *mut ffi::lua_State, idx: c_int, name: *const c_char);
+    // vendor/luau0-src lbaselib.cpp (rustudio patch)
+    fn lua_rsthreadenv(l: *mut ffi::lua_State) -> c_int;
+}
+
+/// The running thread's Roblox-visible `getfenv(0)` table, without clearing
+/// `safeenv` (so `RBXScriptSignal:Connect` can preserve the connector's
+/// environment when invoking wrapper closures such as Roact's
+/// `SingleEventManager`).
+pub fn current_thread_env(lua: &Lua) -> Option<Table> {
+    unsafe {
+        lua.exec_raw::<Value>((), |l| {
+            if lua_rsthreadenv(l) == 0 {
+                ffi::lua_pushnil(l);
+            }
+        })
+        .ok()
+        .and_then(|v| match v {
+            Value::Table(t) => Some(t),
+            _ => None,
+        })
+    }
+}
+
+/// Records (or clears) the Roblox-visible `getfenv(0)` environment for `th`
+/// in registry `"rs_thread_envs"` (checked by `lbaselib.cpp:threadenv`).
+pub fn set_thread_env(lua: &Lua, th: &Thread, env: Option<&Table>) {
+    let Ok(tbl) = lua.named_registry_value::<Table>("rs_thread_envs") else { return };
+    let val = match env {
+        Some(t) => Value::Table(t.clone()),
+        None => Value::Nil,
+    };
+    let _ = tbl.raw_set(th.clone(), val);
 }
 
 /// Per-VM pointer-encoding key. Studio's addresses are 16 lowercase hex
@@ -317,6 +349,14 @@ pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
     let default_env = new_env(lua, None)?;
     lua.set_named_registry_value("rs_public_env", default_env)?;
 
+    // Weak-keyed map of thread -> Roblox-visible getfenv(0) environment
+    // (inherited from the connecting thread by RBXScriptSignal handlers).
+    let thread_envs = lua.create_table()?;
+    let te_mt = lua.create_table()?;
+    te_mt.raw_set("__mode", "k")?;
+    thread_envs.set_metatable(Some(te_mt))?;
+    lua.set_named_registry_value("rs_thread_envs", thread_envs)?;
+
     // The string metatable is locked as well.
     unsafe {
         lua.exec_raw::<()>((), |l| {
@@ -429,7 +469,7 @@ pub fn sync(lua: &Lua) -> mlua::Result<()> {
         public.raw_set(k, v)?;
     }
     // Library functions keep their own names (task.spawn → "spawn", os.clock).
-    for lib in ["task", "os", "debug", "coroutine", "string", "math", "table", "utf8", "buffer", "bit32", "vector"] {
+    for lib in ["task", "os", "debug", "coroutine", "string", "math", "table", "utf8", "buffer", "bit32", "vector", "Instance"] {
         if let Ok(t) = g.raw_get::<Table>(lib) {
             for pair in t.pairs::<Value, Value>() {
                 let (k, v) = pair?;
@@ -810,5 +850,204 @@ mod tests {
                 "client false false require(assetId) cannot be called from a client.  assetId = 0",
             ],
         );
+    }
+
+    #[test]
+    fn ael_conformance_parity() {
+        let src = r#"
+            local function info_ok(fn, want_name)
+                local s, l, n, pc, va = debug.info(fn, "slna")
+                return s == "[C]" and l == -1 and n == want_name and pc == 0 and va == true
+            end
+            local function cap_idx(v)
+                local f
+                xpcall(function() return (v :: any).____ end, function() f = debug.info(2, "f") end)
+                return f
+            end
+            local function cap_nc(v)
+                local f
+                xpcall(function() return (v :: any):____() end, function() f = debug.info(2, "f") end)
+                return f
+            end
+
+            -- Missing / unregistered datatypes + debug.info + locked metatables
+            local dw = DockWidgetPluginGuiInfo.new()
+            assert(typeof(dw) == "DockWidgetPluginGuiInfo" and info_ok(DockWidgetPluginGuiInfo.new, "new"))
+            assert(getmetatable(dw) == "The metatable is locked")
+
+            assert(info_ok(CFrame.fromRotationBetweenVectors, "fromRotationBetweenVectors"))
+            local rot = CFrame.fromRotationBetweenVectors(Vector3.xAxis, Vector3.yAxis)
+            assert(typeof(rot) == "CFrame" and (rot:VectorToWorldSpace(Vector3.xAxis) - Vector3.yAxis).Magnitude < 1e-4)
+            assert(pcall(CFrame.fromRotationBetweenVectors, Vector3.zero, Vector3.zero))
+
+            for _, item in {
+                { Path2DControlPoint, Path2DControlPoint.new(), true },
+                { RotationCurveKey, RotationCurveKey.new(1, CFrame.new()), true },
+                { FloatCurveKey, FloatCurveKey.new(1, 1, Enum.KeyInterpolationMode.Linear), true },
+                { ValueCurveKey, ValueCurveKey.new(1, 1), true },
+                { SecurityCapabilities, SecurityCapabilities.fromCurrent(), false },
+            } do
+                local ctor, v, same_nc = item[1], item[2], item[3]
+                assert(info_ok(ctor.new, "new"), typeof(v) .. " ctor name")
+                assert(getmetatable(v) == "The metatable is locked", typeof(v) .. " mt")
+                local idx, nc = cap_idx(v), cap_nc(v)
+                assert(info_ok(idx, "") and info_ok(nc, ""), typeof(v) .. " meta")
+                assert((idx == nc) == same_nc, typeof(v) .. " nc/idx")
+            end
+            assert(info_ok(SecurityCapabilities.fromCurrent, "fromCurrent"))
+            assert(info_ok(Instance.new, "new"))
+
+            -- Distinct deprecated Instance method closures vs auto-lowercased aliases
+            local idx = cap_idx(game)
+            assert(idx(workspace, "GetChildren") == idx(game, "GetChildren"))
+            assert(idx(workspace, "GetChildren") ~= idx(game, "getChildren"))
+            assert(idx(workspace, "FindFirstChild") ~= idx(game, "findFirstChild"))
+            assert(idx(workspace, "FindFirstChildWhichIsA") == idx(game, "findFirstChildWhichIsA"))
+            assert(idx(workspace, "IsA") ~= idx(game, "isA"))
+            assert(idx(game, "getService") ~= idx(game, "GetService"))
+            assert(idx(workspace, "GetAttribute") == idx(game, "getAttribute"))
+
+            -- Embedded NUL-byte truncation in Instance.new, __index errors, QueryDescendants, GetService, Signals, Enums
+            local s, e = pcall(idx, game, "GetChildren" .. string.rep("\0", 245))
+            assert(not s and string.find(e, "GetChildren is not a valid member of DataModel", 1, true))
+            local part = Instance.new("Part\0trailing")
+            assert(typeof(part) == "Instance" and part.ClassName == "Part")
+            assert(part.Elasticity == 0.5 and math.abs(part.Friction - 0.3) < 1e-6)
+            assert(part.CurrentPhysicalProperties == PhysicalProperties.new(0.7, 0.3, 0.5, 1, 1, 0.3))
+
+            -- Lowercase __newindex rules & brickColor sync
+            local ni
+            xpcall(function() (game :: any)[nil] = nil end, function() ni = debug.info(2, "f") end)
+            s, e = pcall(ni, part, "position", Vector3.new(1, 2, 3))
+            assert(not s and e == 'position is not a valid member of Part "Part"')
+            local red = BrickColor.Red()
+            s, e = pcall(ni, part, "brickColor", red)
+            assert(s and part.BrickColor == red and not rawequal(part.BrickColor, red))
+
+            -- Random __namecall self-check (real Instance + spoofed __type proxy) and NextUnitVector
+            local rnc = cap_nc(Random.new(1))
+            local proxy = newproxy(true)
+            getmetatable(proxy).__namecall = function() return true end
+            proxy:NextInteger()
+            s, e = pcall(rnc, part)
+            assert(not s and e == "invalid argument #1 (Random expected, got Instance)")
+            local proxy2 = newproxy(true)
+            getmetatable(proxy2).__type = "Random"
+            s, e = pcall(rnc, proxy2)
+            assert(not s and e == "invalid argument #1 (Random expected, got userdata)")
+            local uv = Random.new(67):NextUnitVector()
+            assert(uv == vector.create(-0.6120325922966003, 0.7562759518623352, -0.23122042417526245))
+
+            -- Service names, GetService NUL truncation & capability checks, QueryDescendants
+            assert(game:GetService("RunService").Name == "Run Service")
+            assert(game:GetService("TeleportService").Name == "Teleport Service")
+            assert(game:GetService("ScriptContext").Name == "Script Context")
+            assert(game:GetService("Players\0x") == game:GetService("Players"))
+            s, e = pcall(function() return game:GetService("NetworkClient\0x") end)
+            assert(not s and e == "The current thread cannot create 'NetworkClient' (lacking capability Plugin)")
+            s, e = pcall(function() return game:GetService("Player\0x") end)
+            assert(not s and e == "The current thread cannot create 'Player' (lacking capability WritePlayer)")
+            s, e = pcall(function() return game:GetService("AuroraScript\0x") end)
+            assert(not s and e == "This type can not be instantiated")
+            assert(game:QueryDescendants(">ReplicatedFirst\0x")[1] == game:GetService("ReplicatedFirst"))
+
+            -- Read-only Ref property checks type before read-only
+            local players = game:GetService("Players")
+            s, e = pcall(ni, players, "localPlayer", 1)
+            assert(not s and e == "Unable to assign property localPlayer. Player expected, got number")
+            s, e = pcall(ni, players, "localPlayer", players.LocalPlayer)
+            assert(not s and e == "Unable to assign property localPlayer. Property is read only")
+
+            -- GetPropertyChangedSignal rejects non-properties
+            s, e = pcall(function() return part:GetPropertyChangedSignal("Changed") end)
+            assert(not s and e == "Changed is not a valid property name.")
+
+            -- Color3 NaN ToHSV/ToHex & fromHex NUL truncation/length
+            local c1, c2 = Color3.new(0/0, 0, 0), Color3.new(0, 0/0, 0/0)
+            local h1, s1, v1 = c1:ToHSV()
+            local h2, s2, v2 = c2:ToHSV()
+            assert(h1 ~= h1 and s1 ~= s1 and v1 ~= v1)
+            assert(h2 == h2 and s2 == s2 and v2 == v2)
+            s, e = pcall(function() return c1:ToHex() end)
+            assert(not s and e == "Unable to convert color to valid hex code")
+            assert(pcall(Color3.fromHex, "000\0hello"))
+            s, e = pcall(Color3.fromHex, "00000\0hello")
+            assert(not s and e == "Unable to convert characters to hex value")
+
+            -- DateTime bounds & overflow (no Rust panic)
+            local lim = DateTime.fromUnixTimestamp(253402300799.99997)
+            assert(lim.UnixTimestampMillis == 253402300799000)
+            s, e = pcall(DateTime.fromUnixTimestamp, 253402300800)
+            assert(not s and e == "Error interpreting timestamp as a precise point in time. Fields out of range. UnixTimestamp should be between -17987443200 and 253402300799.")
+            s, e = pcall(DateTime.fromUnixTimestampMillis, 253402300800000)
+            assert(not s and e == "Error interpreting timestampMillis as a precise point in time. Fields out of range. UnixTimestampMillis should be between -17987443200000 and 253402300799999.")
+            s, e = pcall(DateTime.fromUniversalTime, 1399.9)
+            assert(not s and e == "Error interpreting year, month, day, hour, minute, second as a precise point in time. Fields out of range.")
+            s, e = pcall(DateTime.fromUniversalTime, 5848, 11, 20, 4, -math.huge, 0/0, 0/0)
+            assert(not s)
+
+            -- task.spawn refuses already-waiting thread with plain string error
+            local main = coroutine.running()
+            local spawn_err
+            task.defer(function()
+                local _, err = pcall(task.spawn, main)
+                spawn_err = err
+            end)
+            task.wait()
+            assert(spawn_err == "Cannot call task.spawn on a thread that is already 'waiting' in the task library")
+
+            print("ALL_OK")
+        "#;
+        let out = run(Side::Server, &[("AEL", src)], &[]);
+        expect(&out, &["ALL_OK"]);
+        assert_eq!(out, vec!["ALL_OK"], "unexpected output: {out:#?}");
+    }
+
+    #[test]
+    fn signal_wrapper_preserves_connector_fenv() {
+        // Mirrors Roact's SingleEventManager connecting an event on behalf of
+        // F3X's Core ModuleScript: inside the callback, getfenv(0) must be the
+        // connecting thread's environment (Core), not the wrapper module's,
+        // while requiring a nested ModuleScript inside the callback still gives
+        // that module its own getfenv(0).
+        let main = r#"
+            local Core = require(script.Core)
+            Core.Fire()
+            task.wait(0.05)
+            print("DONE", Core.Result)
+        "#;
+        let wrapper = r#"
+            local W = {}
+            function W.connect(ev, fn)
+                return ev:Connect(function(...)
+                    fn(...)
+                end)
+            end
+            return W
+        "#;
+        let inner = r#"
+            return { own = getfenv(0) == getfenv(1), script = getfenv(0).script == script }
+        "#;
+        let core = r#"
+            local Core = getfenv(0)
+            Scope = "Workspace"
+            local W = require(script.Parent.Wrapper)
+            local ev = Instance.new("BindableEvent")
+            W.connect(ev.Event, function()
+                local e0 = getfenv(0)
+                local nested = require(script.Parent.Inner)
+                Core.Result = tostring(e0 == Core) .. "/" .. tostring(e0.Scope) .. "/" .. tostring(nested.own) .. "/" .. tostring(nested.script)
+            end)
+            function Core.Fire()
+                ev:Fire()
+            end
+            return Core
+        "#;
+        let out = run(
+            Side::Server,
+            &[("Main", main)],
+            &[("Wrapper", wrapper), ("Inner", inner), ("Core", core)],
+        );
+        expect(&out, &["DONE true/Workspace/true/true"]);
     }
 }

@@ -777,8 +777,13 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
 }
 
 fn rgb_to_hsv(c: [f32; 3]) -> (f32, f32, f32) {
-    let max = c[0].max(c[1]).max(c[2]);
-    let min = c[0].min(c[1]).min(c[2]);
+    // C++ std::max / std::min semantics: `(a < b) ? b : a` / `(b < a) ? b : a`.
+    // When R is NaN, both stay NaN → (NaN, NaN, NaN); when G/B are NaN and R
+    // is finite, R is kept → finite (H, S, V), matching Roblox.
+    let cmax = |a: f32, b: f32| if a < b { b } else { a };
+    let cmin = |a: f32, b: f32| if b < a { b } else { a };
+    let max = cmax(cmax(c[0], c[1]), c[2]);
+    let min = cmin(cmin(c[0], c[1]), c[2]);
     let d = max - min;
     let h = if d == 0.0 {
         0.0
@@ -872,6 +877,9 @@ impl UserData for LColor3 {
             Ok((h as f64, s as f64, v as f64))
         });
         m.add_method("ToHex", |_, this, ()| {
+            if !this.0.iter().all(|v| v.is_finite()) {
+                return Err(rt_err("Unable to convert color to valid hex code"));
+            }
             let c = this.0.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
             // Lower case, as Studio's (0.747: MainBackground:ToHex() "191a1f").
             Ok(format!("{:02x}{:02x}{:02x}", c[0], c[1], c[2]))
@@ -1248,10 +1256,11 @@ impl UserData for LEnum {
 
 impl LEnum {
     fn index(lua: &Lua, this: &LEnum, key: String) -> mlua::Result<Value> {
-        if let Some(item) = LEnumItem::from_name(&this.0, &key) {
+        let key = key.split('\0').next().unwrap_or(&key);
+        if let Some(item) = LEnumItem::from_name(&this.0, key) {
             return enum_value(lua, item);
         }
-        match key.as_str() {
+        match key {
             "GetEnumItems" => enum_method(lua, "GetEnumItems", "Enum", |lua, this: LEnum, _| {
                 let items = LEnumItem::items(&this.0).ok_or_else(|| rt_err("unknown enum"))?;
                 let t = lua.create_table_with_capacity(items.len(), 0)?;
@@ -1331,8 +1340,9 @@ impl UserData for LEnums {
         f.add_meta_field("__type", "Enums");
         f.add_meta_field_with("__index", |lua| {
             enum_meta(lua, "rs_enums_index", &ENUMS, |lua, _, key| {
-                if LEnumItem::script_enum_exists(&key) {
-                    return enum_type_value(lua, &key);
+                let key = key.split('\0').next().unwrap_or(&key);
+                if LEnumItem::script_enum_exists(key) {
+                    return enum_type_value(lua, key);
                 }
                 if key == "GetEnums" {
                     return enum_method(lua, "GetEnums", "Enums", |lua, _: LEnums, _| {
@@ -1597,6 +1607,32 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
         })?,
     )?;
     cf.set(
+        "fromRotationBetweenVectors",
+        lua.create_function(|_, (from, to): (LVector3, LVector3)| {
+            let a = from.0;
+            let b = to.0;
+            let rot = if a.length_squared() <= 1e-12 || b.length_squared() <= 1e-12 {
+                Mat3::IDENTITY
+            } else {
+                let a = a.normalize();
+                let b = b.normalize();
+                let dot = a.dot(b);
+                if dot >= 1.0 - 1e-6 {
+                    Mat3::IDENTITY
+                } else if dot <= -1.0 + 1e-6 {
+                    let mut axis = Vec3::X.cross(a);
+                    if axis.length_squared() <= 1e-6 {
+                        axis = Vec3::Y.cross(a);
+                    }
+                    Mat3::from_axis_angle(axis.normalize(), std::f32::consts::PI)
+                } else {
+                    Mat3::from_quat(glam::Quat::from_rotation_arc(a, b))
+                }
+            };
+            Ok(LCFrame(Xform { pos: Vec3::ZERO, rot }))
+        })?,
+    )?;
+    cf.set(
         "lookAt",
         lua.create_function(|_, (p, t, up): (LVector3, LVector3, Option<LVector3>)| {
             Ok(LCFrame(look_at(
@@ -1644,7 +1680,11 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
     c3.set(
         "fromHex",
         lua.create_function(|_, hex: String| {
+            let hex = hex.split('\0').next().unwrap_or(&hex);
             let h = hex.trim_start_matches('#');
+            if h.len() != 3 && h.len() != 6 {
+                return Err(rt_err("Unable to convert characters to hex value"));
+            }
             let h = if h.len() == 3 {
                 h.chars().flat_map(|c| [c, c]).collect::<String>()
             } else {
@@ -2195,6 +2235,51 @@ impl UserData for LNumberSequenceKeypoint {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct LDockWidgetPluginGuiInfo {
+    pub initial_dock_state: LEnumItem,
+    pub initial_enabled: bool,
+    pub initial_enabled_should_override_restore: bool,
+    pub floating_x_size: f32,
+    pub floating_y_size: f32,
+    pub min_width: f32,
+    pub min_height: f32,
+}
+from_ud!(LDockWidgetPluginGuiInfo, "DockWidgetPluginGuiInfo");
+
+impl UserData for LDockWidgetPluginGuiInfo {
+    fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
+        f.add_meta_field("__type", "DockWidgetPluginGuiInfo");
+        f.add_field_method_get("InitialEnabled", |_, this| Ok(this.initial_enabled));
+        f.add_field_method_get("InitialEnabledShouldOverrideRestore", |_, this| {
+            Ok(this.initial_enabled_should_override_restore)
+        });
+        f.add_field_method_get("FloatingXSize", |_, this| Ok(this.floating_x_size as f64));
+        f.add_field_method_get("FloatingYSize", |_, this| Ok(this.floating_y_size as f64));
+        f.add_field_method_get("MinWidth", |_, this| Ok(this.min_width as f64));
+        f.add_field_method_get("MinHeight", |_, this| Ok(this.min_height as f64));
+    }
+
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            let b01 = |v: bool| if v { 1 } else { 0 };
+            Ok(format!(
+                "InitialDockState:{} InitialEnabled:{} InitialEnabledShouldOverrideRestore:{} FloatingXSize:{} FloatingYSize:{} MinWidth:{} MinHeight:{}",
+                this.initial_dock_state.name,
+                b01(this.initial_enabled),
+                b01(this.initial_enabled_should_override_restore),
+                this.floating_x_size,
+                this.floating_y_size,
+                this.min_width,
+                this.min_height,
+            ))
+        });
+        m.add_meta_method(MetaMethod::Eq, |_, this, o: LDockWidgetPluginGuiInfo| {
+            Ok(*this == o)
+        });
+    }
+}
+
 /// FloatCurveKey (FloatCurve keys, HapticEffect waveforms): every field
 /// writable after creation, the tangents nil until set [verified:
 /// RobloxPlayer 0.747 has a setter for Time, Value, LeftTangent,
@@ -2628,14 +2713,10 @@ impl UserData for LRandom {
             Ok(this.next_int(lo, hi) as f64)
         });
         m.add_method_mut("NextUnitVector", |_, this, ()| {
-            let z = this.next_unit() * 2.0 - 1.0;
-            let phi = this.next_unit() * std::f64::consts::TAU;
+            let phi = (this.next_u32() as f32) * (-32f32).exp2() * std::f32::consts::TAU;
+            let z = (this.next_u32() as f32) * (-32f32).exp2() * 2.0 - 1.0;
             let r = (1.0 - z * z).max(0.0).sqrt();
-            Ok(LVector3(Vec3::new(
-                (r * phi.cos()) as f32,
-                (r * phi.sin()) as f32,
-                z as f32,
-            )))
+            Ok(LVector3(Vec3::new(r * phi.cos(), r * phi.sin(), z)))
         });
         m.add_method_mut("Shuffle", |_, this, t: Table| {
             let mut i = t.raw_len() as i64;
@@ -2741,13 +2822,53 @@ impl LDateTime {
         s: i64,
         ms: i64,
     ) -> Option<Self> {
-        if !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) {
+        if !(1400..=9999).contains(&y) || !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) {
             return None;
         }
-        let days = days_from_civil(y, mo, d);
-        Some(LDateTime {
-            millis: days * 86_400_000 + h * 3_600_000 + mi * 60_000 + s * 1000 + ms,
-        })
+        let days = days_from_civil(y, mo, d) as i128;
+        let total = days * 86_400_000
+            + (h as i128) * 3_600_000
+            + (mi as i128) * 60_000
+            + (s as i128) * 1000
+            + (ms as i128);
+        if !(Self::MIN_MILLIS as i128..=Self::MAX_MILLIS as i128).contains(&total) {
+            return None;
+        }
+        Some(LDateTime { millis: total as i64 })
+    }
+
+    pub const MIN_SECS: i64 = -17_987_443_200;
+    pub const MAX_SECS: i64 = 253_402_300_799;
+    pub const MIN_MILLIS: i64 = -17_987_443_200_000;
+    pub const MAX_MILLIS: i64 = 253_402_300_799_999;
+
+    pub fn from_universal_checked(
+        y: i64,
+        mo: i64,
+        d: i64,
+        h: i64,
+        mi: i64,
+        s: i64,
+        ms: i64,
+    ) -> LResult<Self> {
+        if !(1400..=9999).contains(&y) || !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) {
+            return Err(rt_err(
+                "Error interpreting year, month, day, hour, minute, second as a precise point in time. Fields out of range.",
+            ));
+        }
+        let days = days_from_civil(y, mo, d) as i128;
+        let total = days * 86_400_000
+            + (h as i128) * 3_600_000
+            + (mi as i128) * 60_000
+            + (s as i128) * 1000
+            + (ms as i128);
+        if total > Self::MAX_MILLIS as i128 {
+            return Err(rt_err("Over the max DateTime supported: 9999-12-31T23:59:59Z"));
+        }
+        if total < Self::MIN_MILLIS as i128 {
+            return Err(rt_err("Below the min DateTime supported: 1400-01-01T00:00:00Z"));
+        }
+        Ok(LDateTime { millis: total as i64 })
     }
 
     /// The same wall-clock reading in the machine's time zone (offset at
@@ -2986,7 +3107,22 @@ impl UserData for LDateTime {
         // Local time: the machine's zone offset at that instant (as the
         // Roblox client does; Argon's waypoint names show the local clock).
         m.add_method("ToUniversalTime", |lua, this, ()| this.table(lua));
-        m.add_method("ToLocalTime", |lua, this, ()| this.local().table(lua));
+        m.add_method("ToLocalTime", |lua, this, ()| {
+            let is_server = lua
+                .app_data_ref::<crate::runtime::World>()
+                .is_some_and(|w| w.side == crate::runtime::Side::Server);
+            if is_server {
+                return this.table(lua);
+            }
+            let loc = this.local();
+            if loc.millis > LDateTime::MAX_MILLIS {
+                return Err(rt_err("Over the max DateTime supported: 9999-12-31T23:59:59Z"));
+            }
+            if loc.millis < LDateTime::MIN_MILLIS {
+                return Err(rt_err("Below the min DateTime supported: 1400-01-01T00:00:00Z"));
+            }
+            loc.table(lua)
+        });
         m.add_method("ToIsoDate", |_, this, ()| Ok(this.iso()));
         m.add_method(
             "FormatUniversalTime",
@@ -4000,22 +4136,49 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     dt.set(
         "fromUnixTimestamp",
         lua.create_function(|_, s: f64| {
+            let sec = s.trunc();
+            if !sec.is_finite()
+                || sec < LDateTime::MIN_SECS as f64
+                || sec > LDateTime::MAX_SECS as f64
+            {
+                return Err(rt_err(
+                    "Error interpreting timestamp as a precise point in time. Fields out of range. UnixTimestamp should be between -17987443200 and 253402300799.",
+                ));
+            }
             Ok(LDateTime {
-                millis: (s * 1000.0).floor() as i64,
+                millis: (sec as i64) * 1000,
             })
         })?,
     )?;
     dt.set(
         "fromUnixTimestampMillis",
         lua.create_function(|_, ms: f64| {
-            Ok(LDateTime {
-                millis: ms.floor() as i64,
-            })
+            let m = ms.trunc();
+            if !m.is_finite()
+                || m < LDateTime::MIN_MILLIS as f64
+                || m > LDateTime::MAX_MILLIS as f64
+            {
+                return Err(rt_err(
+                    "Error interpreting timestampMillis as a precise point in time. Fields out of range. UnixTimestampMillis should be between -17987443200000 and 253402300799999.",
+                ));
+            }
+            Ok(LDateTime { millis: m as i64 })
         })?,
     )?;
     let from_parts = lua.create_function(|_, a: mlua::Variadic<Value>| {
-        let p = |i: usize, d: f64| a.get(i).and_then(num).unwrap_or(d).floor() as i64;
-        LDateTime::from_universal(
+        let p = |i: usize, d: f64| -> i64 {
+            let v = a.get(i).and_then(num).unwrap_or(d);
+            if v.is_nan() {
+                0
+            } else if v >= i64::MAX as f64 {
+                i64::MAX
+            } else if v <= i64::MIN as f64 {
+                i64::MIN
+            } else {
+                v.trunc() as i64
+            }
+        };
+        LDateTime::from_universal_checked(
             p(0, 1970.0),
             p(1, 1.0),
             p(2, 1.0),
@@ -4024,7 +4187,6 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
             p(5, 0.0),
             p(6, 0.0),
         )
-        .ok_or_else(|| rt_err("DateTime: invalid date"))
     })?;
     dt.set("fromUniversalTime", from_parts.clone())?;
     dt.set("fromLocalTime", from_parts)?;
@@ -4124,6 +4286,48 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
         })?,
     )?;
     g.set("SecurityCapabilities", sc)?;
+    let dwpgi = lua.create_table()?;
+    dwpgi.set(
+        "new",
+        lua.create_function(|_, a: mlua::Variadic<Value>| {
+            let dock_state = match a.first() {
+                None | Some(Value::Nil) => LEnumItem {
+                    enum_type: "InitialDockState".into(),
+                    name: "Right".into(),
+                    value: 0,
+                },
+                Some(Value::Integer(n)) => {
+                    LEnumItem::from_value("InitialDockState", *n as u32).ok_or_else(|| {
+                        rt_err("DockWidgetPluginGuiInfo.new first argument expects InitialDockState input")
+                    })?
+                }
+                Some(Value::Number(n)) => {
+                    LEnumItem::from_value("InitialDockState", *n as u32).ok_or_else(|| {
+                        rt_err("DockWidgetPluginGuiInfo.new first argument expects InitialDockState input")
+                    })?
+                }
+                Some(v) => match ud::<LEnumItem>(v) {
+                    Some(e) if e.enum_type == "InitialDockState" => e,
+                    _ => {
+                        return Err(rt_err(
+                            "DockWidgetPluginGuiInfo.new first argument expects InitialDockState input",
+                        ))
+                    }
+                },
+            };
+            let n = |i: usize| a.get(i).and_then(num).unwrap_or(0.0) as f32;
+            Ok(LDockWidgetPluginGuiInfo {
+                initial_dock_state: dock_state,
+                initial_enabled: matches!(a.get(1), Some(Value::Boolean(true))),
+                initial_enabled_should_override_restore: matches!(a.get(2), Some(Value::Boolean(true))),
+                floating_x_size: n(3),
+                floating_y_size: n(4),
+                min_width: n(5),
+                min_height: n(6),
+            })
+        })?,
+    )?;
+    g.set("DockWidgetPluginGuiInfo", dwpgi)?;
     Ok(())
 }
 
@@ -4773,16 +4977,17 @@ impl UserData for LSignal {
         f.add_meta_field_with("__index", |lua| {
             crate::cmeta::cached(lua, "rs_signal_index", |lua| {
                 let inner = lua.create_function(|lua, (this, key): (mlua::AnyUserData, String)| {
+                    let key = key.split('\0').next().unwrap_or(&key);
                     let this = this.borrow::<LSignal>()?;
-                    let v: Value = this.data.raw_get(key.as_str())?;
+                    let v: Value = this.data.raw_get(key)?;
                     if !v.is_nil() {
                         return Ok(v);
                     }
-                    if let Value::Function(f) = this.methods.raw_get::<Value>(key.as_str())? {
+                    if let Value::Function(f) = this.methods.raw_get::<Value>(key)? {
                         // ConnectParallel checks its Actor rule before self
                         //.
-                        let self_type = (key != "ConnectParallel").then_some("RBXScriptSignal");
-                        return crate::cmeta::method(lua, &key, None, Some(f), self_type)
+                        let self_type = (!matches!(key, "ConnectParallel" | "connectParallel")).then_some("RBXScriptSignal");
+                        return crate::cmeta::method(lua, key, None, Some(f), self_type)
                             .map(Value::Function);
                     }
                     Err(rt_err(format!("{key} is not a valid member of RBXScriptSignal")))

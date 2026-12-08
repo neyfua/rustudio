@@ -307,6 +307,8 @@ fn draw_clipped_polyline(
 }
 
 /// Paints camera-facing 3D polygons sorted far-to-near with near-plane clipping.
+/// Uses an indexed `egui::Mesh` rather than `Shape::convex_polygon` so acute
+/// cone/pyramid tip triangles never trigger egui's AA feather miter spikes.
 fn draw_culled_faces(
     vp: glam::Mat4,
     cam_pos: Vec3,
@@ -314,6 +316,7 @@ fn draw_culled_faces(
     faces: Vec<Vec<Vec3>>,
     col: Color32,
     painter: &egui::Painter,
+    bounds: &mut Option<Rect>,
 ) {
     let mut visible: Vec<(f32, Vec<Vec3>)> = faces
         .into_iter()
@@ -330,10 +333,46 @@ fn draw_culled_faces(
         })
         .collect();
     visible.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut mesh = egui::Mesh::default();
     for (_, poly) in visible {
         if let Some(screen) = clip_project_poly(vp, rect, &poly) {
-            painter.add(Shape::convex_polygon(screen, col, Stroke::NONE));
+            if screen.len() < 3 {
+                continue;
+            }
+            let base = mesh.vertices.len() as u32;
+            for p in &screen {
+                extend_rect(bounds, *p);
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: *p,
+                    uv: egui::epaint::WHITE_UV,
+                    color: col,
+                });
+            }
+            for i in 1..(screen.len() as u32 - 1) {
+                mesh.indices.push(base);
+                mesh.indices.push(base + i);
+                mesh.indices.push(base + i + 1);
+            }
         }
+    }
+    if !mesh.is_empty() {
+        painter.add(Shape::mesh(mesh));
+    }
+}
+
+#[inline]
+fn extend_rect(bounds: &mut Option<Rect>, p: Pos2) {
+    match bounds {
+        Some(r) => r.extend_with(p),
+        None => *bounds = Some(Rect::from_min_max(p, p)),
+    }
+}
+
+#[inline]
+fn extend_rect_with(bounds: &mut Option<Rect>, add: Rect) {
+    match bounds {
+        Some(r) => *r = r.union(add),
+        None => *bounds = Some(add),
     }
 }
 
@@ -341,6 +380,7 @@ impl Gui {
     /// Adornments the scripts made, under the LocalPlayer's PlayerGui and in
     /// Workspace (found with `sync_roots`' scan: `adorn_roots`).
     pub(super) fn draw_adornments(&mut self, d: &Document, cam: &Camera, rect: Rect, painter: &egui::Painter) {
+        self.adorn_screen_rects.clear();
         let mut list: Vec<Ref> = self.adorn_roots.iter().copied().filter(|r| d.exists(*r)).collect();
         // The LocalPlayer's PlayerGui's, in tree order (`sync_roots` keeps
         // the set from the journal; the order is found again when it changes).
@@ -400,10 +440,12 @@ impl Gui {
             }
 
             let Some((cf, size)) = adornee(d, a) else { continue };
-            let sphere = |c: Vec3, r: f32, colour: Color32| {
+            let mut hit_bounds: Option<Rect> = None;
+            let sphere = |c: Vec3, r: f32, colour: Color32, hit: &mut Option<Rect>| {
                 if let Some(p) = proj(c) {
                     let px = r / cam.world_per_px(rect, c);
                     painter.circle_filled(p, px, colour);
+                    extend_rect_with(hit, Rect::from_center_size(p, egui::Vec2::splat((px * 2.0).max(4.0))));
                 }
             };
             match class.as_str() {
@@ -422,7 +464,7 @@ impl Gui {
                             vec![pt(-1., -1., 1.), pt(1., -1., 1.), pt(1., 1., 1.), pt(-1., 1., 1.)],
                             vec![pt(-1., -1., -1.), pt(-1., 1., -1.), pt(1., 1., -1.), pt(1., -1., -1.)],
                         ];
-                        draw_culled_faces(vp, cam.pos, rect, faces, scol, painter);
+                        draw_culled_faces(vp, cam.pos, rect, faces, scol, painter, &mut None);
                     }
                     let lt = num(d, a, "LineThickness", 0.15).max(0.02);
                     let wpp = cam.world_per_px(rect, cf.pos).max(1e-4);
@@ -468,12 +510,12 @@ impl Gui {
                     let h = size * 0.5 + Vec3::splat(0.02);
                     let pt = |x: f32, y: f32, z: f32| cf.apply(Vec3::new(x * h.x, y * h.y, z * h.z));
                     let quad = match face {
-                        0 => vec![pt(1., -1., -1.), pt(1., 1., -1.), pt(1., 1., 1.), pt(1., -1., 1.)],
-                        1 => vec![pt(-1., 1., -1.), pt(-1., 1., 1.), pt(1., 1., 1.), pt(1., 1., -1.)],
-                        2 => vec![pt(-1., -1., 1.), pt(1., -1., 1.), pt(1., 1., 1.), pt(-1., 1., 1.)],
-                        3 => vec![pt(-1., -1., -1.), pt(-1., -1., 1.), pt(-1., 1., 1.), pt(-1., 1., -1.)],
-                        4 => vec![pt(-1., -1., -1.), pt(1., -1., -1.), pt(1., -1., 1.), pt(-1., -1., 1.)],
-                        _ => vec![pt(-1., -1., -1.), pt(-1., 1., -1.), pt(1., 1., -1.), pt(1., -1., -1.)],
+                        0 => vec![pt(1., -1., -1.), pt(1., 1., -1.), pt(1., 1., 1.), pt(1., -1., 1.)],   // Right
+                        1 => vec![pt(-1., 1., -1.), pt(-1., 1., 1.), pt(1., 1., 1.), pt(1., 1., -1.)],   // Top
+                        2 => vec![pt(-1., -1., 1.), pt(1., -1., 1.), pt(1., 1., 1.), pt(-1., 1., 1.)],   // Back
+                        3 => vec![pt(-1., -1., -1.), pt(-1., -1., 1.), pt(-1., 1., 1.), pt(-1., 1., -1.)], // Left
+                        4 => vec![pt(-1., -1., -1.), pt(1., -1., -1.), pt(1., -1., 1.), pt(-1., -1., 1.)], // Bottom
+                        _ => vec![pt(-1., -1., -1.), pt(-1., 1., -1.), pt(1., 1., -1.), pt(1., -1., -1.)], // Front
                     };
                     if let Some(screen) = clip_project_poly(vp, rect, &quad) {
                         painter.add(Shape::convex_polygon(screen, rgba(rgb, alpha * 0.25), Stroke::NONE));
@@ -508,6 +550,7 @@ impl Gui {
                     items.sort_by(|a, b| b.0.total_cmp(&a.0));
                     for (_, world_base, world_pos, world_dir) in items {
                         if style == 1 {
+                            // Movement arrow: shaft from face + cone head
                             let tip = world_pos + world_dir * 0.85;
                             let base_cone = world_pos - world_dir * 0.35;
                             if let Some(seg) = clip_project_segment(vp, rect, world_base, base_cone) {
@@ -531,10 +574,11 @@ impl Gui {
                             }
                             cap.reverse();
                             cfaces.push(cap);
-                            draw_culled_faces(vp, cam.pos, rect, cfaces, col, painter);
+                            draw_culled_faces(vp, cam.pos, rect, cfaces, col, painter, &mut hit_bounds);
                         } else if let Some(p) = proj(world_pos) {
                             let px = HANDLE_R / cam.world_per_px(rect, world_pos).max(1e-4);
                             draw_shaded_sphere(painter, p, px, rgb, alpha);
+                            extend_rect_with(&mut hit_bounds, Rect::from_center_size(p, egui::Vec2::splat((px * 2.0).max(4.0))));
                         }
                     }
                 }
@@ -561,12 +605,18 @@ impl Gui {
                             })
                             .collect();
                         draw_clipped_polyline(vp, rect, &pts, true, Stroke::new(1.75, c), painter);
+                        for pt in &pts {
+                            if let Some(sp) = proj(*pt) {
+                                extend_rect(&mut hit_bounds, sp);
+                            }
+                        }
                         let spot = if flag == A::X { Vec3::Z } else if flag == A::Y { Vec3::X } else { Vec3::Y };
-                        for sgn in [1.0_f32, -1.0] {
-                            let wp = cf.apply(spot * (sgn * radius));
+                        for sign in [1.0_f32, -1.0] {
+                            let wp = cf.apply(spot * (radius * sign));
                             if let Some(p) = proj(wp) {
                                 let px = HANDLE_R / cam.world_per_px(rect, wp).max(1e-4);
                                 draw_shaded_sphere(painter, p, px, arc_rgb, alpha);
+                                extend_rect_with(&mut hit_bounds, Rect::from_center_size(p, egui::Vec2::splat((px * 2.0).max(4.0))));
                             }
                         }
                     }
@@ -578,7 +628,7 @@ impl Gui {
                     };
                     let rel = vec3_of(d.prop(a, "SizeRelativeOffset")).unwrap_or(Vec3::ZERO);
                     let base = then(&Xform { pos: cf.apply(size * rel * 0.5), rot: cf.rot }, &local);
-                    let boxed = |s: Vec3, off: Vec3| {
+                    let boxed = |s: Vec3, off: Vec3, hit: &mut Option<Rect>| {
                         let h = s * 0.5;
                         let c = |x: f32, y: f32, z: f32| base.apply(off + Vec3::new(x * h.x, y * h.y, z * h.z));
                         let faces = vec![
@@ -589,17 +639,17 @@ impl Gui {
                             vec![c(-1., -1., 1.), c(1., -1., 1.), c(1., 1., 1.), c(-1., 1., 1.)],
                             vec![c(-1., -1., -1.), c(-1., 1., -1.), c(1., 1., -1.), c(1., -1., -1.)],
                         ];
-                        draw_culled_faces(vp, cam.pos, rect, faces, col, painter);
+                        draw_culled_faces(vp, cam.pos, rect, faces, col, painter, hit);
                     };
                     match class.as_str() {
-                        "SphereHandleAdornment" => sphere(base.pos, num(d, a, "Radius", 1.0), col),
-                        "BoxHandleAdornment" => boxed(vec3_of(d.prop(a, "Size")).unwrap_or(Vec3::ONE), Vec3::ZERO),
+                        "SphereHandleAdornment" => sphere(base.pos, num(d, a, "Radius", 1.0), col, &mut hit_bounds),
+                        "BoxHandleAdornment" => boxed(vec3_of(d.prop(a, "Size")).unwrap_or(Vec3::ONE), Vec3::ZERO, &mut hit_bounds),
                         "ImageHandleAdornment" => {
                             let s = match d.prop(a, "Size") {
                                 Some(Variant::Vector2(v)) => Vec3::new(v.x, v.y, 0.05),
                                 _ => Vec3::new(1.0, 1.0, 0.05),
                             };
-                            boxed(s, Vec3::ZERO)
+                            boxed(s, Vec3::ZERO, &mut hit_bounds)
                         }
                         "CylinderHandleAdornment" => {
                             let r = num(d, a, "Radius", 1.0).max(0.0);
@@ -632,6 +682,11 @@ impl Gui {
                                             Stroke::new(px_thick.clamp(1.25, 4.0), col),
                                             painter,
                                         );
+                                        for pt in &pts {
+                                            if let Some(sp) = proj(*pt) {
+                                                extend_rect(&mut hit_bounds, sp);
+                                            }
+                                        }
                                     } else {
                                         let z0 = -h * 0.5;
                                         let z1 = h * 0.5;
@@ -661,7 +716,7 @@ impl Gui {
                                             faces.push(vec![ring_pt(inner, 0, z0), ring_pt(r, 0, z0), ring_pt(r, 0, z1), ring_pt(inner, 0, z1)]);
                                             faces.push(vec![ring_pt(r, segs, z0), ring_pt(inner, segs, z0), ring_pt(inner, segs, z1), ring_pt(r, segs, z1)]);
                                         }
-                                        draw_culled_faces(vp, cam.pos, rect, faces, col, painter);
+                                        draw_culled_faces(vp, cam.pos, rect, faces, col, painter, &mut hit_bounds);
                                     }
                                 } else {
                                     // Solid cylinder (e.g. SpotLight / SurfaceLight rays, dragger shafts).
@@ -676,6 +731,8 @@ impl Gui {
                                             base.apply(Vec3::new(0.0, 0.0, z1)),
                                         ) {
                                             painter.line_segment(seg, Stroke::new(px_diam.clamp(1.25, 3.0), col));
+                                            extend_rect(&mut hit_bounds, seg[0]);
+                                            extend_rect(&mut hit_bounds, seg[1]);
                                         }
                                     } else {
                                         let segs = ((angle_deg / 360.0) * 32.0).ceil().clamp(6.0, 32.0) as usize;
@@ -707,7 +764,7 @@ impl Gui {
                                                 faces.push(vec![ring_pt(segs, z0), c0, c1, ring_pt(segs, z1)]);
                                             }
                                         }
-                                        draw_culled_faces(vp, cam.pos, rect, faces, col, painter);
+                                        draw_culled_faces(vp, cam.pos, rect, faces, col, painter, &mut hit_bounds);
                                     }
                                 }
                             }
@@ -731,22 +788,32 @@ impl Gui {
                                     base_cap.push(p0);
                                 }
                                 faces.push(base_cap);
-                                draw_culled_faces(vp, cam.pos, rect, faces, col, painter);
+                                draw_culled_faces(vp, cam.pos, rect, faces, col, painter, &mut hit_bounds);
                             }
                         }
                         "PyramidHandleAdornment" => {
                             let h = num(d, a, "Height", 1.0);
                             let s = num(d, a, "Size", 1.0);
-                            boxed(Vec3::new(s, s, h), Vec3::new(0.0, 0.0, -h * 0.5))
+                            boxed(Vec3::new(s, s, h), Vec3::new(0.0, 0.0, -h * 0.5), &mut hit_bounds)
                         }
                         "LineHandleAdornment" => {
                             let l = num(d, a, "Length", 5.0);
                             if let Some(seg) = clip_project_segment(vp, rect, base.pos, base.apply(Vec3::new(0.0, 0.0, -l))) {
                                 painter.line_segment(seg, Stroke::new(num(d, a, "Thickness", 1.0).max(1.0), col));
+                                extend_rect(&mut hit_bounds, seg[0]);
+                                extend_rect(&mut hit_bounds, seg[1]);
                             }
                         }
                         _ => {}
                     }
+                }
+            }
+            if let Some(b) = hit_bounds {
+                if b.intersects(rect)
+                    && alpha > 0.01
+                    && (doc::is_a(&class, "HandleAdornment") || doc::is_a(&class, "HandlesBase"))
+                {
+                    self.adorn_screen_rects.push(b);
                 }
             }
         }

@@ -1003,17 +1003,26 @@ impl Editor {
             let fly_resp = top_icon(
                 ui,
                 "device-gamepad-2",
-                if fly_on { theme::accent() } else { theme::text() },
+                if fly_on || self.mobile_ui.desktop_fly_customize { theme::accent() } else { theme::text() },
                 true,
             )
             .on_hover_text(if fly_on {
-                "Movement Gizmos: On — shows on-screen fly joystick & altitude pad in the 3D viewport (click to hide)"
+                "Movement Gizmos: On — left-click to hide, right-click to customize position/size/opacity"
             } else {
-                "Movement Gizmos: Off — show on-screen fly joystick & altitude pad in the 3D viewport"
+                "Movement Gizmos: Off — left-click to show, right-click to customize"
             });
             self.ui_rects.insert("test.fly_pad", fly_resp.rect);
             if fly_resp.clicked() {
                 rustudio_core::rustudio_settings::set_desktop_fly_pad(!fly_on);
+                if fly_on {
+                    self.mobile_ui.desktop_fly_customize = false;
+                }
+            } else if fly_resp.secondary_clicked() {
+                if !fly_on {
+                    rustudio_core::rustudio_settings::set_desktop_fly_pad(true);
+                }
+                self.mobile_ui.desktop_fly_customize = !self.mobile_ui.desktop_fly_customize;
+                self.mobile_ui.desktop_fly_drag = None;
             }
             if crate::viewport_fullscreen::supported() {
                 let (enabled, active) = self.action_state("full_screen");

@@ -452,7 +452,7 @@ impl ObjImages {
     fn write(&self,path:&Path)->Result<Option<PathBuf>,String>{
         if self.files.is_empty(){return Ok(None);}
         let folder=path.with_file_name(&self.folder);
-        fs::create_dir(&folder).map_err(|e|io_error(&folder,e))?;
+        fs::create_dir_all(&folder).map_err(|e|io_error(&folder,e))?;
         for (i,data) in self.files.iter().enumerate(){progress::item("Writing textures",&self.folder,i,self.files.len());if let Err(e)=write_atomic(&folder.join(format!("tex_{i}.png")),data){let _=fs::remove_dir_all(&folder);return Err(e);}}
         Ok(Some(folder))
     }
@@ -1097,6 +1097,24 @@ fn output_path(path: &Path, default_ext: &str, extensions: &[&str]) -> Result<Pa
     Ok(path)
 }
 #[cfg(not(target_arch = "wasm32"))]
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
+    }
+    Ok(())
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(src, dst)?;
+            let _ = fs::remove_file(src);
+            Ok(())
+        }
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
 fn write_atomic(path: &Path, data: &[u8]) -> Result<(),String> {
     write_atomic_with(path,Some(data.len()),|f|f.write_all(data))
 }
@@ -1116,7 +1134,7 @@ fn write_atomic_with(path:&Path, total:Option<usize>, write:impl FnOnce(&mut pro
         write(&mut out).and_then(|_|out.flush())
     }.and_then(|_|f.sync_all());
     drop(f);
-    let result=result.and_then(|_|progress::check().map_err(std::io::Error::other)).and_then(|_|fs::rename(&temp,path));
+    let result=result.and_then(|_|progress::check().map_err(std::io::Error::other)).and_then(|_|replace_file(&temp,path));
     if let Err(e)=result { let _=fs::remove_file(&temp); return Err(io_error(path,e)); }
     Ok(())
 }
@@ -1124,6 +1142,7 @@ fn write_atomic_with(path:&Path, total:Option<usize>, write:impl FnOnce(&mut pro
 impl MeshExporter for ObjExporter {
     fn export(&self,doc:&Document,roots:&[Ref],path:&Path)->Result<ExportReport,String>{
         let path=output_path(path,"obj",&["obj"])?;
+        ensure_parent_dir(&path)?;
         let stem=path.file_stem().ok_or("Invalid OBJ filename")?.to_string_lossy();
         // ASCII material name is portable across OBJ readers; the OBJ itself
         // retains the exact selected filename, including spaces and Unicode.
@@ -1691,6 +1710,7 @@ fn glb_bytes(json:Vec<u8>,bin:Vec<u8>)->Result<Vec<u8>,String>{
 impl MeshExporter for GltfExporter {
     fn export(&self,doc:&Document,roots:&[Ref],path:&Path)->Result<ExportReport,String>{
         let path=output_path(path,"gltf",&["gltf","glb"])?;
+        ensure_parent_dir(&path)?;
         let binary=path.extension().is_some_and(|e|e.eq_ignore_ascii_case("glb"));
         if !binary && !path.extension().is_some_and(|e|e.eq_ignore_ascii_case("gltf")){return Err("Choose a .gltf or .glb filename".into());}
         let mut scene=GltfScene::default();

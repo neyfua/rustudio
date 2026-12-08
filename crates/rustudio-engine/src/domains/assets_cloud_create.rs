@@ -464,7 +464,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     let res = Value::UserData(lua.create_userdata(
                         LEnumItem::from_name("CreateAssetResult", "Success").unwrap(),
                     )?);
-                    Ok((true, res, Value::Integer(id as i64)))
+                    Ok((true, res, crate::lua_int(id as i64)))
                 }
                 CreateOutcome::Err { result, message } => {
                     let res = Value::UserData(lua.create_userdata(

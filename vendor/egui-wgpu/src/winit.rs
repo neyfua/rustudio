@@ -201,16 +201,31 @@ impl Painter {
     ) -> Result<(), crate::WgpuError> {
         profiling::function_scope!();
 
-        let Some(old_state) = self.surfaces.remove(&viewport_id) else {
+        let Some(mut old_state) = self.surfaces.remove(&viewport_id) else {
             return Ok(());
         };
 
-        let surface = self.instance.create_surface(Arc::clone(window))?;
+        let surface = match self.instance.create_surface(Arc::clone(window)) {
+            Ok(surface) => surface,
+            Err(err) => {
+                // Keep the surface entry registered with `needs_recreate = true`
+                // so a transient failure (e.g. Android ANativeWindow swap during
+                // resume/rotation) retries on the next frame instead of
+                // permanently dropping `ViewportId::ROOT` into a black screen.
+                old_state.needs_recreate = true;
+                self.surfaces.insert(viewport_id, old_state);
+                self.context.request_repaint_of(viewport_id);
+                return Err(err.into());
+            }
+        };
+        let size = window.inner_size();
+        let width = if size.width > 0 { size.width } else { old_state.width };
+        let height = if size.height > 0 { size.height } else { old_state.height };
         self.install_surface(
             surface,
             viewport_id,
-            old_state.width,
-            old_state.height,
+            width,
+            height,
             old_state.resizing,
         );
         Ok(())
@@ -357,7 +372,7 @@ impl Painter {
                 height,
                 alpha_mode,
                 resizing,
-                needs_reconfigure: false,
+                needs_reconfigure: width == 0 || height == 0,
                 needs_recreate: false,
                 painted_frames: 0,
             },
@@ -610,6 +625,27 @@ impl Painter {
 
         let mut vsync_sec = 0.0;
 
+        // On Android resume (`InitWindow`), `Painter::set_window` can fail
+        // transiently while SurfaceFlinger finishes rebinding the ANativeWindow,
+        // leaving `self.surfaces` without an entry for `viewport_id`. Recover
+        // here instead of permanently returning 0.0 into a black screen.
+        if !self.surfaces.contains_key(&viewport_id) && self.render_state.is_some() {
+            match self.instance.create_surface(Arc::clone(window)) {
+                Ok(surface) => {
+                    let size = window.inner_size();
+                    self.install_surface(surface, viewport_id, size.width, size.height, false);
+                }
+                Err(err) => {
+                    log::error!("Failed to create surface on paint for {viewport_id:?}: {err}");
+                    self.context.request_repaint_after_for(
+                        std::time::Duration::from_millis(50),
+                        viewport_id,
+                    );
+                    return vsync_sec;
+                }
+            }
+        }
+
         // If the previous frame produced `CurrentSurfaceTexture::Lost`, the action match
         // below set `needs_recreate`. Recreate the surface now, before re-borrowing
         // `self.render_state` / `self.surfaces` for the rest of the paint.
@@ -620,6 +656,10 @@ impl Painter {
             && let Err(err) = self.recreate_surface(viewport_id, window)
         {
             log::error!("Failed to recreate surface for {viewport_id:?}: {err}");
+            // Retry shortly — on Android resume, ANativeWindow can briefly reject
+            // surface creation while SurfaceFlinger finishes rebinding.
+            self.context
+                .request_repaint_after_for(std::time::Duration::from_millis(50), viewport_id);
             return vsync_sec;
         }
 
@@ -649,6 +689,18 @@ impl Painter {
         let Some(surface_state) = self.surfaces.get_mut(&viewport_id) else {
             return vsync_sec;
         };
+
+        if surface_state.width == 0 || surface_state.height == 0 {
+            let size = window.inner_size();
+            if size.width > 0 && size.height > 0 {
+                surface_state.width = size.width;
+                surface_state.height = size.height;
+                surface_state.needs_reconfigure = true;
+            } else {
+                self.context.request_repaint_of(viewport_id);
+                return vsync_sec;
+            }
+        }
 
         let mut encoder =
             render_state
@@ -721,7 +773,23 @@ impl Painter {
                         surface_state.needs_recreate = true;
                         self.context.request_repaint_of(viewport_id);
                     }
-                    SurfaceErrorAction::SkipFrame => {}
+                    SurfaceErrorAction::SkipFrame => {
+                        match other {
+                            wgpu::CurrentSurfaceTexture::Timeout => {
+                                self.context.request_repaint_of(viewport_id);
+                            }
+                            wgpu::CurrentSurfaceTexture::Occluded => {
+                                // On Android task-switcher / unlock transitions,
+                                // SurfaceFlinger can report Occluded for a frame or two
+                                // before becoming presentable again.
+                                self.context.request_repaint_after_for(
+                                    std::time::Duration::from_millis(50),
+                                    viewport_id,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 return vsync_sec;
             }

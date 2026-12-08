@@ -542,6 +542,12 @@ impl Game {
             let sit = b(rustudio_core::ukey!("Sit"), false);
             let platform = b(rustudio_core::ukey!("PlatformStand"), false);
             let jump_prop = b(rustudio_core::ukey!("Jump"), false);
+            if !b(rustudio_core::ukey!("EvaluateStateMachine"), true) {
+                if let Some(s) = self.play.as_mut() {
+                    s.physics.set_humanoid_ctl(model, None);
+                }
+                continue;
+            }
             let move_dir = match h_inst
                 .and_then(|i| i.properties.get(&rustudio_core::ukey!("MoveDirection")))
                 .cloned()
@@ -716,10 +722,24 @@ impl Game {
                         for m in list {
                             match m {
                                 doc::Mark::Prop(r, name) => {
-                                    let Some(&(model, part)) = npcs.member_of.get(&r) else { continue };
-                                    let relevant = if part { !motion.contains(&name) } else { name == name_key };
-                                    if relevant {
-                                        dirty.push(model);
+                                    if let Some(&(model, part)) = npcs.member_of.get(&r) {
+                                        let relevant = if part { !motion.contains(&name) } else { name == name_key };
+                                        if relevant {
+                                            dirty.push(model);
+                                        }
+                                    }
+                                    if matches!(
+                                        name.as_str(),
+                                        "Part0" | "Part1" | "Part0Internal" | "Part1Internal" | "Enabled" | "Attachment0" | "Attachment1"
+                                    ) {
+                                        let mut cur = r;
+                                        while let Some(i) = self.doc.dom.get_by_ref(cur) {
+                                            if mines.contains(&cur) {
+                                                dirty_players.insert(cur);
+                                                break;
+                                            }
+                                            cur = i.parent();
+                                        }
                                     }
                                 }
                                 doc::Mark::Tree(r) => {

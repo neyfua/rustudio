@@ -143,6 +143,8 @@ pub struct Layout {
     #[serde(default)]
     pub show_view_selector: Option<bool>,
     #[serde(default)]
+    pub show_status_bar: Option<bool>,
+    #[serde(default)]
     pub show_fly_pad: Option<bool>,
     #[serde(default)]
     pub orientation_mode: Option<u8>,
@@ -304,6 +306,7 @@ impl Layout {
         if let Some(v) = self.show_gui { ed.ui.show_gui = v; }
         if let Some(v) = self.show_core_gui { ed.ui.show_core_gui = v; }
         if let Some(v) = self.show_view_selector { ed.ui.show_view_selector = v; }
+        if let Some(v) = self.show_status_bar { ed.ui.show_status_bar = v; }
         if let Some(v) = self.show_fly_pad { ed.mobile_ui.show_fly_pad = v; }
         if let Some(v) = self.orientation_mode { crate::android_bridge::set_orientation(v); }
         if let Some(v) = self.show_welds { ed.show_welds = v; }
@@ -480,6 +483,7 @@ impl Saver {
             show_gui: Some(ed.ui.show_gui),
             show_core_gui: Some(ed.ui.show_core_gui_saved.unwrap_or(ed.ui.show_core_gui)),
             show_view_selector: Some(ed.ui.show_view_selector),
+            show_status_bar: Some(ed.ui.show_status_bar),
             show_fly_pad: Some(ed.mobile_ui.show_fly_pad),
             orientation_mode: Some(crate::android_bridge::orientation_mode()),
             show_welds: Some(ed.show_welds),
@@ -622,11 +626,12 @@ mod tests {
         };
         assert!(layout.panels(&main).popped.is_empty());
         let old: Layout = serde_json::from_str(r#"{"version":1,"zoom":1.25}"#).unwrap();
-        assert!(old.popped.is_empty() && old.homes.is_empty() && old.wrap_text.is_none() && old.show_core_gui.is_none() && old.show_view_selector.is_none() && old.show_fly_pad.is_none() && old.orientation_mode.is_none());
-        let saved: Layout = serde_json::from_str(r#"{"version":1,"wrap_text":false,"show_core_gui":false,"show_view_selector":false,"show_fly_pad":false,"orientation_mode":1}"#).unwrap();
+        assert!(old.popped.is_empty() && old.homes.is_empty() && old.wrap_text.is_none() && old.show_core_gui.is_none() && old.show_view_selector.is_none() && old.show_status_bar.is_none() && old.show_fly_pad.is_none() && old.orientation_mode.is_none());
+        let saved: Layout = serde_json::from_str(r#"{"version":1,"wrap_text":false,"show_core_gui":false,"show_view_selector":false,"show_status_bar":false,"show_fly_pad":false,"orientation_mode":1}"#).unwrap();
         assert_eq!(saved.wrap_text, Some(false));
         assert_eq!(saved.show_core_gui, Some(false));
         assert_eq!(saved.show_view_selector, Some(false));
+        assert_eq!(saved.show_status_bar, Some(false));
         assert_eq!(saved.show_fly_pad, Some(false));
         assert_eq!(saved.orientation_mode, Some(1));
     }

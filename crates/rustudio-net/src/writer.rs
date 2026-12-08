@@ -146,6 +146,7 @@ pub fn wire_name_for<'a>(class: &str, name: &'a str) -> &'a str {
         ("Model", "Scale") => return "ScaleFactor",
         ("TrussPart", "Style") => return "style",
         ("Humanoid", "Health") => return "Health_XML",
+        ("Sound", "PlaybackSpeed") => return "Pitch",
         ("MaterialService", "Use2022Materials") => return "Use2022MaterialsXml",
         ("WeldConstraint", "Part0") => return "Part0Internal",
         ("WeldConstraint", "Part1") => return "Part1Internal",
@@ -583,7 +584,7 @@ fn new_object(
         if prop.ty==0x1c && !references {skipped.push((name.clone(),format!("{class}.{name} is a reference: send it as a property change after the create")));continue;}
         // Encode once here so a value without a wire form drops only itself.
         let value=match prepare_value(prop.ty,&collision_group_wire(name,value)) {Ok(v)=>v,Err(e)=>{skipped.push((name.clone(),e));continue;}};
-        if let Err(e)=encode_value(&mut Vec::new(),schema,prop.ty,&value,false) {skipped.push((name.clone(),format!("{class}.{name}: {e}")));continue;}
+        if let Err(e)=encode_value(&mut Vec::new(),schema,prop.ty,&value,prop.ty==0x21) {skipped.push((name.clone(),format!("{class}.{name}: {e}")));continue;}
         let canonical = name.as_str() == prop.name.as_str();
         encoded.push((pi as u8, canonical, prop.ty, value));
     }
@@ -608,11 +609,11 @@ fn new_object(
     // gets the session closed (0x104).
     let first = |ty: u8| matches!(ty, 0x03 | 0x06 | 0x1c | 0x21 | 0x22 | 0x2f | 0x45);
     for &(pi, _, ty, ref value) in encoded.iter().filter(|(_, _, ty, _)| first(*ty)) {
-        out.push(pi);encode_value(&mut out,schema,ty,value,false)?;
+        out.push(pi);encode_value(&mut out,schema,ty,value,ty==0x21)?;
     }
     out.push(0xff);
     for &(pi, _, ty, ref value) in encoded.iter().filter(|(_, _, ty, _)| !first(*ty)) {
-        out.push(pi);encode_value(&mut out,schema,ty,value,false)?;
+        out.push(pi);encode_value(&mut out,schema,ty,value,ty==0x21)?;
     }
     out.push(0xff);
     for (_, _, _, value) in encoded
@@ -1620,6 +1621,7 @@ mod tests {
                 props: vec![SchemaProp { name: "Texture".into(), ty: 0x21 }, SchemaProp { name: "Transparency".into(), ty: 0x0b }],
                 events: vec![],
             }],
+            content_prefixes: vec![String::new()],
             ..Default::default()
         };
         let props = vec![
@@ -1627,14 +1629,69 @@ mod tests {
             ("Texture".to_string(), PropValue::String("rbxassetid://1".into())),
         ];
         let out = create(&schema, 7, "Decal", 1, &props).unwrap();
-        // 83 02, ref (01 + u32), u16 class 0, then [00 Texture] ff [01 f32] ff.
-        let mut want = vec![0x83, 2, 1, 7, 0, 0, 0, 0, 0, 0];
+        // 83 02, ref (01 + u32), u16 class 0, then [00 Texture (prefix 0 + varstr)] ff [01 f32] ff.
+        let mut want = vec![0x83, 2, 1, 7, 0, 0, 0, 0, 0, 0, 0];
         put_varstr(&mut want, b"rbxassetid://1");
         want.push(0xff);
         want.push(1);
         want.extend_from_slice(&0.5f32.to_le_bytes());
         want.push(0xff);
         assert_eq!(&out[..want.len()], want.as_slice());
+
+        let mut dec = Decoder::new();
+        dec.schema = Some(schema);
+        let ops = dec.decode_frame(out[0], &out[1..]);
+        assert!(dec.errors.is_empty(), "decode errors: {:?}", dec.errors);
+        assert_eq!(ops.len(), 1);
+    }
+
+    #[test]
+    fn new_object_content_id_uses_compressed_prefix_and_sound_pitch_wire_alias() {
+        let schema = Schema {
+            content_prefixes: vec!["".into(), "rbxassetid://".into()],
+            classes: vec![
+                SchemaClass {
+                    name: "CharacterMesh".into(),
+                    props: vec![
+                        SchemaProp { name: "MeshId".into(), ty: 0x21 },
+                        SchemaProp { name: "OverlayTextureContent".into(), ty: 0x3d },
+                    ],
+                    events: vec![],
+                },
+                SchemaClass {
+                    name: "Sound".into(),
+                    props: vec![SchemaProp { name: "Pitch".into(), ty: 0x0b }],
+                    events: vec![],
+                },
+            ],
+            global_props: vec![(0, 0), (0, 1), (1, 0)],
+            ..Default::default()
+        };
+        let cm_props = vec![
+            ("MeshId".to_string(), PropValue::String("rbxassetid://12345".into())),
+            ("OverlayTextureContent".to_string(), PropValue::String("rbxassetid://67890".into())),
+        ];
+        let frame = create(&schema, 7, "CharacterMesh", 1, &cm_props).unwrap();
+        let mut dec = Decoder::new();
+        dec.schema = Some(schema.clone());
+        let ops = dec.decode_frame(frame[0], &frame[1..]);
+        assert!(dec.errors.is_empty(), "character mesh decode errors: {:?}", dec.errors);
+        match &ops[0] {
+            RepOp::NewInstance { props, .. } => {
+                assert!(props.iter().any(|(n, v)| n == "MeshId" && matches!(v, PropValue::String(s) if s == "rbxassetid://12345")), "props={props:?}");
+                assert!(props.iter().any(|(n, v)| n == "OverlayTextureContent" && matches!(v, PropValue::String(s) if s == "rbxassetid://67890")), "props={props:?}");
+            }
+            other => panic!("expected NewInstance, got {other:?}"),
+        }
+
+        let sound_frame = property(&schema, 8, "Sound", "PlaybackSpeed", &PropValue::Float32(1.75)).unwrap();
+        let sound_ops = dec.decode_frame(sound_frame[0], &sound_frame[1..]);
+        assert!(dec.errors.is_empty(), "sound decode errors: {:?}", dec.errors);
+        assert!(matches!(
+            &sound_ops[0],
+            RepOp::ChangeProperty { id: 8, name, value: PropValue::Float32(v) }
+                if name == "Pitch" && (*v - 1.75).abs() < 1e-6
+        ), "got {sound_ops:?}");
     }
 
     /// A game client's RightGrip weld goes with its Part0 / Part1 in the

@@ -151,7 +151,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             Some(Variant::Int64(v)) => v,
             _ => 0,
         };
-        return Ok(Some(Value::Integer(n)));
+        return Ok(Some(crate::lua_int(n)));
     }
     if let Some(v) = props::prop_get(lua, r, class, key)? {
         return Ok(Some(v));

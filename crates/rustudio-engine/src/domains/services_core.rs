@@ -71,6 +71,31 @@ pub(super) fn install(lua: &Lua, rs: &Table) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    rs.set(
+        "third_party_asset_allowed",
+        lua.create_function(|lua, ()| {
+            let allowed = world(lua)
+                .ok()
+                .and_then(|w| {
+                    let d = w.d();
+                    let asvc = d.find_child(d.dom.root_ref(), "AssetService")?;
+                    match d.prop(asvc, "AllowInsertFreeAssets") {
+                        Some(rbx_dom_weak::types::Variant::Bool(b)) => Some(b),
+                        _ => None,
+                    }
+                })
+                .unwrap_or(true);
+            Ok(allowed)
+        })?,
+    )?;
+    rs.set(
+        "third_party_purchase_allowed",
+        lua.create_function(|_, ()| Ok(rustudio_core::experience_security::third_party_sales_allowed()))?,
+    )?;
+    rs.set(
+        "third_party_teleport_allowed",
+        lua.create_function(|_, ()| Ok(rustudio_core::experience_security::third_party_teleports_allowed()))?,
+    )?;
     let m: Table = lua.load(include_str!("services_core.luau")).set_name("=rustudio.services.core").call(rs.clone())?;
     lua.set_named_registry_value("svc_core_impl", m)
 }
@@ -235,7 +260,7 @@ fn name_arg(args: &MultiValue, method: &str) -> mlua::Result<String> {
 fn one(lua: &Lua, f: Fast) -> mlua::Result<MultiValue> {
     Ok(MultiValue::from_iter([match f {
         Fast::Flag(b) => Value::Boolean(b),
-        Fast::Int(i) => Value::Integer(i),
+        Fast::Int(i) => crate::lua_int(i),
         Fast::Str(s) => Value::String(lua.create_string(s)?),
     }]))
 }
@@ -654,7 +679,7 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
             let flag = name_arg(args, name)?;
             let default = match (name, arg(args, 2)) {
                 ("DefineFastFlag", Value::Boolean(b)) => Fast::Flag(b),
-                ("DefineFastInt", Value::Integer(i)) => Fast::Int(i),
+                ("DefineFastInt", Value::Integer(i)) => Fast::Int(i as i64),
                 ("DefineFastInt", Value::Number(n)) => Fast::Int(n as i64),
                 ("DefineFastString", Value::String(s)) => Fast::Str(s.to_str()?.to_string()),
                 _ => return Err(rt_err(format!("{name}: Argument 2 missing or nil"))),

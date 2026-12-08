@@ -279,6 +279,14 @@ impl SkinGpu {
         self.due.retain(|s| *s != slot);
     }
 
+    /// Drops all cached source buffers and per-slot skinning jobs (keeping the
+    /// compiled compute pipeline) when switching places.
+    pub fn clear(&mut self) {
+        self.sources.clear();
+        self.jobs.clear();
+        self.due.clear();
+    }
+
     /// Records this frame's dispatches.
     pub fn encode(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let Some(pipeline) = self.pipeline.as_ref().filter(|_| !self.due.is_empty()) else {

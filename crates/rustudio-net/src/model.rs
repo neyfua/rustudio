@@ -541,7 +541,7 @@ impl LiveModel {
     }
 
     fn apply_prop(&mut self, r: Ref, prop: PreparedProp) {
-        let PreparedProp { name, value } = prop;
+        let PreparedProp { mut name, value } = prop;
         // Content properties (MeshContent, TextureContent …) keep their
         // own name for every class, MeshPart's too: Document::prop gives
         // the legacy name (TextureID) the twin's id as a string, as
@@ -569,6 +569,12 @@ impl LiveModel {
             return;
         }
         let Some(inst) = self.dom.get_by_ref_mut(r) else { return };
+        // On Sound, Roblox replicates `PlaybackSpeed` under its deprecated
+        // wire name `Pitch`. Map class-scoped so `AudioPitchShifter.Pitch`
+        // keeps its own `Pitch` property.
+        if inst.class.as_str() == "Sound" && name.as_str() == "Pitch" {
+            name = ustr("PlaybackSpeed");
+        }
         match value {
             Prepared::Name(text) => inst.name = text,
             // A union's geometry handle: its contents if they've arrived
@@ -694,6 +700,9 @@ fn clear_stale_local_twin(inst: &mut rbx_dom_weak::Instance, name: &str) {
         }
         ("Humanoid", "Health_XML") => {
             inst.properties.remove(&ustr("Health"));
+        }
+        ("Sound", "PlaybackSpeed") => {
+            inst.properties.remove(&ustr("Pitch"));
         }
         ("TrussPart", "Style") => {
             inst.properties.remove(&ustr("style"));
@@ -1613,5 +1622,48 @@ mod tests {
         assert_eq!(kids, vec![("SpecialMesh".to_string(), "Mesh".to_string()), ("StringValue".to_string(), "Named".to_string())]);
         assert_eq!(m.dom().get_by_ref(m.reference(5).unwrap()).unwrap().name, "Wedge");
         assert_eq!(m.parked_count(), 0);
+    }
+
+    #[test]
+    fn sound_pitch_updates_playback_speed_without_affecting_audio_pitch_shifter() {
+        let mut m = LiveModel::new();
+        m.apply(RepOp::NewInstance { id: 1, class: "DataModel".into(), parent: None, props: vec![] });
+        m.apply(RepOp::NewInstance {
+            id: 2,
+            class: "Sound".into(),
+            parent: Some(1),
+            props: vec![("Pitch".into(), PropValue::Float32(1.5))],
+        });
+        let snd = m.reference(2).unwrap();
+        assert_eq!(
+            m.dom().get_by_ref(snd).unwrap().properties.get(&ustr("PlaybackSpeed")),
+            Some(&Variant::Float32(1.5))
+        );
+        assert!(m.dom().get_by_ref(snd).unwrap().properties.get(&ustr("Pitch")).is_none());
+
+        m.dom_mut().get_by_ref_mut(snd).unwrap().properties.insert(ustr("Pitch"), Variant::Float32(0.5));
+        m.apply(RepOp::ChangeProperty {
+            id: 2,
+            name: "Pitch".into(),
+            value: PropValue::Float32(2.0),
+        });
+        assert_eq!(
+            m.dom().get_by_ref(snd).unwrap().properties.get(&ustr("PlaybackSpeed")),
+            Some(&Variant::Float32(2.0))
+        );
+        assert!(m.dom().get_by_ref(snd).unwrap().properties.get(&ustr("Pitch")).is_none());
+
+        m.apply(RepOp::NewInstance {
+            id: 3,
+            class: "AudioPitchShifter".into(),
+            parent: Some(1),
+            props: vec![("Pitch".into(), PropValue::Float32(1.25))],
+        });
+        let aps = m.reference(3).unwrap();
+        assert_eq!(
+            m.dom().get_by_ref(aps).unwrap().properties.get(&ustr("Pitch")),
+            Some(&Variant::Float32(1.25))
+        );
+        assert!(m.dom().get_by_ref(aps).unwrap().properties.get(&ustr("PlaybackSpeed")).is_none());
     }
 }

@@ -614,6 +614,16 @@ fn sync_cached_ui_flags(vals: &serde_json::Map<String, Value>) {
     if let Some(b) = vals.get("desktop_fly_pad").and_then(Value::as_bool) {
         DESKTOP_FLY_PAD_OVERRIDE.store(if b { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
     }
+    if let Some(b) = vals.get("classic_thumbstick").and_then(Value::as_bool) {
+        CLASSIC_THUMBSTICK_OVERRIDE.store(if b { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(v) = vals.get("fly_gizmos") {
+        if let Ok(parsed) = serde_json::from_value::<FlyGizmosSettings>(v.clone()) {
+            if let Ok(mut guard) = fly_gizmos_lock().write() {
+                *guard = parsed.sanitized();
+            }
+        }
+    }
 }
 
 fn saved(key: &str) -> Option<Value> {
@@ -794,10 +804,11 @@ pub fn debug_logging() -> bool {
     )
 }
 
-/// Early-release Android auto-upload of scrubbed diagnostics & perf heartbeats
-/// (`RUSTUDIO_AUTO_TELEMETRY`, then saved, defaulting to `true` on Android).
+/// Early-release mobile (Android / iOS) auto-upload of scrubbed diagnostics &
+/// perf heartbeats (`RUSTUDIO_AUTO_TELEMETRY`, then saved, defaulting to `true`
+/// on Android and iOS).
 pub fn android_auto_telemetry() -> bool {
-    if !cfg!(target_os = "android") {
+    if !cfg!(any(target_os = "android", target_os = "ios")) {
         return false;
     }
     resolve_bool_on_default(
@@ -1268,7 +1279,10 @@ pub fn bool_default(key: &str) -> bool {
     if key == "live_data" {
         return cfg!(target_arch = "wasm32");
     }
-    !matches!(key, "project_any_path" | "builtin_plugins" | "camera_invert_y" | "debug_logging" | "setup_done")
+    !matches!(
+        key,
+        "project_any_path" | "builtin_plugins" | "camera_invert_y" | "debug_logging" | "setup_done"
+    )
 }
 
 /// The dialog writes a value: defaults are removed from the file.
@@ -1563,13 +1577,214 @@ pub fn desktop_fly_pad() -> bool {
     match DESKTOP_FLY_PAD_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => touch_device(),
+        _ => {
+            #[cfg(target_os = "ios")]
+            if crate::ios_ffi::has_hardware_keyboard() {
+                return false;
+            }
+            #[cfg(target_os = "android")]
+            if crate::android_ffi::has_hardware_keyboard() {
+                return false;
+            }
+            touch_device()
+        }
     }
 }
 
 pub fn set_desktop_fly_pad(enabled: bool) {
     DESKTOP_FLY_PAD_OVERRIDE.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
     set("desktop_fly_pad", Some(Value::Bool(enabled)));
+    flush();
+}
+
+static CLASSIC_THUMBSTICK_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=unset(false), 1=false, 2=true
+
+/// Uses the static Roblox Classic Thumbstick style instead of the floating
+/// DynamicThumbstick in both Edit mode (mobile / desktop fly pad) and Play
+/// mode (`UserGameSettings.TouchMovementMode = Enum.TouchMovementMode.Thumbstick`).
+pub fn classic_thumbstick() -> bool {
+    CLASSIC_THUMBSTICK_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) == 2
+}
+
+pub fn set_classic_thumbstick(enabled: bool) {
+    CLASSIC_THUMBSTICK_OVERRIDE.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    set("classic_thumbstick", Some(Value::Bool(enabled)));
+    flush();
+}
+
+/// Independent normalized `[0.0, 1.0]` rectangle inside the viewport/screen for a
+/// Movement Gizmo activation zone (independent X, Y, Width, Height).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FlyZoneRect {
+    /// Left edge as a fraction of viewport width (`0.0..=1.0`).
+    pub x: f32,
+    /// Top edge as a fraction of viewport height (`0.0..=1.0`).
+    pub y: f32,
+    /// Width as a fraction of viewport width (`0.02..=1.0`).
+    pub w: f32,
+    /// Height as a fraction of viewport height (`0.02..=1.0`).
+    pub h: f32,
+}
+
+impl FlyZoneRect {
+    /// Basic sanity guards only: prevents NaN/negative/0-size/off-screen rects
+    /// while allowing any independent width & height from 2% up to 100% anywhere
+    /// in the viewport.
+    pub fn sanitized(self) -> Self {
+        let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        let w = finite(self.w, 0.28).clamp(0.02, 1.0);
+        let h = finite(self.h, 0.36).clamp(0.02, 1.0);
+        let x = finite(self.x, 0.0).clamp(0.0, (1.0 - w).max(0.0));
+        let y = finite(self.y, (1.0 - h).max(0.0)).clamp(0.0, (1.0 - h).max(0.0));
+        Self { x, y, w, h }
+    }
+
+    /// Mirrors this zone horizontally across the viewport (`Swap Sides`).
+    pub fn mirrored_x(self) -> Self {
+        let s = self.sanitized();
+        Self {
+            x: (1.0 - s.x - s.w).clamp(0.0, (1.0 - s.w).max(0.0)),
+            ..s
+        }
+    }
+}
+
+/// Unconstrained per-profile overrides for Movement Gizmos (Joystick + Altitude Pad),
+/// persisted in `settings.json` with full backwards compatibility (every field is
+/// `Option` so unset fields cleanly fall back to existing `MobileLayoutConfig`).
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub struct FlyGizmoOverrides {
+    /// Normalized Joystick center X (`0.0..=1.0` of viewport width).
+    #[serde(default)]
+    pub joy_pos_x: Option<f32>,
+    /// Normalized Joystick center Y (`0.0..=1.0` of viewport height).
+    #[serde(default)]
+    pub joy_pos_y: Option<f32>,
+    /// Unconstrained Joystick scale (`0.20..=8.0`).
+    #[serde(default)]
+    pub joy_scale: Option<f32>,
+    /// Joystick opacity (`0.0..=1.0`).
+    #[serde(default)]
+    pub joy_opacity: Option<f32>,
+    /// Independent Joystick activation zone (`x, y, w, h` in `0.0..=1.0`).
+    #[serde(default)]
+    pub joy_zone: Option<FlyZoneRect>,
+    /// Normalized Altitude Pad center X (`0.0..=1.0` of viewport width).
+    #[serde(default)]
+    pub alt_pos_x: Option<f32>,
+    /// Normalized Altitude Pad center Y (`0.0..=1.0` of viewport height).
+    #[serde(default)]
+    pub alt_pos_y: Option<f32>,
+    /// Unconstrained Altitude Pad scale (`0.20..=8.0`).
+    #[serde(default)]
+    pub alt_scale: Option<f32>,
+    /// Altitude Pad opacity (`0.0..=1.0`).
+    #[serde(default)]
+    pub alt_opacity: Option<f32>,
+    /// Independent Altitude Pad activation zone (`x, y, w, h` in `0.0..=1.0`).
+    #[serde(default)]
+    pub alt_zone: Option<FlyZoneRect>,
+}
+
+impl FlyGizmoOverrides {
+    pub fn sanitized(self) -> Self {
+        let norm01 = |v: Option<f32>| v.filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 1.0));
+        let scale = |v: Option<f32>| v.filter(|x| x.is_finite()).map(|x| x.clamp(0.20, 8.0));
+        Self {
+            joy_pos_x: norm01(self.joy_pos_x),
+            joy_pos_y: norm01(self.joy_pos_y),
+            joy_scale: scale(self.joy_scale),
+            joy_opacity: norm01(self.joy_opacity),
+            joy_zone: self.joy_zone.map(FlyZoneRect::sanitized),
+            alt_pos_x: norm01(self.alt_pos_x),
+            alt_pos_y: norm01(self.alt_pos_y),
+            alt_scale: scale(self.alt_scale),
+            alt_opacity: norm01(self.alt_opacity),
+            alt_zone: self.alt_zone.map(FlyZoneRect::sanitized),
+        }
+    }
+
+    pub fn mirror_x(&mut self) {
+        if let Some(x) = &mut self.joy_pos_x {
+            *x = (1.0 - *x).clamp(0.0, 1.0);
+        }
+        if let Some(z) = &mut self.joy_zone {
+            *z = z.mirrored_x();
+        }
+        if let Some(x) = &mut self.alt_pos_x {
+            *x = (1.0 - *x).clamp(0.0, 1.0);
+        }
+        if let Some(z) = &mut self.alt_zone {
+            *z = z.mirrored_x();
+        }
+    }
+}
+
+/// Stored Movement Gizmos overrides across Desktop UI and Mobile UI orientations.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub struct FlyGizmosSettings {
+    #[serde(default)]
+    pub desktop: FlyGizmoOverrides,
+    #[serde(default)]
+    pub mobile_landscape: FlyGizmoOverrides,
+    #[serde(default)]
+    pub mobile_portrait: FlyGizmoOverrides,
+}
+
+impl FlyGizmosSettings {
+    pub fn sanitized(self) -> Self {
+        Self {
+            desktop: self.desktop.sanitized(),
+            mobile_landscape: self.mobile_landscape.sanitized(),
+            mobile_portrait: self.mobile_portrait.sanitized(),
+        }
+    }
+
+    pub fn profile(&self, mobile_on: bool, portrait: bool) -> &FlyGizmoOverrides {
+        if !mobile_on {
+            &self.desktop
+        } else if portrait {
+            &self.mobile_portrait
+        } else {
+            &self.mobile_landscape
+        }
+    }
+
+    pub fn profile_mut(&mut self, mobile_on: bool, portrait: bool) -> &mut FlyGizmoOverrides {
+        if !mobile_on {
+            &mut self.desktop
+        } else if portrait {
+            &mut self.mobile_portrait
+        } else {
+            &mut self.mobile_landscape
+        }
+    }
+}
+
+static FLY_GIZMOS: std::sync::OnceLock<std::sync::RwLock<FlyGizmosSettings>> =
+    std::sync::OnceLock::new();
+
+fn fly_gizmos_lock() -> &'static std::sync::RwLock<FlyGizmosSettings> {
+    FLY_GIZMOS.get_or_init(|| std::sync::RwLock::new(FlyGizmosSettings::default()))
+}
+
+pub fn fly_gizmos_settings() -> FlyGizmosSettings {
+    fly_gizmos_lock()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+pub fn set_fly_gizmos_settings_unflushed(cfg: FlyGizmosSettings) {
+    let clean = cfg.sanitized();
+    if let Ok(mut g) = fly_gizmos_lock().write() {
+        *g = clean.clone();
+    }
+    set("fly_gizmos", serde_json::to_value(&clean).ok());
+}
+
+pub fn set_fly_gizmos_settings(cfg: FlyGizmosSettings) {
+    set_fly_gizmos_settings_unflushed(cfg);
     flush();
 }
 
@@ -1816,6 +2031,11 @@ mod tests {
         assert_eq!(saved("setup_done"), Some(json!(true)));
         set_bool("setup_done", false);
         assert_eq!(saved("setup_done"), None);
+        assert!(!bool_default("setup_done"));
+        set_bool("setup_done", true);
+        assert_eq!(saved("setup_done"), Some(json!(true)));
+        set_bool("setup_done", false);
+        assert_eq!(saved("setup_done"), None);
     }
 
     #[test]
@@ -1926,6 +2146,7 @@ mod tests {
     fn mobile_ui_state_persists_and_restores() {
         let prev_mob = MOBILE_UI_OVERRIDE.load(Ordering::Relaxed);
         let prev_fly = DESKTOP_FLY_PAD_OVERRIDE.load(Ordering::Relaxed);
+        let prev_classic = CLASSIC_THUMBSTICK_OVERRIDE.load(Ordering::Relaxed);
         set_mobile_ui(true);
         assert!(mobile_ui());
         assert_eq!(saved("mobile_ui"), Some(json!(true)));
@@ -1933,19 +2154,30 @@ mod tests {
         assert!(!mobile_ui());
         assert_eq!(saved("mobile_ui"), Some(json!(false)));
 
+        set_classic_thumbstick(true);
+        assert!(classic_thumbstick());
+        assert_eq!(saved("classic_thumbstick"), Some(json!(true)));
+        set_classic_thumbstick(false);
+        assert!(!classic_thumbstick());
+
         MOBILE_UI_OVERRIDE.store(0, Ordering::Relaxed);
+        CLASSIC_THUMBSTICK_OVERRIDE.store(0, Ordering::Relaxed);
         let mut map = serde_json::Map::new();
         map.insert("mobile_ui".into(), json!(true));
         map.insert("desktop_fly_pad".into(), json!(false));
+        map.insert("classic_thumbstick".into(), json!(true));
         sync_cached_ui_flags(&map);
         assert!(mobile_ui());
         assert!(!desktop_fly_pad());
+        assert!(classic_thumbstick());
 
         // Restore process-global state for any concurrent tests.
         MOBILE_UI_OVERRIDE.store(prev_mob, Ordering::Relaxed);
         DESKTOP_FLY_PAD_OVERRIDE.store(prev_fly, Ordering::Relaxed);
+        CLASSIC_THUMBSTICK_OVERRIDE.store(prev_classic, Ordering::Relaxed);
         set("mobile_ui", None);
         set("desktop_fly_pad", None);
+        set("classic_thumbstick", None);
     }
 
     #[test]
@@ -1968,5 +2200,62 @@ mod tests {
         assert!(!mobile_ui());
         MOBILE_UI_DEFAULT.store(prev_def, Ordering::Relaxed);
         MOBILE_UI_OVERRIDE.store(prev_ov, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn fly_gizmos_settings_preserve_independent_zones_and_unconstrained_bounds() {
+        let prev = fly_gizmos_settings();
+        let mut cfg = FlyGizmosSettings::default();
+        cfg.desktop = FlyGizmoOverrides {
+            joy_pos_x: Some(0.18),
+            joy_pos_y: Some(0.82),
+            joy_scale: Some(3.25),
+            joy_opacity: Some(0.12),
+            joy_zone: Some(FlyZoneRect {
+                x: 0.05,
+                y: 0.20,
+                w: 0.65,
+                h: 0.25,
+            }),
+            alt_pos_x: Some(0.92),
+            alt_pos_y: Some(0.45),
+            alt_scale: Some(2.60),
+            alt_opacity: Some(0.0),
+            alt_zone: Some(FlyZoneRect {
+                x: 0.72,
+                y: 0.10,
+                w: 0.28,
+                h: 0.85,
+            }),
+        };
+        set_fly_gizmos_settings(cfg.clone());
+        let got = fly_gizmos_settings();
+        assert_eq!(got, cfg);
+
+        // Mirroring flips both center X and zone X while keeping independent W & H.
+        let mut mirrored = got.desktop.clone();
+        mirrored.mirror_x();
+        assert!((mirrored.joy_pos_x.unwrap() - 0.82).abs() < 1e-5);
+        let jz = mirrored.joy_zone.unwrap();
+        assert!((jz.x - 0.30).abs() < 1e-5);
+        assert!((jz.w - 0.65).abs() < 1e-5);
+        assert!((jz.h - 0.25).abs() < 1e-5);
+
+        // Sanity guards protect against NaN / negative / >100% without imposing tight caps.
+        let wild = FlyZoneRect {
+            x: -5.0,
+            y: f32::NAN,
+            w: 4.0,
+            h: 0.001,
+        }
+        .sanitized();
+        assert_eq!(wild.x, 0.0);
+        assert_eq!(wild.w, 1.0);
+        assert_eq!(wild.h, 0.02);
+        assert!(wild.y.is_finite());
+
+        // Restore global state.
+        set_fly_gizmos_settings(prev);
+        set("fly_gizmos", None);
     }
 }

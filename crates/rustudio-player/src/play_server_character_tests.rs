@@ -467,3 +467,57 @@ fn a_simulation_callback_moves_the_anchored_root() {
     let client = num(&mut game, Side::Client, "game.Players.LocalPlayer.Character.HumanoidRootPart.Position.Z");
     assert!((client - (-20.0 + frames * 0.25)).abs() < 1.0, "client root z {client}");
 }
+
+#[test]
+fn controller_manager_drives_character_with_evaluate_state_machine_false() {
+    let (mut game, ctx) = playing();
+    run(&mut game, Side::Server, r#"
+        local ch = game.Players:GetPlayers()[1].Character
+        local hum = ch:FindFirstChildOfClass("Humanoid")
+        local root = ch.HumanoidRootPart
+        hum.EvaluateStateMachine = false
+
+        local sensor = Instance.new("ControllerPartSensor")
+        sensor.Name = "GroundSensor"
+        sensor.SearchDistance = 5
+        sensor.Parent = root
+
+        local cm = Instance.new("ControllerManager")
+        cm.RootPart = root
+        cm.GroundSensor = sensor
+        cm.BaseMoveSpeed = 16
+        cm.BaseTurnSpeed = 8
+        cm.MovingDirection = Vector3.new(1, 0, 0)
+        cm.FacingDirection = Vector3.new(1, 0, 0)
+        cm.Parent = ch
+
+        local gc = Instance.new("GroundController")
+        gc.GroundOffset = 3
+        gc.Parent = cm
+
+        local ac = Instance.new("AirController")
+        ac.Parent = cm
+
+        cm.ActiveController = gc
+        _G.cm, _G.gc, _G.ac, _G.sensor = cm, gc, ac, sensor
+    "#);
+    let p0 = root_xz(&mut game);
+    tick(&mut game, &ctx, 45);
+    let p1 = root_xz(&mut game);
+    assert!(p1.0 > p0.0 + 4.0, "expected ControllerManager walk along +X: {p0:?} -> {p1:?}");
+    assert_eq!(read(&mut game, Side::Server, "_G.gc.Active"), "true");
+    assert_eq!(read(&mut game, Side::Server, "_G.sensor.SensedPart ~= nil"), "true");
+    assert!(num(&mut game, Side::Server, "_G.sensor.HitNormal.Y") > 0.9);
+    assert!(num(&mut game, Side::Server, "game.Players:GetPlayers()[1].Character.HumanoidRootPart.CFrame.UpVector.Y") > 0.95);
+
+    // Jump via AirController.LinearImpulse
+    let y0 = num(&mut game, Side::Server, "game.Players:GetPlayers()[1].Character.HumanoidRootPart.Position.Y");
+    run(&mut game, Side::Server, r#"
+        local root = game.Players:GetPlayers()[1].Character.HumanoidRootPart
+        _G.ac.LinearImpulse = Vector3.new(0, root.AssemblyMass * 50, 0)
+        _G.cm.ActiveController = _G.ac
+    "#);
+    tick(&mut game, &ctx, 12);
+    let y1 = num(&mut game, Side::Server, "game.Players:GetPlayers()[1].Character.HumanoidRootPart.Position.Y");
+    assert!(y1 > y0 + 2.0, "expected AirController jump: y0={y0} y1={y1}");
+}

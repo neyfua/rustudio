@@ -220,15 +220,41 @@ fn ext_of(p: &Path) -> String {
     p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
 }
 
+fn bytes_are_roblox_model(bytes: &[u8]) -> bool {
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let trimmed = trimmed
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |i| &trimmed[i..]);
+    trimmed.starts_with(b"<roblox!") || trimmed.starts_with(b"<roblox")
+}
+
+fn has_roblox_model_magic(p: &Path) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_fs::read(p).is_some_and(|b| bytes_are_roblox_model(&b))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::io::Read;
+        let Ok(mut f) = std::fs::File::open(p) else { return false };
+        let mut buf = [0u8; 32];
+        let Ok(n) = f.read(&mut buf) else { return false };
+        bytes_are_roblox_model(&buf[..n])
+    }
+}
+
 /// A file Studio would load as a plugin, `top` = directly in the Plugins
 /// folder (model files load only from there).
 pub fn is_plugin_file_at(p: &Path, top: bool) -> bool {
     let hidden = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.'));
-    !hidden && match ext_of(p).as_str() {
-        "lua" => true,
-        #[cfg(target_arch = "wasm32")]
-        "luau" => true,
+    if hidden {
+        return false;
+    }
+    match ext_of(p).as_str() {
+        "lua" | "luau" => true,
         "rbxm" | "rbxmx" => top,
+        _ if top => has_roblox_model_magic(p),
         _ => false,
     }
 }
@@ -769,7 +795,19 @@ pub fn read_plugin_file(path: &Path) -> Result<rbx_dom_weak::WeakDom, String> {
             Ok(dom)
         }
         "rbxmx" => rbx_xml::from_reader_default(&bytes[..]).map_err(|e| e.to_string()),
-        _ => rbx_binary::from_reader(&bytes[..]).map_err(|e| e.to_string()),
+        "rbxm" => rbx_binary::from_reader(&bytes[..]).map_err(|e| e.to_string()),
+        _ => {
+            let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            let trimmed = trimmed
+                .iter()
+                .position(|b| !b.is_ascii_whitespace())
+                .map_or(&[][..], |i| &trimmed[i..]);
+            if trimmed.starts_with(b"<roblox") && !trimmed.starts_with(b"<roblox!") {
+                rbx_xml::from_reader_default(&bytes[..]).map_err(|e| e.to_string())
+            } else {
+                rbx_binary::from_reader(&bytes[..]).map_err(|e| e.to_string())
+            }
+        }
     }
 }
 
@@ -808,9 +846,9 @@ pub(crate) mod tests {
         }
         let mut s = Store::open(root.clone(), dir.clone(), 42);
         let ids: Vec<String> = s.list().iter().map(|p| p.id.clone()).collect();
-        // .lua anywhere by path, then top-level .rbxmx, then top-level .rbxm;
-        // no .luau, no model files in subfolders, nothing hidden.
-        assert_eq!(ids, ["user_b.lua", "user_E.LUA", "user_Sub/a.lua", "user_Sub/Deeper/deep.lua", "user_m.rbxmx", "user_A.rbxm", "user_d.RBXM"]);
+        // .lua/.luau anywhere by path, then top-level .rbxmx, then top-level .rbxm;
+        // no model files in subfolders, nothing hidden.
+        assert_eq!(ids, ["user_b.lua", "user_c.luau", "user_E.LUA", "user_Sub/a.lua", "user_Sub/Deeper/deep.lua", "user_m.rbxmx", "user_A.rbxm", "user_d.RBXM"]);
         assert_eq!(s.list()[0].name, "b");
         assert!(s.list().iter().all(|p| p.enabled && p.kind == PluginKind::Local));
         // Installed after local, keyed by asset id + version.

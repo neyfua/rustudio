@@ -390,13 +390,15 @@ fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::
         helper.call((op, me.clone(), track.clone(), s.id.clone(), s.looped, s.priority, s.fade, s.target, s.speed, time))
     };
     // Server Authority: an Animator this client predicts (the
-    // server-authority Animate sets it On) plays its own tracks; the
-    // server's slots aren't mirrored onto it too (Studio 0.749,
-    // the same 9 tracks on each side, not 18). A track mirrored
-    // before the client turned prediction on ends.
+    // server-authority Animate sets it On) plays its own locomotion tracks,
+    // so server slots matching an animation already loaded locally aren't
+    // mirrored onto it too (Studio 0.749: the same 9 tracks on each side,
+    // not 18). Server-only tracks that the client never loaded (e.g. a
+    // server-played carry or emote animation) still mirror onto the client.
     let predicted = crate::runtime::world(lua).is_ok_and(|w| w.authority.server && w.predicted.on.contains(&animator));
-    if snap.id.is_empty() || predicted {
-        // The track ended on the server (faded out): end ours.
+    let skip_predicted = predicted && !snap.id.is_empty() && anim_tracks::has_local_track(lua, animator, &snap.id);
+    if snap.id.is_empty() || skip_predicted {
+        // The track ended on the server (faded out) or is played locally: end ours.
         if let Some((track, s)) = old {
             if s.playing {
                 call("stop", &track, &Snap { fade: 0.0, ..s })?;
@@ -447,6 +449,50 @@ fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::
         m.slots.insert((animator, slot), (track, snap));
     }
     Ok(())
+}
+
+/// Stops and removes any server-mirrored slot on `animator` whose animation
+/// matches `asset_id` (called when a predicted client Animator loads its own
+/// local track for that animation, avoiding duplicates if the server slot
+/// arrived a frame earlier).
+pub fn drop_mirrored_for(lua: &Lua, animator: Ref, asset_id: &str) {
+    let want = anim_tracks::anim_id_key(asset_id);
+    if want.is_empty() {
+        return;
+    }
+    let matches: Vec<(usize, Value, Snap)> = {
+        let Some(mut m) = lua.app_data_mut::<Mirrored>() else { return };
+        let keys: Vec<(Ref, usize)> = m
+            .slots
+            .iter()
+            .filter(|((a, _), (_, s))| *a == animator && anim_tracks::anim_id_key(&s.id) == want)
+            .map(|(k, _)| *k)
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| m.slots.remove(&k).map(|(t, s)| (k.1, t, s)))
+            .collect()
+    };
+    if matches.is_empty() {
+        return;
+    }
+    let Some(helper) = helper(lua) else { return };
+    let Ok(me) = crate::runtime::inst_value(lua, animator) else { return };
+    for (_, track, s) in matches {
+        if s.playing {
+            let _ = helper.call::<Value>((
+                "stop",
+                me.clone(),
+                track,
+                s.id,
+                s.looped,
+                s.priority,
+                0.0f32,
+                s.target,
+                s.speed,
+                0.0f64,
+            ));
+        }
+    }
 }
 
 // ------------------------------------------------------ combined updates

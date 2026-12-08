@@ -360,55 +360,16 @@ impl Default for GameSettingsState {
 
 // ------------------------------------------------------------------ Local Secrets store
 
-#[cfg(not(target_arch = "wasm32"))]
-fn secrets_path() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("rustudio")
-        .join("local-secrets.json")
-}
-
 /// Loads Studio-compatible `StudioService.Secrets` JSON (`{ "name": ["base64", "domain"] }`).
 pub fn load_local_secrets() -> Vec<SecretRow> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let Some(text) = web_sys::window()
-            .and_then(|w| w.local_storage().ok().flatten())
-            .and_then(|s| s.get_item("rustudio_local_secrets_v1").ok().flatten())
-        else {
-            return Vec::new();
-        };
-        return parse_secrets_json(&text);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let Ok(text) = std::fs::read_to_string(secrets_path()) else {
-            return Vec::new();
-        };
-        parse_secrets_json(&text)
-    }
+    let text = rustudio_core::experience_security::load_local_secrets_json();
+    parse_secrets_json(&text)
 }
 
 /// Saves Studio-compatible `StudioService.Secrets` JSON (`{ "name": ["base64", "domain"] }`).
 pub fn save_local_secrets(rows: &[SecretRow]) -> Result<(), String> {
     let text = encode_secrets_json(rows);
-    #[cfg(target_arch = "wasm32")]
-    {
-        let storage = web_sys::window()
-            .and_then(|w| w.local_storage().ok().flatten())
-            .ok_or_else(|| "Browser localStorage is unavailable".to_string())?;
-        storage
-            .set_item("rustudio_local_secrets_v1", &text)
-            .map_err(|e| format!("Failed to save local secrets: {e:?}"))
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let path = secrets_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(&path, text).map_err(|e| e.to_string())
-    }
+    rustudio_core::experience_security::save_local_secrets_json(&text)
 }
 
 pub fn parse_secrets_json(text: &str) -> Vec<SecretRow> {
@@ -683,6 +644,7 @@ impl GameSettingsState {
     }
 
     pub fn reset_for_new_place(&mut self) {
+        rustudio_core::experience_security::clear_security();
         self.loaded_universe = None;
         self.loading = false;
         self.load_error = None;
@@ -703,6 +665,29 @@ impl GameSettingsState {
 // ------------------------------------------------------------------ Editor integration
 
 impl Editor {
+    fn sync_runtime_experience_security(snap: &GameSettingsSnapshot) {
+        rustudio_core::experience_security::set_security(
+            rustudio_core::experience_security::ExperienceSecurity {
+                universe_id: snap.config.universe_id,
+                studio_access_to_apis_allowed: snap.config.studio_access_to_apis_allowed,
+                allow_third_party_sales: snap.config.allow_third_party_sales,
+                allow_third_party_teleports: snap.config.allow_third_party_teleports,
+                allow_mesh_texture_apis: snap.config.allow_mesh_texture_apis,
+            },
+        );
+    }
+
+    fn sync_runtime_experience_security_from_draft(universe_id: u64, draft: &CloudDraft) {
+        rustudio_core::experience_security::set_security(
+            rustudio_core::experience_security::ExperienceSecurity {
+                universe_id,
+                studio_access_to_apis_allowed: draft.studio_access_to_apis_allowed,
+                allow_third_party_sales: draft.allow_third_party_sales,
+                allow_third_party_teleports: draft.allow_third_party_teleports,
+                allow_mesh_texture_apis: draft.allow_mesh_texture_apis,
+            },
+        );
+    }
     fn find_service_ref(&self, class_name: &str) -> Option<Ref> {
         let root = self.game.doc.dom.root_ref();
         let root_inst = self.game.doc.dom.get_by_ref(root)?;
@@ -952,6 +937,7 @@ impl Editor {
                     self.game_settings.loading = false;
                     match result {
                         Ok(snap) => {
+                            Self::sync_runtime_experience_security(&snap);
                             self.cloud.status = Some((universe_id, snap.team_create.clone()));
                             let draft = CloudDraft::from_snapshot(&snap);
                             let icon_id = snap.icon.image_id;
@@ -992,6 +978,7 @@ impl Editor {
                             self.game_settings.pending_thumbs.clear();
                             self.game_settings.pending_thumb_tex.clear();
                             if let Some(snap) = new_snap {
+                                Self::sync_runtime_experience_security(&snap);
                                 if let Some(origin) = self.game.doc.cloud.as_mut() {
                                     if origin.universe_id == universe_id && !snap.config.name.is_empty() {
                                         origin.experience = snap.config.name.clone();
@@ -1010,6 +997,8 @@ impl Editor {
                                 for id in thumb_ids {
                                     self.request_remote_asset_image(id, "420x420");
                                 }
+                            } else if let Some(draft) = self.game_settings.cloud_draft.as_ref() {
+                                Self::sync_runtime_experience_security_from_draft(universe_id, draft);
                             }
                             self.game_settings.save_status = Some(Ok("Experience settings saved.".into()));
                             self.info("Saved Experience Settings.");
@@ -1380,17 +1369,31 @@ impl Editor {
         let mut save_dev_product: Option<DevProductDraft> = None;
 
         let screen = ctx.content_rect();
-        let def_size = Vec2::new(940.0, 630.0).min(screen.size() - Vec2::splat(40.0));
-        let def_pos = screen.center() - def_size * 0.5;
+        let [ins_l, ins_t, ins_r, ins_b] = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+        let safe = Rect::from_min_max(
+            Pos2::new(screen.min.x + ins_l, screen.min.y + ins_t),
+            Pos2::new(
+                (screen.max.x - ins_r).max(screen.min.x + ins_l + 260.0),
+                (screen.max.y - ins_b).max(screen.min.y + ins_t + 260.0),
+            ),
+        );
+        let narrow_screen = safe.width() < 720.0;
+        let pad = if narrow_screen { Vec2::splat(12.0) } else { Vec2::splat(40.0) };
+        let max_size = (safe.size() - pad).max(Vec2::new(260.0, 260.0));
+        let def_size = Vec2::new(940.0, 630.0).min(max_size);
+        let min_size = Vec2::new(720.0, 460.0).min(max_size);
+        let def_pos = safe.center() - def_size * 0.5;
 
         let mut window_open = true;
         egui::Window::new("Experience Settings")
             .id(egui::Id::new("experience_settings_dialog"))
             .open(&mut window_open)
+            .constrain_to(safe)
             .default_size(def_size)
             .default_pos(def_pos)
-            .min_size([720.0, 460.0])
-            .resizable(true)
+            .min_size(min_size)
+            .max_size(max_size)
+            .resizable(!narrow_screen)
             .collapsible(false)
             .frame(
                 egui::Frame::window(&ctx.global_style())
@@ -1399,23 +1402,15 @@ impl Editor {
                     .stroke(Stroke::new(1.0, theme::divider())),
             )
             .show(ctx, |ui| {
-                let full = ui.available_rect_before_wrap();
+                let avail = ui.available_rect_before_wrap();
+                let compact = avail.width() < 720.0;
                 let full = Rect::from_min_size(
-                    full.min,
-                    Vec2::new(full.width().max(720.0), full.height().max(430.0)),
+                    avail.min,
+                    Vec2::new(avail.width().max(260.0), avail.height().max(240.0)),
                 );
                 ui.allocate_rect(full, Sense::hover());
 
-                let body_h = (full.height() - FOOTER_HEIGHT - 1.0).max(200.0);
-                let sidebar_rect = Rect::from_min_size(full.min, Vec2::new(SIDEBAR_WIDTH, body_h));
-                let vsep_rect = Rect::from_min_size(
-                    Pos2::new(sidebar_rect.max.x, full.min.y),
-                    Vec2::new(1.0, body_h),
-                );
-                let content_outer = Rect::from_min_max(
-                    Pos2::new(vsep_rect.max.x, full.min.y),
-                    Pos2::new(full.max.x, full.min.y + body_h),
-                );
+                let body_h = (full.height() - FOOTER_HEIGHT - 1.0).max(120.0);
                 let hsep_rect = Rect::from_min_size(
                     Pos2::new(full.min.x, full.min.y + body_h),
                     Vec2::new(full.width(), 1.0),
@@ -1425,34 +1420,81 @@ impl Editor {
                     full.max,
                 );
 
-                // Backgrounds & crisp 1px Studio dividers
-                let p = ui.painter();
-                p.rect_filled(sidebar_rect, 0.0, theme::panel_dark());
-                p.rect_filled(content_outer, 0.0, theme::panel());
-                p.rect_filled(footer_rect, 0.0, theme::panel_dark());
-                p.rect_filled(vsep_rect, 0.0, theme::divider());
-                p.rect_filled(hsep_rect, 0.0, theme::divider());
+                let content_outer = if compact {
+                    let tab_h = 74.0_f32.min((body_h * 0.35).max(58.0));
+                    let tab_rect = Rect::from_min_size(full.min, Vec2::new(full.width(), tab_h));
+                    let top_sep = Rect::from_min_size(
+                        Pos2::new(full.min.x, tab_rect.max.y),
+                        Vec2::new(full.width(), 1.0),
+                    );
+                    let content = Rect::from_min_max(
+                        Pos2::new(full.min.x, top_sep.max.y),
+                        Pos2::new(full.max.x, full.min.y + body_h),
+                    );
+                    let p = ui.painter();
+                    p.rect_filled(tab_rect, 0.0, theme::panel_dark());
+                    p.rect_filled(content, 0.0, theme::panel());
+                    p.rect_filled(footer_rect, 0.0, theme::panel_dark());
+                    p.rect_filled(top_sep, 0.0, theme::divider());
+                    p.rect_filled(hsep_rect, 0.0, theme::divider());
 
-                // ---- Left Sidebar (MenuBar) ----
-                let sidebar_inner = Rect::from_min_max(
-                    Pos2::new(sidebar_rect.min.x, sidebar_rect.min.y + 8.0),
-                    Pos2::new(sidebar_rect.max.x, sidebar_rect.max.y - 8.0),
-                );
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(sidebar_inner)
-                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
-                    |ui| {
-                        ui.set_clip_rect(sidebar_rect);
-                        ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        self.draw_sidebar(ui);
-                    },
-                );
+                    let tab_inner = tab_rect.shrink2(Vec2::new(10.0, 6.0));
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(tab_inner)
+                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        |ui| {
+                            ui.set_clip_rect(tab_rect);
+                            self.draw_compact_tabs(ui);
+                        },
+                    );
+                    content
+                } else {
+                    let sidebar_rect = Rect::from_min_size(full.min, Vec2::new(SIDEBAR_WIDTH, body_h));
+                    let vsep_rect = Rect::from_min_size(
+                        Pos2::new(sidebar_rect.max.x, full.min.y),
+                        Vec2::new(1.0, body_h),
+                    );
+                    let content = Rect::from_min_max(
+                        Pos2::new(vsep_rect.max.x, full.min.y),
+                        Pos2::new(full.max.x, full.min.y + body_h),
+                    );
+                    let p = ui.painter();
+                    p.rect_filled(sidebar_rect, 0.0, theme::panel_dark());
+                    p.rect_filled(content, 0.0, theme::panel());
+                    p.rect_filled(footer_rect, 0.0, theme::panel_dark());
+                    p.rect_filled(vsep_rect, 0.0, theme::divider());
+                    p.rect_filled(hsep_rect, 0.0, theme::divider());
 
-                // ---- Right Content Pane ----
+                    let sidebar_inner = Rect::from_min_max(
+                        Pos2::new(sidebar_rect.min.x, sidebar_rect.min.y + 8.0),
+                        Pos2::new(sidebar_rect.max.x, sidebar_rect.max.y - 8.0),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(sidebar_inner)
+                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        |ui| {
+                            ui.set_clip_rect(sidebar_rect);
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            self.draw_sidebar(ui);
+                        },
+                    );
+                    content
+                };
+
+                // ---- Content Pane ----
+                let (pad_l, pad_r, pad_t, pad_b) = if compact {
+                    (12.0, 12.0, 12.0, 10.0)
+                } else {
+                    (26.0, 18.0, 18.0, 14.0)
+                };
                 let content_inner = Rect::from_min_max(
-                    Pos2::new(content_outer.min.x + 26.0, content_outer.min.y + 18.0),
-                    Pos2::new(content_outer.max.x - 18.0, content_outer.max.y - 14.0),
+                    Pos2::new(content_outer.min.x + pad_l, content_outer.min.y + pad_t),
+                    Pos2::new(
+                        (content_outer.max.x - pad_r).max(content_outer.min.x + pad_l + 180.0),
+                        (content_outer.max.y - pad_b).max(content_outer.min.y + pad_t + 80.0),
+                    ),
                 );
                 ui.scope_builder(
                     egui::UiBuilder::new()
@@ -1460,11 +1502,52 @@ impl Editor {
                         .layout(egui::Layout::top_down(egui::Align::LEFT)),
                     |ui| {
                         ui.set_clip_rect(content_outer);
+                        if compact {
+                            if let Some(Err(err)) = self.game_settings.save_status.clone() {
+                                let mut dismiss = false;
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgba_unmultiplied(180, 48, 48, 36))
+                                    .stroke(Stroke::new(1.0, theme::error().gamma_multiply(0.7)))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width((content_inner.width() - 20.0).max(160.0));
+                                        ui.horizontal_top(|ui| {
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("×").size(14.0).color(theme::error()),
+                                                        )
+                                                        .frame(false),
+                                                    )
+                                                    .on_hover_text("Dismiss")
+                                                    .clicked()
+                                                {
+                                                    dismiss = true;
+                                                }
+                                                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&err).size(12.0).color(theme::error()),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                });
+                                            });
+                                        });
+                                    });
+                                ui.add_space(8.0);
+                                if dismiss {
+                                    self.game_settings.save_status = None;
+                                }
+                            }
+                        }
                         egui::ScrollArea::vertical()
                             .id_salt(("gs_scroll", self.game_settings.page))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.set_width((content_inner.width() - 16.0).max(240.0));
+                                ui.set_width((content_inner.width() - 12.0).max(200.0));
                                 self.draw_page_content(
                                     ui,
                                     &mut trigger_retry,
@@ -1478,11 +1561,11 @@ impl Editor {
                 );
 
                 // ---- Sticky Footer (52px) ----
-                let footer_inner = footer_rect.shrink2(Vec2::new(18.0, 10.0));
+                let footer_inner = footer_rect.shrink2(Vec2::new(if compact { 10.0 } else { 18.0 }, 10.0));
                 ui.scope_builder(
                     egui::UiBuilder::new()
                         .max_rect(footer_inner)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
                     |ui| {
                         ui.set_clip_rect(footer_rect);
                         self.draw_footer(ui, &mut want_close, &mut trigger_save);
@@ -1710,72 +1793,171 @@ impl Editor {
         }
     }
 
+    fn draw_compact_tabs(&mut self, ui: &mut egui::Ui) {
+        let (title, badge, is_cloud) = match &self.game.doc.cloud {
+            Some(o) => {
+                let name = if !o.experience.is_empty() {
+                    o.experience.clone()
+                } else if !o.name.is_empty() {
+                    o.name.clone()
+                } else {
+                    format!("Universe {}", o.universe_id)
+                };
+                (name, format!("ID {}", o.universe_id), true)
+            }
+            None => {
+                let name = self
+                    .game
+                    .doc
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_stem())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Untitled Place")
+                    .to_string();
+                (name, "Local Place".to_string(), false)
+            }
+        };
+        ui.horizontal(|ui| {
+            let pill_bg = if is_cloud {
+                Color32::from_rgba_unmultiplied(0, 162, 255, 32)
+            } else {
+                Color32::from_rgba_unmultiplied(240, 200, 90, 28)
+            };
+            let pill_fg = if is_cloud { STUDIO_BLUE } else { theme::warn() };
+            egui::Frame::NONE
+                .fill(pill_bg)
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(egui::Margin::symmetric(6, 2))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(badge).size(10.5).color(pill_fg));
+                });
+            ui.add(egui::Label::new(RichText::new(title).strong().size(12.5).color(theme::text())).truncate());
+        });
+        ui.add_space(4.0);
+
+        egui::ScrollArea::horizontal()
+            .id_salt("gs_compact_tabs")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for page in SettingsPage::ALL {
+                        let selected = self.game_settings.page == page;
+                        let has_err = self.game_settings.page_error(page).is_some();
+                        let dirty = self.game_settings.page_dirty(page);
+
+                        let fill = if selected { theme::active_tab() } else { theme::panel_alt() };
+                        let stroke = if selected {
+                            Stroke::new(1.0, STUDIO_BLUE)
+                        } else {
+                            Stroke::new(1.0, theme::divider())
+                        };
+                        let label_txt = match page {
+                            SettingsPage::AdditionalSettings => "More",
+                            _ => page.label(),
+                        };
+                        let resp = egui::Frame::NONE
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                    rustudio_engine::ti::paint(
+                                        ui.painter(),
+                                        ir,
+                                        page.icon(),
+                                        if selected { STUDIO_BLUE } else { theme::text_dim() },
+                                    );
+                                    ui.label(
+                                        RichText::new(label_txt)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(if selected { Color32::WHITE } else { theme::text() }),
+                                    );
+                                    if has_err || dirty {
+                                        let (dr, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                                        let col = if has_err { theme::error() } else { STUDIO_BLUE };
+                                        ui.painter().circle_filled(dr.center(), 3.2, col);
+                                    }
+                                });
+                            })
+                            .response
+                            .interact(Sense::click());
+                        if resp.clicked() {
+                            self.game_settings.page = page;
+                            self.game_settings.secret_edit = None;
+                        }
+                    }
+                });
+            });
+    }
+
     fn draw_footer(&mut self, ui: &mut egui::Ui, want_close: &mut bool, trigger_save: &mut bool) {
-        ui.horizontal_centered(|ui| {
-            // Left: Studio's "Manage on Creator Hub" link + dirty/save status
+        let narrow = ui.available_width() < 460.0;
+        let btn_w = if narrow { 68.0 } else { 84.0 };
+
+        let can_save = self.game_settings.is_dirty()
+            && !self.game_settings.saving
+            && !self.game_settings.has_any_error();
+        let save_fill = if can_save {
+            STUDIO_BLUE
+        } else {
+            Color32::from_rgb(48, 66, 86)
+        };
+        let save_text = if can_save { Color32::WHITE } else { theme::text_dim() };
+        let save_btn = egui::Button::new(RichText::new("Save").strong().size(13.0).color(save_text))
+            .fill(save_fill)
+            .corner_radius(CornerRadius::same(4))
+            .min_size(Vec2::new(btn_w, 30.0));
+        if ui.add_enabled(can_save, save_btn).clicked() {
+            *trigger_save = true;
+        }
+
+        ui.add_space(6.0);
+        let cancel_btn = egui::Button::new(RichText::new("Cancel").size(13.0).color(theme::text()))
+            .fill(theme::panel_alt())
+            .stroke(Stroke::new(1.0, theme::divider()))
+            .corner_radius(CornerRadius::same(4))
+            .min_size(Vec2::new(btn_w, 30.0));
+        if ui.add_enabled(!self.game_settings.saving, cancel_btn).clicked() {
+            *want_close = true;
+        }
+
+        ui.add_space(8.0);
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             if let Some(o) = &self.game.doc.cloud {
+                let txt = if narrow { "Creator Hub ↗" } else { "Manage on Creator Hub ↗" };
                 let link = ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Manage on Creator Hub ↗").size(12.0).color(STUDIO_BLUE),
-                        )
-                        .frame(false),
-                    )
+                    .add(egui::Button::new(RichText::new(txt).size(12.0).color(STUDIO_BLUE)).frame(false))
                     .on_hover_text(creator_hub::configure(o.universe_id));
                 if link.clicked() {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(creator_hub::configure(o.universe_id)));
                 }
-                ui.add_space(10.0);
+                ui.add_space(6.0);
             }
 
             if self.game_settings.saving {
                 ui.spinner();
-                ui.label(RichText::new("Saving changes…").size(12.0).color(theme::text_dim()));
+                ui.add(egui::Label::new(RichText::new("Saving…").size(12.0).color(theme::text_dim())).truncate());
             } else if let Some(status) = &self.game_settings.save_status {
                 match status {
                     Ok(msg) => {
-                        ui.label(RichText::new(msg).size(12.0).color(STUDIO_GREEN));
+                        ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(STUDIO_GREEN)).truncate());
                     }
                     Err(err) => {
-                        ui.add(
-                            egui::Label::new(RichText::new(err).size(12.0).color(theme::error())).truncate(),
-                        );
+                        let txt = if narrow { "Save failed" } else { err.as_str() };
+                        ui.add(egui::Label::new(RichText::new(txt).size(12.0).color(theme::error())).truncate())
+                            .on_hover_text(err);
                     }
                 }
             } else if self.game_settings.is_dirty() {
-                ui.label(RichText::new("● Unsaved changes").size(12.0).color(theme::warn()));
+                let txt = if narrow { "● Unsaved" } else { "● Unsaved changes" };
+                ui.add(egui::Label::new(RichText::new(txt).size(12.0).color(theme::warn())).truncate());
             }
-
-            // Right: Cancel + Primary Save buttons (Studio ButtonBar)
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let can_save = self.game_settings.is_dirty()
-                    && !self.game_settings.saving
-                    && !self.game_settings.has_any_error();
-
-                let save_fill = if can_save {
-                    STUDIO_BLUE
-                } else {
-                    Color32::from_rgb(48, 66, 86)
-                };
-                let save_text = if can_save { Color32::WHITE } else { theme::text_dim() };
-                let save_btn = egui::Button::new(RichText::new("Save").strong().size(13.0).color(save_text))
-                    .fill(save_fill)
-                    .corner_radius(CornerRadius::same(4))
-                    .min_size(Vec2::new(84.0, 30.0));
-                if ui.add_enabled(can_save, save_btn).clicked() {
-                    *trigger_save = true;
-                }
-
-                ui.add_space(8.0);
-                let cancel_btn = egui::Button::new(RichText::new("Cancel").size(13.0).color(theme::text()))
-                    .fill(theme::panel_alt())
-                    .stroke(Stroke::new(1.0, theme::divider()))
-                    .corner_radius(CornerRadius::same(4))
-                    .min_size(Vec2::new(84.0, 30.0));
-                if ui.add_enabled(!self.game_settings.saving, cancel_btn).clicked() {
-                    *want_close = true;
-                }
-            });
         });
     }
 
@@ -3640,11 +3822,21 @@ impl Editor {
 // ------------------------------------------------------------------ Layout primitives
 
 fn section_heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-    ui.label(RichText::new(title).size(14.5).strong().color(Color32::WHITE));
-    ui.label(RichText::new(subtitle).size(11.5).color(theme::text_dim()));
+    ui.add(egui::Label::new(RichText::new(title).size(14.5).strong().color(Color32::WHITE)).wrap());
+    ui.add(egui::Label::new(RichText::new(subtitle).size(11.5).color(theme::text_dim())).wrap());
 }
 
 fn setting_row(ui: &mut egui::Ui, label: &str, body: impl FnOnce(&mut egui::Ui)) {
+    if ui.available_width() < 460.0 {
+        ui.vertical(|ui| {
+            ui.add(
+                egui::Label::new(RichText::new(label).size(13.0).strong().color(theme::text())).wrap(),
+            );
+            ui.add_space(4.0);
+            body(ui);
+        });
+        return;
+    }
     ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(
             Vec2::new(LABEL_COL_WIDTH, 22.0),
@@ -3660,6 +3852,7 @@ fn setting_row(ui: &mut egui::Ui, label: &str, body: impl FnOnce(&mut egui::Ui))
         );
         ui.add_space(10.0);
         ui.vertical(|ui| {
+            ui.set_max_width(ui.available_width().max(160.0));
             body(ui);
         });
     });

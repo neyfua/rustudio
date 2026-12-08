@@ -916,8 +916,8 @@ pub(super) fn heightmap_call(
                 Ok(img) => Ok(MultiValue::from_iter([
                     Value::Boolean(true),
                     lstr(lua, "")?,
-                    Value::Integer(img.width as i64),
-                    Value::Integer(img.height as i64),
+                    rustudio_engine::lua_int(img.width as i64),
+                    rustudio_engine::lua_int(img.height as i64),
                     Value::Integer(4),
                     Value::Integer(1),
                 ])),
@@ -937,8 +937,8 @@ pub(super) fn heightmap_call(
                 Ok(img) => Ok(MultiValue::from_iter([
                     Value::Boolean(true),
                     lstr(lua, "")?,
-                    Value::Integer(img.width as i64),
-                    Value::Integer(img.height as i64),
+                    rustudio_engine::lua_int(img.width as i64),
+                    rustudio_engine::lua_int(img.height as i64),
                     Value::Integer(4),
                 ])),
                 Err(e) => Ok(MultiValue::from_iter([

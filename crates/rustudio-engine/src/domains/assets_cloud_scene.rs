@@ -118,6 +118,7 @@ pub fn handler_thread(lua:&Lua,f:mlua::Function,ident:u8)->mlua::Result<(mlua::T
 /// and no script was given it (see `SpareThreads`).
 pub fn recycle(lua:&Lua,thread:mlua::Thread){
     if thread.status()!=mlua::thread::ThreadStatus::Finished||crate::runtime::security::exposed(&thread){return}
+    crate::globals_parity::set_thread_env(lua,&thread,None);
     if lua.app_data_ref::<SpareThreads>().is_none(){lua.set_app_data(SpareThreads::default());}
     let Some(mut spare)=lua.app_data_mut::<SpareThreads>()else{return};
     if spare.0.len()>=rustudio_core::mech::HANDLER_SPARE_THREADS{return}

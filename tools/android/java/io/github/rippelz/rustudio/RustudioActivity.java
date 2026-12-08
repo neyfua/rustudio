@@ -35,9 +35,11 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.CorrectionInfo;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
+import android.view.inputmethod.TextAttribute;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -58,6 +60,7 @@ public class RustudioActivity extends NativeActivity {
     private static final String TAG = "RustudioActivity";
     private static final int REQ_FILE_DIALOG = 41001;
     private static final int REQ_FOLDER_DIALOG = 41002;
+    private static final int REQ_SAVE_DIALOG = 41003;
     private static final String ACTION_INSTALL_STATUS = "io.github.rippelz.rustudio.ACTION_INSTALL_STATUS";
 
     private final AtomicBoolean lowMemoryFlag = new AtomicBoolean(false);
@@ -67,6 +70,8 @@ public class RustudioActivity extends NativeActivity {
 
     private ImeBridgeView imeView = null;
     private volatile boolean imeDesired = false;
+    private volatile long lastShowKeyboardUptimeMs = 0L;
+    private volatile long imeDropSinceUptimeMs = 0L;
     private volatile float lastImeHeightDp = 0.0f;
     private volatile boolean isTestLoopLaunch = false;
     private volatile int testLoopScenario = 1;
@@ -74,6 +79,7 @@ public class RustudioActivity extends NativeActivity {
     private final Object fileDialogLock = new Object();
     private CountDownLatch fileDialogLatch = null;
     private volatile String fileDialogResult = null;
+    private volatile String pendingSaveDefaultName = "place.rbxl";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -119,6 +125,58 @@ public class RustudioActivity extends NativeActivity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        if (!isTestLoopLaunch) {
+            startKeepAliveService();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopKeepAliveService();
+        // winit 0.30 ignores Android's MainEvent::Destroy, so calling
+        // NativeActivity's super.onDestroy() deadlocks the UI thread forever in
+        // android-activity's notify_destroyed() waiting for android_main to
+        // stop. Reopening the app then attaches to the deadlocked process and
+        // shows a permanent black screen. All config changes are declared in
+        // AndroidManifest.xml (configChanges), so onDestroy only runs on real
+        // Activity teardown — terminate the process cleanly so the next launch
+        // always starts fresh.
+        android.os.Process.killProcess(android.os.Process.myPid());
+        System.exit(0);
+    }
+
+    private void startKeepAliveService() {
+        if (KeepAliveService.isRunning()) {
+            return;
+        }
+        try {
+            Intent svc = new Intent(this, KeepAliveService.class);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(svc);
+            } else {
+                startService(svc);
+            }
+        } catch (Throwable t) {
+            // Android 12+ may refuse FGS start if the Activity was already backgrounded
+            // mid-transition; never crash the editor over keep-alive setup.
+            Log.w(TAG, "startKeepAliveService skipped", t);
+        }
+    }
+
+    private void stopKeepAliveService() {
+        try {
+            stopService(new Intent(this, KeepAliveService.class));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public boolean isKeepAliveRunning() {
+        return KeepAliveService.isRunning();
+    }
+
+    @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus && !imeDesired && lastImeHeightDp <= 10.0f) {
@@ -134,12 +192,15 @@ public class RustudioActivity extends NativeActivity {
         // fire on every normal app switch even when plenty of RAM is free.
         if (level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_COMPLETE) {
             lowMemoryFlag.set(true);
-        } else if (level == TRIM_MEMORY_RUNNING_LOW) {
+        } else if (level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_MODERATE) {
             ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
             if (am != null) {
                 ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
                 am.getMemoryInfo(mi);
-                if (mi.lowMemory || mi.availMem < 512L * 1024L * 1024L) {
+                long threshold = (level == TRIM_MEMORY_MODERATE)
+                    ? 384L * 1024L * 1024L
+                    : 512L * 1024L * 1024L;
+                if (mi.lowMemory || mi.availMem < threshold) {
                     lowMemoryFlag.set(true);
                 }
             }
@@ -343,6 +404,7 @@ public class RustudioActivity extends NativeActivity {
             density = 1.0f;
         }
         float heightDp = 0.0f;
+        boolean measured = false;
         View decor = getWindow() != null ? getWindow().getDecorView() : null;
         if (decor != null) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -350,22 +412,51 @@ public class RustudioActivity extends NativeActivity {
                 if (insets != null) {
                     Insets ime = insets.getInsets(WindowInsets.Type.ime());
                     heightDp = Math.max(0, ime.bottom) / density;
+                    measured = true;
                 }
             } else {
                 Rect r = new Rect();
                 decor.getWindowVisibleDisplayFrame(r);
                 int screenH = decor.getRootView().getHeight();
-                int keypad = screenH - r.bottom;
-                if (keypad > screenH * 0.15) {
-                    heightDp = keypad / density;
+                if (screenH > 0) {
+                    int keypad = screenH - r.bottom;
+                    if (keypad > screenH * 0.15) {
+                        heightDp = keypad / density;
+                    }
+                    measured = true;
                 }
             }
         }
+        if (!measured) {
+            // Transient null WindowInsets from the render thread must never read as
+            // 0dp and falsely trigger external keyboard dismissal.
+            return lastImeHeightDp;
+        }
+        long nowMs = android.os.SystemClock.uptimeMillis();
         if (lastImeHeightDp > 40.0f && heightDp <= 10.0f) {
             if (imeDesired) {
-                inputBlurred.set(true);
-                imeDesired = false;
+                long dropSince = imeDropSinceUptimeMs;
+                if (dropSince == 0L) {
+                    imeDropSinceUptimeMs = nowMs;
+                    return lastImeHeightDp;
+                }
+                if (nowMs - dropSince < 120L) {
+                    return lastImeHeightDp;
+                }
+                long sinceShowMs = nowMs - lastShowKeyboardUptimeMs;
+                if (sinceShowMs > 450L) {
+                    inputBlurred.set(true);
+                    imeDesired = false;
+                    runOnUiThread(() -> {
+                        if (imeView != null && !imeDesired) {
+                            imeView.setImeActive(false);
+                        }
+                    });
+                }
             }
+            imeDropSinceUptimeMs = 0L;
+        } else {
+            imeDropSinceUptimeMs = 0L;
         }
         lastImeHeightDp = heightDp;
         return heightDp;
@@ -391,7 +482,14 @@ public class RustudioActivity extends NativeActivity {
     }
 
     public void showKeyboard() {
+        imeDesired = true;
+        lastShowKeyboardUptimeMs = android.os.SystemClock.uptimeMillis();
+        imeDropSinceUptimeMs = 0L;
+        inputBlurred.set(false);
         runOnUiThread(() -> {
+            if (!imeDesired) {
+                return;
+            }
             InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm == null) {
                 return;
@@ -399,22 +497,28 @@ public class RustudioActivity extends NativeActivity {
             if (imeView == null) {
                 View decor = getWindow() != null ? getWindow().getDecorView() : null;
                 if (decor != null) {
-                    imeDesired = true;
                     decor.setFocusableInTouchMode(true);
                     decor.requestFocus();
                     imm.showSoftInput(decor, InputMethodManager.SHOW_IMPLICIT);
                 }
                 return;
             }
-            if (imeDesired && imeView.hasFocus() && lastImeHeightDp > 40.0f) {
+            if (imeView.hasFocus() && lastImeHeightDp > 40.0f) {
+                // Focus moved to a different text field (or a field was cleared)
+                // while the soft keyboard stayed open: drop any stale composing
+                // span and restart the IME input session so the next commit
+                // cannot backspace into the newly focused field.
+                imeView.resetComposition();
+                imm.restartInput(imeView);
                 return;
             }
-            imeDesired = true;
+            imeView.setImeActive(true);
             imeView.resetComposition();
             imeView.requestFocus();
             if (!imm.showSoftInput(imeView, 0)) {
                 imeView.postDelayed(() -> {
                     if (imeDesired && imeView != null) {
+                        imeView.setImeActive(true);
                         imeView.requestFocus();
                         imm.showSoftInput(imeView, 0);
                     }
@@ -424,18 +528,20 @@ public class RustudioActivity extends NativeActivity {
     }
 
     public void hideKeyboard() {
+        imeDesired = false;
+        imeDropSinceUptimeMs = 0L;
+        inputBlurred.set(false);
         runOnUiThread(() -> {
-            imeDesired = false;
+            if (imeDesired) {
+                return;
+            }
             InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
             View target = imeView != null ? imeView : (getWindow() != null ? getWindow().getDecorView() : null);
-            if (imeView != null) {
-                imeView.resetComposition();
-            }
             if (imm != null && target != null && target.getWindowToken() != null) {
                 imm.hideSoftInputFromWindow(target.getWindowToken(), 0);
             }
             if (imeView != null) {
-                imeView.clearFocus();
+                imeView.setImeActive(false);
             }
             if (target != null) {
                 target.postDelayed(() -> {
@@ -449,86 +555,285 @@ public class RustudioActivity extends NativeActivity {
 
     private static final class ImeBridgeView extends View {
         private final ConcurrentLinkedQueue<String> queue;
-        private int composingLen = 0;
+        private final android.text.Editable editable =
+            android.text.Editable.Factory.getInstance().newEditable("");
+        private String lastSynced = "";
+        private int batchDepth = 0;
 
         ImeBridgeView(Context context, ConcurrentLinkedQueue<String> queue) {
             super(context);
             this.queue = queue;
-            setFocusable(true);
-            setFocusableInTouchMode(true);
+            // Start non-focusable so hardware keyboards (e.g. Chromebooks / Bluetooth
+            // keyboards) route WASD/shortcuts straight to NativeActivity when no text
+            // input is active.
+            setFocusable(false);
+            setFocusableInTouchMode(false);
             setClickable(false);
             setLongClickable(false);
             setAlpha(0.0f);
         }
 
+        void setImeActive(boolean active) {
+            setFocusable(active);
+            setFocusableInTouchMode(active);
+            if (!active) {
+                resetComposition();
+                if (hasFocus()) {
+                    clearFocus();
+                }
+            }
+        }
+
         void resetComposition() {
-            composingLen = 0;
+            editable.clear();
+            android.text.Selection.setSelection(editable, 0);
+            lastSynced = "";
+            batchDepth = 0;
+        }
+
+        private void emitText(CharSequence text) {
+            if (text == null || text.length() == 0) {
+                return;
+            }
+            String s = text.toString().replace("\r\n", "\n").replace('\r', '\n');
+            int start = 0;
+            int nl;
+            while ((nl = s.indexOf('\n', start)) >= 0) {
+                if (nl > start) {
+                    queue.add("T:" + s.substring(start, nl));
+                }
+                queue.add("E");
+                start = nl + 1;
+            }
+            if (start < s.length()) {
+                queue.add("T:" + s.substring(start));
+            }
+        }
+
+        private void emitForwardDeletes(int count) {
+            int n = Math.min(Math.max(count, 0), 64);
+            for (int i = 0; i < n; i++) {
+                queue.add("K:del");
+            }
+        }
+
+        private void syncIfNotBatch() {
+            if (batchDepth <= 0) {
+                syncEditableDiff();
+            }
+        }
+
+        private void syncEditableDiff() {
+            String cur = editable.toString();
+            String prev = lastSynced;
+            if (cur.equals(prev)) {
+                maybeTrimEditable();
+                return;
+            }
+            int minLen = Math.min(prev.length(), cur.length());
+            int prefix = 0;
+            while (prefix < minLen && prev.charAt(prefix) == cur.charAt(prefix)) {
+                prefix++;
+            }
+            // Never split a UTF-16 surrogate pair at the common-prefix boundary.
+            if (prefix > 0 && prefix < minLen
+                    && Character.isHighSurrogate(prev.charAt(prefix - 1))) {
+                prefix--;
+            }
+            int delCp = prefix < prev.length() ? prev.codePointCount(prefix, prev.length()) : 0;
+            String ins = prefix < cur.length() ? cur.substring(prefix) : "";
+            if (delCp > 0) {
+                queue.add("B:" + Math.min(delCp, 64));
+            }
+            if (!ins.isEmpty()) {
+                emitText(ins);
+            }
+            if (cur.indexOf('\n') >= 0 || cur.indexOf('\r') >= 0) {
+                editable.clear();
+                android.text.Selection.setSelection(editable, 0);
+                lastSynced = "";
+            } else {
+                lastSynced = cur;
+                maybeTrimEditable();
+            }
+        }
+
+        private void maybeTrimEditable() {
+            if (batchDepth > 0 || editable.length() <= 160) {
+                return;
+            }
+            if (BaseInputConnection.getComposingSpanStart(editable) >= 0) {
+                return;
+            }
+            int drop = editable.length() - 64;
+            if (drop > 0 && Character.isLowSurrogate(editable.charAt(drop))
+                    && Character.isHighSurrogate(editable.charAt(drop - 1))) {
+                drop--;
+            }
+            if (drop > 0) {
+                int selStart = android.text.Selection.getSelectionStart(editable);
+                int selEnd = android.text.Selection.getSelectionEnd(editable);
+                if (selStart < 0) {
+                    selStart = editable.length();
+                }
+                if (selEnd < 0) {
+                    selEnd = editable.length();
+                }
+                editable.delete(0, drop);
+                android.text.Selection.setSelection(
+                    editable,
+                    Math.max(0, Math.min(selStart - drop, editable.length())),
+                    Math.max(0, Math.min(selEnd - drop, editable.length()))
+                );
+                lastSynced = editable.toString();
+            }
         }
 
         @Override
         public boolean onCheckIsTextEditor() {
-            return true;
+            return isFocusable();
         }
 
         @Override
         public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+            if (!isFocusable()) {
+                return null;
+            }
             outAttrs.inputType = EditorInfo.TYPE_CLASS_TEXT | EditorInfo.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
             outAttrs.imeOptions = EditorInfo.IME_ACTION_DONE
                 | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                 | EditorInfo.IME_FLAG_NO_FULLSCREEN;
-            composingLen = 0;
-            return new BaseInputConnection(this, false) {
+            resetComposition();
+            // Full-editor BaseInputConnection backed by a real Editable so Gboard /
+            // OEM keyboards can query getTextBeforeCursor() and call
+            // setComposingRegion() / finishComposingText() without losing the active
+            // composing span and duplicating every keystroke (e.g. "f" -> "ffi" -> "ffifix").
+            return new BaseInputConnection(this, true) {
+                @Override
+                public android.text.Editable getEditable() {
+                    return editable;
+                }
+
+                @Override
+                public boolean beginBatchEdit() {
+                    batchDepth++;
+                    return super.beginBatchEdit();
+                }
+
+                @Override
+                public boolean endBatchEdit() {
+                    boolean r = super.endBatchEdit();
+                    if (batchDepth > 0) {
+                        batchDepth--;
+                    }
+                    if (batchDepth == 0) {
+                        syncEditableDiff();
+                    }
+                    return r;
+                }
+
                 @Override
                 public boolean commitText(CharSequence text, int newCursorPosition) {
-                    if (composingLen > 0) {
-                        queue.add("B:" + composingLen);
-                        composingLen = 0;
-                    }
-                    if (text != null && text.length() > 0) {
-                        String s = text.toString();
-                        if ("\n".equals(s)) {
-                            queue.add("E");
-                        } else {
-                            queue.add("T:" + s);
-                        }
-                    }
-                    return true;
+                    boolean ok = super.commitText(text, newCursorPosition);
+                    syncIfNotBatch();
+                    return ok;
                 }
 
                 @Override
                 public boolean setComposingText(CharSequence text, int newCursorPosition) {
-                    if (composingLen > 0) {
-                        queue.add("B:" + composingLen);
-                        composingLen = 0;
-                    }
-                    if (text != null && text.length() > 0) {
-                        String s = text.toString();
-                        queue.add("T:" + s);
-                        composingLen = s.codePointCount(0, s.length());
-                    }
-                    return true;
+                    boolean ok = super.setComposingText(text, newCursorPosition);
+                    syncIfNotBatch();
+                    return ok;
+                }
+
+                @Override
+                public boolean setComposingRegion(int start, int end) {
+                    boolean ok = super.setComposingRegion(start, end);
+                    syncIfNotBatch();
+                    return ok;
                 }
 
                 @Override
                 public boolean finishComposingText() {
-                    composingLen = 0;
+                    boolean ok = super.finishComposingText();
+                    syncIfNotBatch();
+                    return ok;
+                }
+
+                @Override
+                public boolean commitCorrection(CorrectionInfo correctionInfo) {
                     return true;
                 }
 
                 @Override
                 public boolean deleteSurroundingText(int beforeLength, int afterLength) {
-                    if (composingLen > 0) {
-                        composingLen = Math.max(0, composingLen - beforeLength);
+                    int selStart = android.text.Selection.getSelectionStart(editable);
+                    int selEnd = android.text.Selection.getSelectionEnd(editable);
+                    if (selStart < 0) {
+                        selStart = editable.length();
                     }
-                    if (beforeLength > 0) {
-                        queue.add("B:" + beforeLength);
+                    if (selEnd < 0) {
+                        selEnd = editable.length();
                     }
-                    return true;
+                    int lo = Math.min(selStart, selEnd);
+                    int hi = Math.max(selStart, selEnd);
+                    int extraBefore = Math.max(0, beforeLength - lo);
+                    int extraAfter = Math.max(0, afterLength - (editable.length() - hi));
+                    boolean ok = super.deleteSurroundingText(beforeLength, afterLength);
+                    syncEditableDiff();
+                    if (extraBefore > 0) {
+                        queue.add("B:" + Math.min(extraBefore, 64));
+                    }
+                    if (extraAfter > 0) {
+                        emitForwardDeletes(extraAfter);
+                    }
+                    return ok;
+                }
+
+                @Override
+                public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
+                    int selStart = android.text.Selection.getSelectionStart(editable);
+                    int selEnd = android.text.Selection.getSelectionEnd(editable);
+                    if (selStart < 0) {
+                        selStart = editable.length();
+                    }
+                    if (selEnd < 0) {
+                        selEnd = editable.length();
+                    }
+                    int lo = Math.min(selStart, selEnd);
+                    int hi = Math.max(selStart, selEnd);
+                    String s = editable.toString();
+                    int beforeCpAvail = s.codePointCount(0, lo);
+                    int afterCpAvail = s.codePointCount(hi, s.length());
+                    int extraBefore = Math.max(0, beforeLength - beforeCpAvail);
+                    int extraAfter = Math.max(0, afterLength - afterCpAvail);
+                    boolean ok = super.deleteSurroundingTextInCodePoints(beforeLength, afterLength);
+                    syncEditableDiff();
+                    if (extraBefore > 0) {
+                        queue.add("B:" + Math.min(extraBefore, 64));
+                    }
+                    if (extraAfter > 0) {
+                        emitForwardDeletes(extraAfter);
+                    }
+                    return ok;
+                }
+
+                @Override
+                public boolean replaceText(
+                        int start,
+                        int end,
+                        CharSequence text,
+                        int newCursorPosition,
+                        TextAttribute textAttribute) {
+                    boolean ok = super.replaceText(start, end, text, newCursorPosition, textAttribute);
+                    syncIfNotBatch();
+                    return ok;
                 }
 
                 @Override
                 public boolean performEditorAction(int actionCode) {
-                    composingLen = 0;
+                    syncEditableDiff();
+                    resetComposition();
                     queue.add("E");
                     return true;
                 }
@@ -538,40 +843,76 @@ public class RustudioActivity extends NativeActivity {
                     if (event == null) {
                         return false;
                     }
+                    // Let hardware-keyboard modifier shortcuts (Ctrl+C/V/X/A/Z/D,
+                    // Alt+..., Meta+...) fall through to NativeActivity so winit
+                    // delivers them with full modifier state.
+                    if (event.isCtrlPressed() || event.isAltPressed() || event.isMetaPressed()) {
+                        return false;
+                    }
                     if (event.getAction() == KeyEvent.ACTION_DOWN) {
                         int code = event.getKeyCode();
                         if (code == KeyEvent.KEYCODE_DEL) {
-                            if (composingLen > 0) {
-                                composingLen--;
+                            int selStart = android.text.Selection.getSelectionStart(editable);
+                            int selEnd = android.text.Selection.getSelectionEnd(editable);
+                            if (selStart < 0) {
+                                selStart = editable.length();
                             }
-                            queue.add("B:1");
+                            if (selEnd < 0) {
+                                selEnd = editable.length();
+                            }
+                            if (selStart != selEnd) {
+                                editable.delete(Math.min(selStart, selEnd), Math.max(selStart, selEnd));
+                                syncEditableDiff();
+                            } else if (selStart > 0) {
+                                int prev = Character.offsetByCodePoints(editable, selStart, -1);
+                                editable.delete(prev, selStart);
+                                syncEditableDiff();
+                            } else {
+                                queue.add("B:1");
+                            }
+                            return true;
+                        } else if (code == KeyEvent.KEYCODE_FORWARD_DEL) {
+                            queue.add("K:del");
                             return true;
                         } else if (code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER) {
-                            composingLen = 0;
+                            syncEditableDiff();
+                            resetComposition();
                             queue.add("E");
                             return true;
                         } else if (code == KeyEvent.KEYCODE_TAB) {
+                            syncEditableDiff();
+                            resetComposition();
                             queue.add("K:tab");
                             return true;
                         } else if (code == KeyEvent.KEYCODE_DPAD_LEFT) {
+                            syncEditableDiff();
+                            resetComposition();
                             queue.add("K:left");
                             return true;
                         } else if (code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                            syncEditableDiff();
+                            resetComposition();
                             queue.add("K:right");
                             return true;
                         } else if (code == KeyEvent.KEYCODE_DPAD_UP) {
+                            syncEditableDiff();
+                            resetComposition();
                             queue.add("K:up");
                             return true;
                         } else if (code == KeyEvent.KEYCODE_DPAD_DOWN) {
+                            syncEditableDiff();
+                            resetComposition();
                             queue.add("K:down");
                             return true;
                         } else if (code == KeyEvent.KEYCODE_ESCAPE) {
+                            syncEditableDiff();
+                            resetComposition();
                             queue.add("K:esc");
                             return true;
                         }
                         int ch = event.getUnicodeChar();
                         if (ch >= 0x20) {
-                            queue.add("T:" + new String(Character.toChars(ch)));
+                            commitText(new String(Character.toChars(ch)), 1);
                             return true;
                         }
                     }
@@ -674,12 +1015,28 @@ public class RustudioActivity extends NativeActivity {
             return;
         }
         runOnUiThread(() -> {
+            Uri uri = Uri.parse(url);
+            String scheme = uri.getScheme();
+            boolean isWeb = "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
             try {
-                Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-                view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                Intent view = new Intent(Intent.ACTION_VIEW, uri);
+                if (isWeb) {
+                    // Use Chrome Custom Tabs protocol extras (no AndroidX dependency) so
+                    // Quick Sign-In stays in Rustudio's task stack without backgrounding.
+                    Bundle extras = new Bundle();
+                    extras.putBinder("android.support.customtabs.extra.SESSION", null);
+                    view.putExtras(extras);
+                    view.putExtra("android.support.customtabs.extra.TITLE_VISIBILITY", 1);
+                }
                 startActivity(view);
-            } catch (Exception e) {
-                Log.w(TAG, "openUrl failed: " + url, e);
+            } catch (Exception first) {
+                try {
+                    Intent fallback = new Intent(Intent.ACTION_VIEW, uri);
+                    fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(fallback);
+                } catch (Exception e) {
+                    Log.w(TAG, "openUrl failed: " + url, e);
+                }
             }
         });
     }
@@ -725,34 +1082,45 @@ public class RustudioActivity extends NativeActivity {
         });
     }
 
-    public String runFileDialog(int mode, String title, String defaultName, String extensionsCsv) {
-        // Save mode (3): write directly into app-accessible Exports folder so
-        // standard Rust filesystem writes succeed without content:// indirection.
-        if (mode == 3) {
-            File base = getExternalFilesDir("Exports");
-            if (base == null) {
-                base = new File(getFilesDir(), "exports");
-            }
-            if (!base.exists()) {
-                base.mkdirs();
-            }
-            String safeName = (defaultName != null && !defaultName.isEmpty()) ? defaultName : "place.rbxl";
-            return new File(base, safeName).getAbsolutePath();
+    private File exportsBase() {
+        File base = getExternalFilesDir("Exports");
+        if (base == null) {
+            base = new File(getFilesDir(), "exports");
         }
-        // Open single (0), multiple (1) files, or folder (2) via Storage Access Framework.
+        if (!base.exists()) {
+            base.mkdirs();
+        }
+        return base;
+    }
+
+    private String fallbackExportPath(String defaultName) {
+        String safeName = (defaultName != null && !defaultName.isEmpty()) ? defaultName : "place.rbxl";
+        safeName = safeName.replace('/', '_').replace('\\', '_');
+        return new File(exportsBase(), safeName).getAbsolutePath();
+    }
+
+    public String runFileDialog(int mode, String title, String defaultName, String extensionsCsv) {
+        // Open single (0), multiple (1), folder (2), or save/export (3) via Storage Access Framework.
         CountDownLatch latch;
         synchronized (fileDialogLock) {
             if (fileDialogLatch != null) {
                 return null;
             }
             fileDialogResult = null;
+            pendingSaveDefaultName = (defaultName != null && !defaultName.isEmpty()) ? defaultName : "place.rbxl";
             fileDialogLatch = new CountDownLatch(1);
             latch = fileDialogLatch;
         }
 
         runOnUiThread(() -> {
             try {
-                if (mode == 2) {
+                if (mode == 3) {
+                    Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("application/octet-stream");
+                    intent.putExtra(Intent.EXTRA_TITLE, pendingSaveDefaultName);
+                    startActivityForResult(intent, REQ_SAVE_DIALOG);
+                } else if (mode == 2) {
                     Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
                     intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
                     startActivityForResult(intent, REQ_FOLDER_DIALOG);
@@ -766,8 +1134,12 @@ public class RustudioActivity extends NativeActivity {
                     startActivityForResult(intent, REQ_FILE_DIALOG);
                 }
             } catch (Exception e) {
-                Log.w(TAG, "Failed to launch SAF picker", e);
-                finishFileDialog(null);
+                Log.w(TAG, "Failed to launch SAF picker (mode=" + mode + ")", e);
+                if (mode == 3) {
+                    finishFileDialog(fallbackExportPath(pendingSaveDefaultName));
+                } else {
+                    finishFileDialog(null);
+                }
             }
         });
 
@@ -781,6 +1153,58 @@ public class RustudioActivity extends NativeActivity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_SAVE_DIALOG) {
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                finishFileDialog(null);
+                return;
+            }
+            final Uri saveUri = data.getData();
+            String defName = pendingSaveDefaultName;
+            String chosenName = queryDisplayName(saveUri);
+            if (chosenName == null || chosenName.trim().isEmpty()) {
+                chosenName = defName;
+            }
+            chosenName = chosenName.replace('/', '_').replace('\\', '_');
+            int defDot = defName.lastIndexOf('.');
+            if (defDot > 0 && defDot + 1 < defName.length()) {
+                String defExt = defName.substring(defDot);
+                // DocumentsUI often appends ".bin" for application/octet-stream (e.g. "place.rbxl.bin").
+                if (!defExt.equalsIgnoreCase(".bin")
+                        && chosenName.length() > 4
+                        && chosenName.regionMatches(true, chosenName.length() - 4, ".bin", 0, 4)) {
+                    chosenName = chosenName.substring(0, chosenName.length() - 4);
+                }
+                String lower = chosenName.toLowerCase(java.util.Locale.ROOT);
+                boolean hasKnownExt = lower.endsWith(defExt.toLowerCase(java.util.Locale.ROOT))
+                        || lower.endsWith(".rbxl")
+                        || lower.endsWith(".rbxlx")
+                        || lower.endsWith(".rbxm")
+                        || lower.endsWith(".rbxmx")
+                        || lower.endsWith(".lua")
+                        || lower.endsWith(".luau")
+                        || lower.endsWith(".png")
+                        || lower.endsWith(".json")
+                        || lower.endsWith(".obj")
+                        || lower.endsWith(".gltf")
+                        || lower.endsWith(".glb");
+                if (!hasKnownExt) {
+                    chosenName = chosenName + defExt;
+                }
+            }
+            final File stageDir = new File(exportsBase(), "saf_" + System.currentTimeMillis());
+            if (!stageDir.exists()) {
+                stageDir.mkdirs();
+            }
+            final File staged = new File(stageDir, chosenName);
+            final String expectedStem = chosenName.indexOf('.') > 0
+                ? chosenName.substring(0, chosenName.lastIndexOf('.'))
+                : chosenName;
+            Thread flusher = new Thread(() -> flushStagedExportToUri(stageDir, staged, expectedStem, saveUri), "saf-export-flush");
+            flusher.setDaemon(true);
+            flusher.start();
+            finishFileDialog(staged.getAbsolutePath());
+            return;
+        }
         if (requestCode == REQ_FOLDER_DIALOG) {
             if (resultCode != RESULT_OK || data == null || data.getData() == null) {
                 finishFileDialog(null);
@@ -839,6 +1263,111 @@ public class RustudioActivity extends NativeActivity {
         }
     }
 
+    private void flushStagedExportToUri(File stageDir, File primary, String expectedStem, Uri dstUri) {
+        long deadline = System.currentTimeMillis() + 300_000L;
+        File ready = null;
+        long prevLen = -1L;
+        long prevMod = -1L;
+        int stablePolls = 0;
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(200L);
+            } catch (InterruptedException e) {
+                return;
+            }
+            File[] files = stageDir.listFiles();
+            if (files == null || files.length == 0) {
+                continue;
+            }
+            boolean hasTmp = false;
+            File candidate = primary.isFile() && primary.length() > 0 ? primary : null;
+            for (File f : files) {
+                if (!f.isFile()) {
+                    continue;
+                }
+                String n = f.getName();
+                if (n.endsWith(".tmp")) {
+                    hasTmp = true;
+                } else if (candidate == null && f.length() > 0 && n.startsWith(expectedStem)) {
+                    candidate = f;
+                }
+            }
+            if (hasTmp || candidate == null) {
+                stablePolls = 0;
+                continue;
+            }
+            long len = candidate.length();
+            long mod = candidate.lastModified();
+            if (len > 0 && len == prevLen && mod == prevMod) {
+                stablePolls++;
+                if (stablePolls >= 2) {
+                    ready = candidate;
+                    break;
+                }
+            } else {
+                prevLen = len;
+                prevMod = mod;
+                stablePolls = 0;
+            }
+        }
+        if (ready == null) {
+            return;
+        }
+        OutputStream out = null;
+        try {
+            try {
+                out = getContentResolver().openOutputStream(dstUri, "wt");
+            } catch (Exception ignored) {
+                out = getContentResolver().openOutputStream(dstUri);
+            }
+            if (out == null) {
+                return;
+            }
+            try (InputStream in = new java.io.FileInputStream(ready)) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                }
+                out.flush();
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to flush staged export to SAF URI " + dstUri, e);
+        } finally {
+            if (out != null) {
+                try {
+                    out.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private boolean hasRootProjectJson(Uri treeUri, String rootDocId) {
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, rootDocId);
+        String[] proj = new String[] {
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        };
+        try (Cursor c = getContentResolver().query(childrenUri, proj, null, null, null)) {
+            if (c == null) {
+                return false;
+            }
+            while (c.moveToNext()) {
+                String name = c.getString(0);
+                String mime = c.getString(1);
+                if (name != null
+                        && !DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)
+                        && name.endsWith(".project.json")) {
+                    return true;
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "hasRootProjectJson query failed", e);
+        }
+        return false;
+    }
+
     private String copyTreeUriToImports(Uri treeUri) {
         try {
             String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
@@ -855,6 +1384,10 @@ public class RustudioActivity extends NativeActivity {
             deleteRecursive(base);
             if (!base.exists() && !base.mkdirs()) {
                 return null;
+            }
+            if (!hasRootProjectJson(treeUri, rootDocId)) {
+                Log.w(TAG, "Picked SAF folder has no *.project.json; skipping recursive copy");
+                return base.getAbsolutePath();
             }
             copyDocTreeNode(treeUri, rootDocId, base, 0);
             return base.getAbsolutePath();
@@ -977,16 +1510,47 @@ public class RustudioActivity extends NativeActivity {
         return isTestLoopLaunch;
     }
 
+    public boolean isChromeOs() {
+        try {
+            android.content.pm.PackageManager pm = getPackageManager();
+            if (pm != null && (pm.hasSystemFeature("org.chromium.arc")
+                    || pm.hasSystemFeature("org.chromium.arc.device_management"))) {
+                return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    public boolean hasHardwareKeyboard() {
+        try {
+            android.content.res.Configuration cfg = getResources().getConfiguration();
+            if (cfg != null
+                    && cfg.keyboard == android.content.res.Configuration.KEYBOARD_QWERTY
+                    && cfg.hardKeyboardHidden != android.content.res.Configuration.HARDKEYBOARDHIDDEN_YES) {
+                return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
     public float getSmallestScreenWidthDp() {
+        float dp;
         android.content.res.Configuration cfg = getResources().getConfiguration();
         if (cfg != null
                 && cfg.smallestScreenWidthDp != android.content.res.Configuration.SMALLEST_SCREEN_WIDTH_DP_UNDEFINED
                 && cfg.smallestScreenWidthDp > 0) {
-            return (float) cfg.smallestScreenWidthDp;
+            dp = (float) cfg.smallestScreenWidthDp;
+        } else {
+            DisplayMetrics dm = getResources().getDisplayMetrics();
+            float density = dm.density > 0.0f ? dm.density : 1.0f;
+            dp = Math.min(dm.widthPixels, dm.heightPixels) / density;
         }
-        DisplayMetrics dm = getResources().getDisplayMetrics();
-        float density = dm.density > 0.0f ? dm.density : 1.0f;
-        return Math.min(dm.widthPixels, dm.heightPixels) / density;
+        if (isChromeOs()) {
+            return Math.max(dp, 800.0f);
+        }
+        return dp;
     }
 
     public int getTestLoopScenario() {

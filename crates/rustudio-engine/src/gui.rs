@@ -131,7 +131,9 @@ pub struct GuiShare {
     pub mouse_edges: Vec<(u8, bool, bool)>,
     /// Mouse buttons held over the view (1, 2, 3).
     pub buttons: [bool; 3],
-    /// Mouse drags of Draggable objects / UIDragDetectors for the scripts:
+    /// True while a touch finger is actively dragging a `Draggable` / `UIDragDetector` GUI object.
+    pub touch_dragging: bool,
+    /// Mouse/touch drags of Draggable objects / UIDragDetectors for the scripts:
     /// (object, 0 begin / 1 move / 2 end, GUI x, y).
     pub drags: Vec<(Ref, u8, f32, f32)>,
     /// The 3D view's texture and where it was drawn this frame (UIBlur).
@@ -281,6 +283,8 @@ pub enum GuiArg {
         x: f32,
         y: f32,
     },
+    /// Array of Vector2 positions for `GuiObject.TouchTap(touchPositions)`.
+    TouchPositions(Vec<[f32; 2]>),
 }
 
 /// Cached layout of a drawn `TextBox` so pointer clicks, double-clicks, and drags
@@ -479,6 +483,9 @@ pub struct Gui {
     pub(crate) touch_pressed: HashMap<u32, (Ref, bool)>,
     /// Per-finger active touch-scroll state on a `ScrollingFrame` (`Gui::input_touches`).
     pub(crate) touch_scroll: HashMap<u32, TouchScroll>,
+    /// Per-finger active touch-drag state `(object_ref, start_pos, moved_past_slop)`
+    /// for `Draggable` / `UIDragDetector` objects (`Gui::input_touches`).
+    pub(crate) touch_dragging: HashMap<u32, (Ref, Pos2, bool)>,
     /// The inset input positions are measured below (InputObject.Position,
     /// MouseEnter's x, y): None, the game's top bar (GUI_TOP_INSET); a
     /// plugin widget's or the edit viewport's CoreGui: 0.
@@ -565,7 +572,7 @@ pub struct Gui {
     /// Whether the mouse wheel was over a sinking / scrolling GuiObject on the last `input` call.
     last_wheel_sunk: bool,
     /// The object being dragged with the left button.
-    dragging: Option<Ref>,
+    dragging: Option<(Ref, Pos2, bool)>,
     /// ParticleEmitter2D particles (gui_fx.rs).
     p2d: HashMap<Ref, fx::Emitter>,
     p2d_clock: Option<rustudio_core::time::Instant>,
@@ -625,6 +632,19 @@ pub struct Gui {
     humanoid_roots_set: HashSet<Ref>,
     /// Handle adornments under Workspace (gui_adorn.rs).
     adorn_roots: HashSet<Ref>,
+    /// Projected 2D screen bounding boxes of visible adornments drawn this
+    /// frame (used for immediate touch hit-testing of plugin 3D gizmos on
+    /// frame 1 before mobile camera look-touch claims the finger).
+    pub(crate) adorn_screen_rects: Vec<Rect>,
+    /// When true (`Roots::CoreGui`), 2D ScreenGui shapes are held aside in
+    /// `deferred_screen` so the viewport can paint Studio's 3D gizmos and
+    /// ViewCube underneath CoreGui ScreenGuis, then call `flush_deferred_screen`.
+    pub defer_screen_shapes: bool,
+    pub(crate) deferred_screen: Vec<egui::Shape>,
+    pub(crate) deferred_clip: Option<Rect>,
+    /// Single-finger touch-scroll state for `ScrollingFrame`s inside Edit-mode
+    /// `CoreGui` and `DockWidgetPluginGui` (`input_pointer`).
+    pub(crate) pointer_touch_scroll: Option<(u64, TouchScroll)>,
     /// Overlay egui layers (such as the idle mobile Fly joystick zone) that
     /// yield pointer/touch events to painted/interactive `CoreGui` controls
     /// directly underneath them.
@@ -2424,6 +2444,33 @@ impl Gui {
     /// ExtraContent/scripts/CoreScripts/Modules/BackpackScript.lua): ICON_SIZE
     /// 60 slots ICON_BUFFER 5 apart, centred in a 70 px bar on the bottom
     /// edge; slot BACKGROUND_COLOR 31,31,31 at slotFadeLocked 0.5; the
+    /// Layout rectangles for `count` native hotbar slots inside `view`.
+    /// Pure geometry shared by `draw_hotbar` and pre-touch hit-testing.
+    pub fn hotbar_rects(view: Rect, count: usize) -> Vec<Rect> {
+        if count == 0 {
+            return Vec::new();
+        }
+        const ICON: f32 = 60.0;
+        const BUFFER: f32 = 5.0;
+        let n = count as f32;
+        let bar_w = BUFFER + n * (ICON + BUFFER);
+        let bar = Rect::from_min_size(
+            Pos2::new(view.center().x - bar_w / 2.0, view.max.y - (ICON + 2.0 * BUFFER)),
+            egui::vec2(bar_w, ICON + 2.0 * BUFFER),
+        );
+        let mut rects = Vec::with_capacity(count);
+        for i in 0..count {
+            // slot:Readjust: centered - ICON/2 + (ICON+BUFFER) * (index - (total/2 + 0.5))
+            let factor = (i + 1) as f32 - (n / 2.0 + 0.5);
+            let x = bar.min.x + bar_w / 2.0 - ICON / 2.0 + (ICON + BUFFER) * factor;
+            rects.push(Rect::from_min_size(
+                Pos2::new(x, bar.min.y + BUFFER),
+                egui::vec2(ICON, ICON),
+            ));
+        }
+        rects
+    }
+
     /// TextureId image at 80 % (10 % in); the tool's name (SourceSans 14,
     /// wrapped) only when TextureId is empty; the slot number (SourceSans 14
     /// in a 15 % box at the top left); the equipped slot's four edge frames,
@@ -2439,20 +2486,8 @@ impl Gui {
         slots: &[(String, String, bool)],
     ) -> Vec<Rect> {
         const ICON: f32 = 60.0;
-        const BUFFER: f32 = 5.0;
-        let n = slots.len() as f32;
-        let bar_w = BUFFER + n * (ICON + BUFFER);
-        let bar = Rect::from_min_size(
-            Pos2::new(view.center().x - bar_w / 2.0, view.max.y - (ICON + 2.0 * BUFFER)),
-            egui::vec2(bar_w, ICON + 2.0 * BUFFER),
-        );
-        let mut rects = Vec::with_capacity(slots.len());
-        for (i, (name, texture, equipped)) in slots.iter().enumerate() {
-            // slot:Readjust: centered - ICON/2 + (ICON+BUFFER) * (index - (total/2 + 0.5))
-            let factor = (i + 1) as f32 - (n / 2.0 + 0.5);
-            let x = bar.min.x + bar_w / 2.0 - ICON / 2.0 + (ICON + BUFFER) * factor;
-            let r = Rect::from_min_size(Pos2::new(x, bar.min.y + BUFFER), egui::vec2(ICON, ICON));
-            rects.push(r);
+        let rects = Self::hotbar_rects(view, slots.len());
+        for (i, ((name, texture, equipped), &r)) in slots.iter().zip(&rects).enumerate() {
             painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(31, 31, 31, 128));
             let icon = (!texture.is_empty())
                 .then(|| self.texture(ctx, store, doc_dir, texture))

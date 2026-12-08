@@ -2963,6 +2963,26 @@ impl Physics {
         own: &std::collections::HashSet<Ref, S>,
     ) -> Option<(Floor, Option<Ref>)> {
         let f = self.find_floor(root, rot, sh, had_floor, own)?;
+        Some(self.build_humanoid_floor(doc, model, f))
+    }
+
+    /// Floor query with an explicit raycast length (`ControllerPartSensor.SearchDistance`).
+    pub fn humanoid_floor_with_len<S: std::hash::BuildHasher>(
+        &self,
+        doc: &Document,
+        model: Ref,
+        root: Vec3,
+        rot: Quat,
+        sh: &HumShape,
+        len: f32,
+        had_floor: bool,
+        own: &std::collections::HashSet<Ref, S>,
+    ) -> Option<(Floor, Option<Ref>)> {
+        let f = self.find_floor_len(root, rot, sh.root_size, len, had_floor, own)?;
+        Some(self.build_humanoid_floor(doc, model, f))
+    }
+
+    fn build_humanoid_floor(&self, doc: &Document, model: Ref, f: crate::physics::HumFloor) -> (Floor, Option<Ref>) {
         let (v, w) = match f.part {
             Some(p) => self.floor_velocity(doc, p, f.point),
             None => (Vec3::ZERO, Vec3::ZERO),
@@ -2979,7 +2999,7 @@ impl Physics {
                 _ => true,
             },
         };
-        Some((Floor { y: f.y, point: f.point, normal: f.normal, v, w, mu, solid }, f.part))
+        (Floor { y: f.y, point: f.point, normal: f.normal, v, w, mu, solid }, f.part)
     }
 
     /// Studio's friction mix of a floor with the character's Plastic

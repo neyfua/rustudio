@@ -375,6 +375,8 @@ LUA_API void lua_setpointerencodekey(lua_State* L, uint64_t a, uint64_t b, uint6
 LUA_API uintptr_t lua_encodepointer(lua_State* L, uintptr_t p);
 // rustudio: sets a C closure's debug name (no-op for Lua functions)
 LUA_API void lua_setcfunctionname(lua_State* L, int idx, const char* name);
+// rustudio: pushes the running thread's Roblox-visible getfenv(0) without clearing safeenv
+LUA_API int lua_rsthreadenv(lua_State* L);
 
 LUA_API double lua_clock();
 

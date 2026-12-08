@@ -118,6 +118,12 @@ pub static TYPES: &[TypeMeta] = &[
     TypeMeta::new("RaycastResult", true),
     TypeMeta::new("CatalogSearchParams", true),
     TypeMeta::new("PathWaypoint", true),
+    TypeMeta::new("Path2DControlPoint", true),
+    TypeMeta::new("RotationCurveKey", true),
+    TypeMeta::new("FloatCurveKey", true),
+    TypeMeta::new("ValueCurveKey", true),
+    TypeMeta::new("DockWidgetPluginGuiInfo", true),
+    TypeMeta::new("SecurityCapabilities", false),
     TypeMeta::new("Content", false),
     TypeMeta::new("RBXScriptSignal", true),
     TypeMeta {
@@ -284,6 +290,7 @@ unsafe fn upv_get(l: *mut ffi::lua_State, upv: c_int, key: c_int) -> c_int {
 }
 
 fn unknown(meta: &TypeMeta, key: &str) -> String {
+    let key = key.split('\0').next().unwrap_or(key);
     if meta.quoted {
         format!("'{key}' is not a valid member of {}", meta.name)
     } else {
@@ -570,7 +577,7 @@ unsafe extern "C-unwind" fn newindex_fn(l: *mut ffi::lua_State) -> c_int {
 
 // ----------------------------------------------------------- __namecall
 
-/// Upvalues: 1 methods, 2 `TypeMeta`, 3 errtext.
+/// Upvalues: 1 methods, 2 `TypeMeta`, 3 errtext, 4 the type's metatable.
 unsafe extern "C-unwind" fn namecall_fn(l: *mut ffi::lua_State) -> c_int {
     unsafe {
         let name = ffi::lua_namecallatom(l, std::ptr::null_mut());
@@ -596,6 +603,21 @@ unsafe extern "C-unwind" fn namecall_fn(l: *mut ffi::lua_State) -> c_int {
         let found = upv_get(l, 1, n + 1) != ffi::LUA_TNIL;
         if !found {
             let msg = unknown(&TypeMeta { quoted: false, ..TypeMeta::new(meta.name, false) }, str_at(l, n + 1));
+            ffi::lua_pushlstring(l, msg.as_ptr() as *const c_char, msg.len());
+            drop(msg);
+            ffi::lua_error(l);
+        }
+        if !is_self(l, 1, 4) {
+            let t = ffi::lua_type(l, 1);
+            let msg = if t == ffi::LUA_TNONE {
+                format!("missing argument #1 ({} expected)", meta.name)
+            } else {
+                let mut got = type_name_at(l, 1);
+                if got == meta.name {
+                    got = "userdata".to_string();
+                }
+                format!("invalid argument #1 ({} expected, got {got})", meta.name)
+            };
             ffi::lua_pushlstring(l, msg.as_ptr() as *const c_char, msg.len());
             drop(msg);
             ffi::lua_error(l);
@@ -1382,9 +1404,10 @@ fn install_parts(
         mt.raw_set("__namecall", Value::Nil)?;
     } else {
         let namecall = unsafe {
-            lua.exec_raw::<Function>((parts.methods.clone(), meta_ptr, errtext.clone()), |l| {
-                ffi::lua_pushcclosurek(l, namecall_fn, std::ptr::null(), 3, None)
-            })?
+            lua.exec_raw::<Function>(
+                (parts.methods.clone(), meta_ptr, errtext.clone(), self_mt.clone()),
+                |l| ffi::lua_pushcclosurek(l, namecall_fn, std::ptr::null(), 4, None),
+            )?
         };
         mt.raw_set("__namecall", namecall)?;
     }
@@ -1788,6 +1811,12 @@ try(function() return OverlapParams.new() end)
 try(function() return RaycastParams.new() end)
 try(function() return CatalogSearchParams.new() end)
 try(function() return PathWaypoint.new(Vector3.new()) end)
+try(function() return Path2DControlPoint.new() end)
+try(function() return RotationCurveKey.new(0, CFrame.new()) end)
+try(function() return FloatCurveKey.new(0, 0) end)
+try(function() return ValueCurveKey.new(0, 0) end)
+try(function() return DockWidgetPluginGuiInfo.new() end)
+try(function() return SecurityCapabilities.new() end)
 try(function() return Content.fromUri("rbxassetid://1") end)
 return out
 "#;
@@ -1815,8 +1844,9 @@ const CONSTRUCTORS: &[&str] = &[
     "Vector3", "Vector2", "Vector3int16", "Vector2int16", "CFrame", "Color3", "BrickColor", "UDim", "UDim2",
     "Rect", "Ray", "Region3", "Region3int16", "NumberRange", "NumberSequence", "NumberSequenceKeypoint",
     "ColorSequence", "ColorSequenceKeypoint", "TweenInfo", "PhysicalProperties", "Faces", "Axes", "Font",
-    "DateTime", "Random", "OverlapParams", "RaycastParams", "CatalogSearchParams", "PathWaypoint", "Content",
-    "SharedTable",
+    "DateTime", "Random", "OverlapParams", "RaycastParams", "CatalogSearchParams", "PathWaypoint",
+    "Path2DControlPoint", "RotationCurveKey", "FloatCurveKey", "ValueCurveKey", "DockWidgetPluginGuiInfo",
+    "SecurityCapabilities", "Content", "SharedTable",
 ];
 
 /// Constructors that take anything for a number (Studio: `Vector3.new('a')`,

@@ -2,7 +2,7 @@
 /**
  * Web MCP Streamable HTTP <-> Browser Tab WebSocket Relay + Built-in OAuth 2.1 AS.
  *
- * Allows any MCP client (CLI, IDE, desktop, or browser-based OAuth 2.1 clients,
+ * Allows any MCP client (Cursor, ChatGPT Web,
  * MCP Inspector) to drive an open Rustudio Web browser tab
  * (desktop browser or iPhone Safari) over standard HTTPS Streamable HTTP.
  *
@@ -515,11 +515,15 @@ export function createMcpRelay(opts = {}) {
     });
   }
 
+  const logRelay = (msg) => console.log(`[mcp-relay ${new Date().toISOString()}] ${msg}`);
+  const sidShort = (sid) => String(sid || "").slice(0, 6);
+
   function dispatchToTab(session, rpcMsg, clientName) {
     return new Promise(async (resolve, reject) => {
       if (!session.ws) {
         const back = await waitForReconnect(session, RECONNECT_GRACE_MS);
         if (!back || !session.ws) {
+          logRelay(`dispatch offline sid=${sidShort(session.id)} client=${clientName} method=${rpcMsg?.method || ""}`);
           const hint =
             session.disconnectedAt !== null
               ? "The Rustudio Web browser tab is disconnected or backgrounded. If you are on iPhone Safari, switch back to the Rustudio tab and retry."
@@ -531,6 +535,7 @@ export function createMcpRelay(opts = {}) {
       const reqId = randomHex(12);
       const timer = setTimeout(() => {
         session.pendingCalls.delete(reqId);
+        logRelay(`dispatch timeout sid=${sidShort(session.id)} client=${clientName} method=${rpcMsg?.method || ""}`);
         reject(new Error("Rustudio Web tab did not respond in time (it may be backgrounded or frozen)."));
       }, CALL_TIMEOUT_MS);
       session.pendingCalls.set(reqId, { resolve, reject, timer });
@@ -543,6 +548,7 @@ export function createMcpRelay(opts = {}) {
       if (!sent) {
         clearTimeout(timer);
         session.pendingCalls.delete(reqId);
+        logRelay(`dispatch send-failed sid=${sidShort(session.id)} client=${clientName} method=${rpcMsg?.method || ""}`);
         reject(new Error("Could not deliver request to Rustudio Web tab (WebSocket closed)."));
       }
     });
@@ -682,6 +688,7 @@ export function createMcpRelay(opts = {}) {
             session: sid,
             mcp_url: `${origin}/__mcp/${sid}`,
           });
+          logRelay(`register sid=${sidShort(sid)} ip=${clientIp} active=${[...sessions.values()].filter((x) => x.ws).length}`);
           // Wake any calls waiting briefly for reconnect (e.g. iOS Safari tab resume)
           for (const w of s.reconnectWaiters.splice(0)) {
             w.resolve(true);
@@ -723,6 +730,7 @@ export function createMcpRelay(opts = {}) {
           const pa = pendingAuths.get(authId);
           if (pa && pa.sessionId === boundSession.id) {
             pa.decision = msg.approved ? "approved" : "denied";
+            logRelay(`oauth ${pa.decision} sid=${sidShort(boundSession.id)} client=${pa.clientName || pa.clientId || "?"}`);
           }
         } else if (type === "revoke_all") {
           revokeSessionTokens(boundSession.id);
@@ -736,8 +744,10 @@ export function createMcpRelay(opts = {}) {
       onClose() {
         releaseIp();
         if (boundSession && boundSession.ws === conn) {
+          const aborted = boundSession.pendingCalls.size;
           boundSession.ws = null;
           boundSession.disconnectedAt = Date.now();
+          logRelay(`close sid=${sidShort(boundSession.id)} abortedCalls=${aborted} active=${[...sessions.values()].filter((x) => x.ws).length}`);
           for (const [id, pending] of boundSession.pendingCalls) {
             clearTimeout(pending.timer);
             pending.reject(

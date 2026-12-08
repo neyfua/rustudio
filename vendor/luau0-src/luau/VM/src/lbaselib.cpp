@@ -164,11 +164,15 @@ static void publicenv(lua_State* L)
 // required, even from a helper another script defined: Moon Animator's
 // loader writes `getfenv(0).super`; measured in Studio,
 // checks/plugins/services/probes/SvcF_fenv.rbxmx). That is the env of the
-// outermost script frame above the innermost engine frame (require).
+// outermost script frame above the innermost engine frame (require), or—when
+// not inside an engine frame like require—the thread's recorded connector env
+// in registry "rs_thread_envs" (so library wrappers like Roact's
+// SingleEventManager preserve the connecting thread's getfenv(0)).
 static bool threadenv(lua_State* L)
 {
     global_State* g = L->global;
     LuaTable* found = NULL;
+    bool hit_engine = false;
     for (CallInfo* ci = L->ci; ci > L->base_ci; ci--)
     {
         if (!ttisfunction(ci->func))
@@ -179,11 +183,30 @@ static bool threadenv(lua_State* L)
         if (luaG_isengine(cl))
         {
             if (found)
+            {
+                hit_engine = true;
                 break;
+            }
             continue;
         }
         if (cl->env && g->mainthread && cl->env != g->mainthread->gt)
             found = cl->env;
+    }
+    if (!hit_engine)
+    {
+        lua_getfield(L, LUA_REGISTRYINDEX, "rs_thread_envs");
+        if (lua_istable(L, -1))
+        {
+            lua_pushthread(L);
+            lua_rawget(L, -2);
+            if (lua_istable(L, -1))
+            {
+                lua_remove(L, -2);
+                return true;
+            }
+            lua_pop(L, 1);
+        }
+        lua_pop(L, 1);
     }
     if (!found)
         return false;
@@ -191,6 +214,14 @@ static bool threadenv(lua_State* L)
     sethvalue(L, L->top, found);
     incr_top(L);
     return true;
+}
+
+// rustudio: read the running thread's Roblox-visible getfenv(0) without
+// clearing safeenv (used by RBXScriptSignal:Connect to inherit the
+// connecting thread's environment).
+int lua_rsthreadenv(lua_State* L)
+{
+    return threadenv(L) ? 1 : 0;
 }
 
 static int luaB_getfenv(lua_State* L)

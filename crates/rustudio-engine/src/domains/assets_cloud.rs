@@ -250,7 +250,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     }
     Ok(match key {
         "BaseUrl" => Some(Value::String(lua.create_string("https://www.roblox.com/")?)),
-        "RequestQueueSize" => Some(Value::Integer(
+        "RequestQueueSize" => Some(crate::lua_int(
             rustudio_core::assets::content_queue_size() as i64,
         )),
         _ => None,

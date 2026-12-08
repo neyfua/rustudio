@@ -53,6 +53,8 @@ pub struct Account {
     restored: bool,
     avatar: Option<rustudio_engine::avatar::AvatarLook>,
     avatar_requested: bool,
+    avatar_loading: bool,
+    avatar_fetched_at: Option<Instant>,
     /// The add-account form: the pasted `.ROBLOSECURITY` value (cleared as
     /// soon as it is handed to the sign-in job).
     pub adding: bool,
@@ -104,6 +106,8 @@ impl Account {
             restored: false,
             avatar: None,
             avatar_requested: false,
+            avatar_loading: false,
+            avatar_fetched_at: None,
             adding: false,
             cookie_input: String::new(),
             add_error: None,
@@ -139,6 +143,21 @@ impl Account {
         self.avatar.as_ref()
     }
 
+    /// Re-fetches the signed-in user's avatar in the background if the cached
+    /// copy is older than `max_age`, so changes made on Roblox.com are picked
+    /// up on Play without blocking startup or spamming the API on rapid restarts.
+    pub fn refresh_avatar_if_stale(&mut self, max_age: std::time::Duration) {
+        if !self.signed_in() || self.avatar_loading {
+            return;
+        }
+        let stale = self
+            .avatar_fetched_at
+            .is_none_or(|t| t.elapsed() >= max_age);
+        if stale {
+            self.load_avatar();
+        }
+    }
+
     /// The signed-in client, for asset downloads (None when signed out).
     pub fn shared_client(&self) -> Option<rustudio_core::assets::SharedClient> {
         self.signed_in().then(|| self.client.clone())
@@ -146,10 +165,11 @@ impl Account {
 
     /// Fetches the avatar in the background (once per sign-in unless asked again).
     pub fn load_avatar(&mut self) {
-        if !self.signed_in() {
+        if !self.signed_in() || self.avatar_loading {
             return;
         }
         self.avatar_requested = true;
+        self.avatar_loading = true;
         #[cfg(not(target_arch = "wasm32"))]
         self.spawn("Loading the avatar for Play", move |client, tx| {
             let txl = tx.clone();
@@ -307,6 +327,8 @@ impl Account {
                         self.user = Some(profile.id);
                         self.avatar = None;
                         self.avatar_requested = false;
+                        self.avatar_loading = false;
+                        self.avatar_fetched_at = None;
                     }
                     let cfg = self.config();
                     cfg.remember(&profile);
@@ -335,6 +357,8 @@ impl Account {
                     self.profile = None;
                     self.avatar = None;
                     self.avatar_requested = false;
+                    self.avatar_loading = false;
+                    self.avatar_fetched_at = None;
                 }
                 Msg::CachedName(name) => {
                     if matches!(self.state, SessionState::Checking(_)) {
@@ -352,12 +376,15 @@ impl Account {
                     ));
                     if self.user == Some(look.user_id) {
                         self.avatar = Some(*look);
+                        self.avatar_fetched_at = Some(Instant::now());
                     }
+                    self.avatar_loading = false;
                 }
                 Msg::Done => {
                     self.jobs = self.jobs.saturating_sub(1);
                     if self.jobs == 0 {
                         self.quick = None;
+                        self.avatar_loading = false;
                     }
                 }
             }

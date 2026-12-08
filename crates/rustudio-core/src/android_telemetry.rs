@@ -1,11 +1,12 @@
-//! Automatic early-release diagnostic & performance telemetry for Android.
+//! Automatic early-release diagnostic & performance telemetry for mobile
+//! (Android and iOS).
 //!
 //! Streams scrubbed device specs, GPU/renderer capabilities, 10-second
 //! frame-timing / hitch / memory heartbeats, warnings/errors, and previous
 //! crash reports to `https://web.rustudio.org/__debug_log` (or
 //! `RUSTUDIO_DEBUG_REPORT_URL`) on a single non-blocking background thread.
 //!
-//! Enabled by default on Android early releases; can be disabled via
+//! Enabled by default on Android and iOS early releases; can be disabled via
 //! `RUSTUDIO_NO_AUTO_TELEMETRY=1` or the setting `android_auto_telemetry=false`.
 
 use std::collections::{HashSet, VecDeque};
@@ -83,25 +84,73 @@ pub fn set_enabled(on: bool) {
 }
 
 pub fn session_id() -> &'static str {
-    STATE.get().map(|s| s.sid.as_str()).unwrap_or("and-init")
+    #[cfg(target_os = "ios")]
+    const FALLBACK: &str = "ios-init";
+    #[cfg(not(target_os = "ios"))]
+    const FALLBACK: &str = "and-init";
+    STATE.get().map(|s| s.sid.as_str()).unwrap_or(FALLBACK)
 }
 
-/// Initializes the Android auto-telemetry background sender and emits boot,
+#[cfg(target_os = "ios")]
+fn ios_uname() -> (String, String, String) {
+    // SAFETY: `libc::uname` writes NUL-terminated C strings into a zeroed `utsname`.
+    let mut u: libc::utsname = unsafe { std::mem::zeroed() };
+    if unsafe { libc::uname(&mut u) } != 0 {
+        return (String::new(), String::new(), String::new());
+    }
+    let to_str = |buf: &[libc::c_char]| -> String {
+        unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    (to_str(&u.machine), to_str(&u.sysname), to_str(&u.release))
+}
+
+#[cfg(target_os = "ios")]
+fn platform_device_model_tag() -> String {
+    ios_uname().0.replace(',', "_")
+}
+
+#[cfg(target_os = "android")]
+fn platform_device_model_tag() -> String {
+    crate::android_ffi::device_model_tag()
+}
+
+#[cfg(target_os = "ios")]
+fn platform_device_info() -> String {
+    let (machine, sysname, release) = ios_uname();
+    let (used_mb, avail_mb) = crate::ios_ffi::memory_stats_mb();
+    format!(
+        "machine={machine} sys={sysname} rel={release} footprint={used_mb}MiB avail={avail_mb}MiB"
+    )
+}
+
+#[cfg(target_os = "android")]
+fn platform_device_info() -> String {
+    crate::android_ffi::device_info()
+}
+
+/// Initializes the mobile auto-telemetry background sender and emits boot,
 /// hardware, and any previous unseen crash reports.
 pub fn init(version: &str, git_sha: Option<&str>) {
     if STATE.get().is_some() {
         return;
     }
-    let model = crate::android_ffi::device_model_tag();
+    #[cfg(target_os = "ios")]
+    const PREFIX: &str = "ios";
+    #[cfg(not(target_os = "ios"))]
+    const PREFIX: &str = "and";
+
+    let model = platform_device_model_tag();
     let short_model: String = model
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .take(12)
         .collect();
     let tag = if short_model.is_empty() {
-        "and".to_string()
+        PREFIX.to_string()
     } else {
-        format!("and-{short_model}")
+        format!("{PREFIX}-{short_model}")
     };
     let sid = core_log::generate_report_id(&tag);
     let url = resolve_url();
@@ -121,23 +170,28 @@ pub fn init(version: &str, git_sha: Option<&str>) {
     let _ = PERF.set(Mutex::new(PerfWindow::new()));
 
     let _ = std::thread::Builder::new()
-        .name("android-telemetry".into())
+        .name("mobile-telemetry".into())
         .spawn(worker_loop);
 
     let ver = match git_sha.filter(|s| !s.trim().is_empty()) {
         Some(sha) => format!("{version} ({sha})"),
         None => version.to_string(),
     };
-    push(
-        "boot",
-        &format!(
-            "platform={}/{} version={ver} sid={sid} test_loop={}",
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            crate::android_ffi::is_test_loop()
-        ),
+    #[cfg(target_os = "android")]
+    let boot_line = format!(
+        "platform={}/{} version={ver} sid={sid} test_loop={}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        crate::android_ffi::is_test_loop()
     );
-    let dev = crate::android_ffi::device_info();
+    #[cfg(target_os = "ios")]
+    let boot_line = format!(
+        "platform={}/{} version={ver} sid={sid}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    );
+    push("boot", &boot_line);
+    let dev = platform_device_info();
     if !dev.is_empty() {
         push("device", &dev);
     }
@@ -191,11 +245,17 @@ pub fn record_log(level: ::log::Level, target: &str, text: &str) {
                 | "rustudio::load"
                 | "rustudio::crash"
                 | "rustudio::android"
+                | "rustudio::ios"
+                | "rustudio::mcp"
+                | "rustudio::assistant"
                 | "rustudio::play"
+                | "rustudio::ime"
+                | "rustudio::input"
                 | "rustudio_core::load_trace"
         )
         || target.starts_with("rustudio_render")
-        || target.starts_with("rustudio_android");
+        || target.starts_with("rustudio_android")
+        || target.starts_with("rustudio_ios");
     if !keep {
         return;
     }
@@ -386,9 +446,14 @@ fn worker_loop() {
     let Some(t) = STATE.get() else {
         return;
     };
+    #[cfg(target_os = "ios")]
+    const USER_AGENT: &str = concat!("rustudio-ios/", env!("CARGO_PKG_VERSION"));
+    #[cfg(not(target_os = "ios"))]
+    const USER_AGENT: &str = concat!("rustudio-android/", env!("CARGO_PKG_VERSION"));
+
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(12)))
-        .user_agent(concat!("rustudio-android/", env!("CARGO_PKG_VERSION")))
+        .user_agent(USER_AGENT)
         .http_status_as_error(false)
         .build()
         .into();

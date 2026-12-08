@@ -5,8 +5,8 @@ use egui::{Align2, Color32, FontFamily, FontId, Pos2, Rect, RichText, Sense, Str
 use rbx_dom_weak::types::Ref;
 
 use super::{
-    Action, AssetEntry, AssetKind, AssetManager, Folder, FolderDialog, ImportStatus, OwnershipFilter, Scope, SortBy,
-    SortDir, ViewMode,
+    Action, AssetEntry, AssetKind, AssetManager, Folder, FolderDialog, ImportStatus, OwnershipFilter, PlaceDialog,
+    Scope, SortBy, SortDir, ViewMode,
 };
 use crate::toolbox::thumbs::Thumb;
 use crate::toolbox::ui::ToolboxDrag;
@@ -114,6 +114,7 @@ pub struct DrawCtx<'a> {
     pub project_name: &'a str,
     pub universe_id: Option<u64>,
     pub place_id: Option<u64>,
+    pub root_place_id: Option<u64>,
     pub instance_name: &'a dyn Fn(Ref) -> String,
 }
 
@@ -122,6 +123,7 @@ impl AssetManager {
         // The experience's places load whatever the scope (one request): the
         // sidebar's Places count read 0 until Places was opened.
         if let Some(u) = dctx.universe_id {
+            self.places.root_place_id = dctx.root_place_id;
             self.ensure_places(u, false);
         }
         // Ensure cloud data is requested for the active scope when signed in.
@@ -149,7 +151,11 @@ impl AssetManager {
         // Top toolbar (mezzanine).
         let toolbar_h = 34.0;
         let toolbar_rect = Rect::from_min_size(total_rect.min, Vec2::new(total_rect.width(), toolbar_h));
-        self.draw_toolbar(ui, toolbar_rect, dctx);
+        let narrow = total_rect.width() < 420.0;
+        let narrow_sidebar_id = ui.id().with("am_narrow_sidebar_open");
+        let mut narrow_sidebar_open = narrow
+            && ui.ctx().data(|d| d.get_temp::<bool>(narrow_sidebar_id).unwrap_or(false));
+        self.draw_toolbar(ui, toolbar_rect, dctx, narrow, &mut narrow_sidebar_open);
 
         let mut content_top = toolbar_rect.bottom();
 
@@ -171,7 +177,7 @@ impl AssetManager {
         let body_rect = Rect::from_min_max(Pos2::new(total_rect.min.x, content_top), Pos2::new(total_rect.max.x, status_rect.min.y));
 
         // Adaptive sidebar & details drawer layout.
-        let show_sidebar = self.persist.sidebar_open && body_rect.width() >= 420.0;
+        let show_sidebar = self.persist.sidebar_open && !narrow;
         let sidebar_w = if show_sidebar {
             self.persist.sidebar_width.clamp(140.0, (body_rect.width() * 0.42).max(140.0))
         } else {
@@ -215,19 +221,51 @@ impl AssetManager {
             self.draw_details(ui, det_rect, &visible, dctx);
         }
 
+        // Slide-over sidebar overlay in narrow layouts (e.g. mobile 360px drawer).
+        if narrow && narrow_sidebar_open && body_rect.height() > 20.0 {
+            let overlay_w = (body_rect.width() * 0.72).clamp(180.0, 260.0).min(body_rect.width());
+            let side_rect = Rect::from_min_size(body_rect.min, Vec2::new(overlay_w, body_rect.height()));
+            let scrim_rect = Rect::from_min_max(Pos2::new(side_rect.max.x, body_rect.min.y), body_rect.max);
+            if scrim_rect.width() > 1.0 {
+                ui.painter().rect_filled(scrim_rect, 0.0, Color32::from_black_alpha(120));
+                if ui.interact(scrim_rect, ui.id().with("am_narrow_scrim"), Sense::click()).clicked() {
+                    narrow_sidebar_open = false;
+                }
+            }
+            let scope_before = self.persist.scope.clone();
+            ui.painter().rect_filled(side_rect, 0.0, theme::panel_dark());
+            self.draw_sidebar(ui, side_rect, dctx);
+            ui.painter().line_segment(
+                [Pos2::new(side_rect.max.x, body_rect.min.y), Pos2::new(side_rect.max.x, body_rect.max.y)],
+                Stroke::new(1.0, theme::divider()),
+            );
+            if self.persist.scope != scope_before {
+                narrow_sidebar_open = false;
+            }
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(narrow_sidebar_id, narrow_sidebar_open));
+
         self.draw_status_bar(ui, status_rect, visible.len());
 
         // Allocate the whole rect so parent scroll/dock stays clean.
         ui.allocate_rect(total_rect, Sense::hover());
 
-        // Modals (Folder Create/Rename & Bulk Import).
+        // Modals (Folder Create/Rename, Place Create/Rename & Bulk Import).
         self.draw_folder_dialog(ui.ctx());
+        self.draw_place_dialog(ui.ctx());
         self.draw_import_modal(ui.ctx(), dctx.universe_id);
     }
 
     // ------------------------------------------------------------------ toolbar
 
-    fn draw_toolbar(&mut self, ui: &mut egui::Ui, rect: Rect, dctx: &DrawCtx<'_>) {
+    fn draw_toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        dctx: &DrawCtx<'_>,
+        narrow: bool,
+        narrow_sidebar_open: &mut bool,
+    ) {
         ui.painter().rect_filled(rect, 0.0, theme::panel_dark());
         ui.painter().line_segment(
             [Pos2::new(rect.min.x, rect.max.y), Pos2::new(rect.max.x, rect.max.y)],
@@ -239,10 +277,15 @@ impl AssetManager {
         child.spacing_mut().item_spacing.x = 4.0;
 
         // Sidebar toggle.
-        let side_icon = if self.persist.sidebar_open { "layout-sidebar-left-collapse" } else { "layout-sidebar-left-expand" };
+        let side_open = if narrow { *narrow_sidebar_open } else { self.persist.sidebar_open };
+        let side_icon = if side_open { "layout-sidebar-left-collapse" } else { "layout-sidebar-left-expand" };
         if icon_btn(&mut child, side_icon, 24.0, false, true, "Toggle Sidebar").clicked() {
-            self.persist.sidebar_open = !self.persist.sidebar_open;
-            self.mark_dirty();
+            if narrow {
+                *narrow_sidebar_open = !*narrow_sidebar_open;
+            } else {
+                self.persist.sidebar_open = !self.persist.sidebar_open;
+                self.mark_dirty();
+            }
         }
 
         // Back / Forward.
@@ -254,10 +297,11 @@ impl AssetManager {
         }
 
         // Breadcrumbs get what the right-hand controls leave (six 24 px
-        // buttons, Import, the search box at its narrowest), clipped there,
-        // and none when that's too little to read.
+        // buttons, Import/New Place, the search box at its narrowest), clipped
+        // there, and none when that's too little to read.
+        let in_places = matches!(self.persist.scope, Scope::Places);
         let compact = child.available_width() < 520.0;
-        let import_w = if compact { 26.0 } else { 72.0 };
+        let import_w = if compact { 26.0 } else if in_places { 92.0 } else { 72.0 };
         let right_w = 6.0 * 24.0 + import_w + 8.0 * 4.0 + SEARCH_MIN_W;
         let room = child.available_width() - right_w - 6.0;
         if room >= 48.0 {
@@ -399,29 +443,73 @@ impl AssetManager {
                 }
             }
 
-            // Import button (Studio primary accent pill).
-            let import_size = Vec2::new(import_w, 24.0);
-            let (imp_r, imp_resp) = ui.allocate_exact_size(import_size, Sense::click());
-            let imp_bg = if imp_resp.hovered() {
-                Color32::from_rgb(70, 114, 255)
-            } else {
-                theme::accent()
-            };
-            ui.painter().rect_filled(imp_r, 4.0, imp_bg);
-            if compact {
-                icon(ui.painter(), Rect::from_center_size(imp_r.center(), Vec2::splat(14.0)), "upload", theme::text_on(imp_bg));
-            } else {
-                icon(ui.painter(), Rect::from_min_size(imp_r.min + Vec2::new(7.0, 5.0), Vec2::splat(14.0)), "upload", theme::text_on(imp_bg));
-                ui.painter().text(
-                    Pos2::new(imp_r.min.x + 25.0, imp_r.center().y),
-                    Align2::LEFT_CENTER,
-                    "Import",
-                    medium(12.0),
-                    theme::text_on(imp_bg),
+            // Primary action pill: "New Place" in Places scope, "Import" elsewhere.
+            if in_places {
+                let can_add = dctx.universe_id.is_some() && self.signed_in;
+                let btn_size = Vec2::new(import_w, 24.0);
+                let (btn_r, btn_resp) = ui.allocate_exact_size(
+                    btn_size,
+                    if can_add { Sense::click() } else { Sense::hover() },
                 );
-            }
-            if imp_resp.on_hover_text("Bulk import images, audio, models, or meshes").clicked() {
-                self.actions.push(Action::OpenImportDialog);
+                let btn_bg = if !can_add {
+                    theme::panel_alt()
+                } else if btn_resp.hovered() {
+                    Color32::from_rgb(70, 114, 255)
+                } else {
+                    theme::accent()
+                };
+                let btn_fg = if can_add {
+                    theme::text_on(btn_bg)
+                } else {
+                    theme::text_dim()
+                };
+                ui.painter().rect_filled(btn_r, 4.0, btn_bg);
+                if compact {
+                    icon(ui.painter(), Rect::from_center_size(btn_r.center(), Vec2::splat(14.0)), "plus", btn_fg);
+                } else {
+                    icon(ui.painter(), Rect::from_min_size(btn_r.min + Vec2::new(7.0, 5.0), Vec2::splat(14.0)), "plus", btn_fg);
+                    ui.painter().text(
+                        Pos2::new(btn_r.min.x + 25.0, btn_r.center().y),
+                        Align2::LEFT_CENTER,
+                        "New Place",
+                        medium(12.0),
+                        btn_fg,
+                    );
+                }
+                let tip = if can_add {
+                    "Add a new sub-place to this experience"
+                } else {
+                    "Save this place to Roblox and sign in to add a sub-place"
+                };
+                if btn_resp.on_hover_text(tip).clicked() {
+                    if let Some(u) = dctx.universe_id {
+                        self.open_create_place_dialog(u);
+                    }
+                }
+            } else {
+                let import_size = Vec2::new(import_w, 24.0);
+                let (imp_r, imp_resp) = ui.allocate_exact_size(import_size, Sense::click());
+                let imp_bg = if imp_resp.hovered() {
+                    Color32::from_rgb(70, 114, 255)
+                } else {
+                    theme::accent()
+                };
+                ui.painter().rect_filled(imp_r, 4.0, imp_bg);
+                if compact {
+                    icon(ui.painter(), Rect::from_center_size(imp_r.center(), Vec2::splat(14.0)), "upload", theme::text_on(imp_bg));
+                } else {
+                    icon(ui.painter(), Rect::from_min_size(imp_r.min + Vec2::new(7.0, 5.0), Vec2::splat(14.0)), "upload", theme::text_on(imp_bg));
+                    ui.painter().text(
+                        Pos2::new(imp_r.min.x + 25.0, imp_r.center().y),
+                        Align2::LEFT_CENTER,
+                        "Import",
+                        medium(12.0),
+                        theme::text_on(imp_bg),
+                    );
+                }
+                if imp_resp.on_hover_text("Bulk import images, audio, models, or meshes").clicked() {
+                    self.actions.push(Action::OpenImportDialog);
+                }
             }
 
             // Search box (takes remaining width up to 240px).
@@ -562,8 +650,28 @@ impl AssetManager {
             // --- PROJECT ---
             if sidebar_section(ui, dctx.project_name, &mut self.project_expanded) {
                 let places_count = if dctx.universe_id.is_some() { Some(self.places.places.len()) } else { None };
-                if sidebar_item(ui, "map-pin", "Places", matches!(self.persist.scope, Scope::Places), places_count, 10.0).clicked() {
+                let places_resp = sidebar_item(
+                    ui,
+                    "map-pin",
+                    "Places",
+                    matches!(self.persist.scope, Scope::Places),
+                    places_count,
+                    10.0,
+                );
+                if places_resp.clicked() {
                     self.navigate(Scope::Places);
+                }
+                if let Some(u) = dctx.universe_id {
+                    places_resp.context_menu(|ui| {
+                        if self.signed_in && ui.button("Add New Place...").clicked() {
+                            self.open_create_place_dialog(u);
+                            ui.close();
+                        }
+                        if ui.button("Refresh").clicked() {
+                            self.ensure_places(u, true);
+                            ui.close();
+                        }
+                    });
                 }
                 if sidebar_item(
                     ui,
@@ -786,7 +894,13 @@ impl AssetManager {
                     return;
                 }
                 if let Some(err) = self.places.error.clone() {
-                    draw_error_state(&mut child, &err, || {});
+                    let mut retry = false;
+                    draw_error_state(&mut child, &err, || retry = true);
+                    if retry {
+                        if let Some(u) = dctx.universe_id {
+                            self.ensure_places(u, true);
+                        }
+                    }
                     return;
                 }
             }
@@ -861,6 +975,36 @@ impl AssetManager {
         };
 
         if visible.is_empty() && subfolders.is_empty() {
+            if matches!(self.persist.scope, Scope::Places) && self.query.trim().is_empty() {
+                if let Some(u) = dctx.universe_id {
+                    let mut add_clicked = false;
+                    child.vertical_centered(|ui| {
+                        let avail_h = ui.available_height();
+                        ui.add_space((avail_h * 0.25).max(16.0));
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                        icon(ui.painter(), ir, "map-pin", theme::text_dim());
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("No Places Found").font(bold(13.5)));
+                        ui.add_space(3.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Add a new sub-place to this experience to manage multiple places.")
+                                    .size(12.0)
+                                    .color(theme::text_dim()),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(10.0);
+                        if primary_btn(ui, "Add New Place").clicked() {
+                            add_clicked = true;
+                        }
+                    });
+                    if add_clicked {
+                        self.open_create_place_dialog(u);
+                    }
+                    return;
+                }
+            }
             draw_empty_state(
                 &mut child,
                 "search",
@@ -872,13 +1016,26 @@ impl AssetManager {
             return;
         }
 
-        // Background context menu (New Folder / Import / Refresh).
+        // Background context menu (Add New Place / New Folder / Import / Refresh).
         let bg_resp = child.interact(rect, child.id().with("am_bg_ctx"), Sense::click());
         if bg_resp.clicked() {
             self.selected.clear();
             self.anchor = None;
         }
         bg_resp.context_menu(|ui| {
+            if matches!(self.persist.scope, Scope::Places) {
+                if let Some(u) = dctx.universe_id {
+                    if self.signed_in && ui.button("Add New Place...").clicked() {
+                        self.open_create_place_dialog(u);
+                        ui.close();
+                    }
+                }
+                if ui.button("Refresh").clicked() {
+                    self.refresh_current(dctx.universe_id);
+                    ui.close();
+                }
+                return;
+            }
             if let Some(root) = self.persist.scope.folder_root() {
                 if ui.button("New Folder...").clicked() {
                     self.folder_dialog = Some(FolderDialog::Create {
@@ -900,14 +1057,14 @@ impl AssetManager {
         });
 
         match self.persist.view {
-            ViewMode::Grid => self.draw_grid(&mut child, &subfolders, visible),
-            ViewMode::List => self.draw_list(&mut child, &subfolders, visible),
+            ViewMode::Grid => self.draw_grid(&mut child, &subfolders, visible, dctx.universe_id),
+            ViewMode::List => self.draw_list(&mut child, &subfolders, visible, dctx.universe_id),
         }
     }
 
     // ------------------------------------------------------------------ grid view
 
-    fn draw_grid(&mut self, ui: &mut egui::Ui, subfolders: &[Folder], visible: &[AssetEntry]) {
+    fn draw_grid(&mut self, ui: &mut egui::Ui, subfolders: &[Folder], visible: &[AssetEntry], universe_id: Option<u64>) {
         let pad = 8.0;
         let gap = 8.0;
         let tile_w = self.persist.tile_size.clamp(72.0, 180.0);
@@ -960,7 +1117,7 @@ impl AssetManager {
                         let Some(item) = items.get(idx) else { break };
                         match item {
                             GridItem::Folder(f) => self.draw_folder_card(ui, f, Vec2::new(actual_w, tile_h)),
-                            GridItem::Asset(a) => self.draw_asset_card(ui, a, visible, Vec2::new(actual_w, tile_h)),
+                            GridItem::Asset(a) => self.draw_asset_card(ui, a, visible, Vec2::new(actual_w, tile_h), universe_id),
                         }
                     }
                 });
@@ -1036,7 +1193,7 @@ impl AssetManager {
         });
     }
 
-    fn draw_asset_card(&mut self, ui: &mut egui::Ui, entry: &AssetEntry, visible: &[AssetEntry], size: Vec2) {
+    fn draw_asset_card(&mut self, ui: &mut egui::Ui, entry: &AssetEntry, visible: &[AssetEntry], size: Vec2, universe_id: Option<u64>) {
         let selected = self.selected.contains(&entry.id);
         let mobile = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
         let (r, resp) = ui.allocate_exact_size(
@@ -1157,12 +1314,12 @@ impl AssetManager {
             }
         }
 
-        self.attach_asset_context_menu(&resp, entry);
+        self.attach_asset_context_menu(&resp, entry, universe_id);
     }
 
     // ------------------------------------------------------------------ list view
 
-    fn draw_list(&mut self, ui: &mut egui::Ui, subfolders: &[Folder], visible: &[AssetEntry]) {
+    fn draw_list(&mut self, ui: &mut egui::Ui, subfolders: &[Folder], visible: &[AssetEntry], universe_id: Option<u64>) {
         // Sticky column header.
         let hdr_h = 26.0;
         let (hdr_r, hdr_resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), hdr_h), Sense::click());
@@ -1349,7 +1506,7 @@ impl AssetManager {
                 if resp.drag_started() && entry.kind != AssetKind::Place {
                     egui::DragAndDrop::set_payload(ui.ctx(), ToolboxDrag(entry.id));
                 }
-                self.attach_asset_context_menu(&resp, entry);
+                self.attach_asset_context_menu(&resp, entry, universe_id);
                 row_idx += 1;
             }
             ui.add_space((n - last) as f32 * row_h);
@@ -1449,11 +1606,21 @@ impl AssetManager {
                     if primary_btn(ui, "Open Place").clicked() {
                         self.actions.push(Action::OpenPlace(entry.id));
                     }
-                } else if primary_btn(ui, "Insert").clicked() {
-                    self.actions.push(Action::Insert { entry: entry.clone(), into_selection: false });
-                }
-                if ui.button("Copy ID").clicked() {
-                    self.actions.push(Action::CopyText(format!("rbxassetid://{}", entry.id), format!("Copied rbxassetid://{}", entry.id)));
+                    if let Some(u) = dctx.universe_id {
+                        if self.signed_in && ui.button("Rename").clicked() {
+                            self.open_rename_place_dialog(u, entry.id, entry.name.clone());
+                        }
+                    }
+                    if ui.button("Copy ID").clicked() {
+                        self.actions.push(Action::CopyText(entry.id.to_string(), format!("Copied Place ID {}", entry.id)));
+                    }
+                } else {
+                    if primary_btn(ui, "Insert").clicked() {
+                        self.actions.push(Action::Insert { entry: entry.clone(), into_selection: false });
+                    }
+                    if ui.button("Copy ID").clicked() {
+                        self.actions.push(Action::CopyText(format!("rbxassetid://{}", entry.id), format!("Copied rbxassetid://{}", entry.id)));
+                    }
                 }
             });
 
@@ -1582,7 +1749,7 @@ impl AssetManager {
         }
     }
 
-    fn attach_asset_context_menu(&mut self, resp: &egui::Response, entry: &AssetEntry) {
+    fn attach_asset_context_menu(&mut self, resp: &egui::Response, entry: &AssetEntry, universe_id: Option<u64>) {
         let entry = entry.clone();
         resp.context_menu(|ui| {
             if entry.kind == AssetKind::Place {
@@ -1590,9 +1757,24 @@ impl AssetManager {
                     self.actions.push(Action::OpenPlace(entry.id));
                     ui.close();
                 }
+                if let Some(u) = universe_id {
+                    if self.signed_in && ui.button("Rename...").clicked() {
+                        self.open_rename_place_dialog(u, entry.id, entry.name.clone());
+                        ui.close();
+                    }
+                }
                 if ui.button("Copy Place ID").clicked() {
                     self.actions.push(Action::CopyText(entry.id.to_string(), format!("Copied Place ID {}", entry.id)));
                     ui.close();
+                }
+                if let Some(u) = universe_id {
+                    if self.signed_in {
+                        ui.separator();
+                        if ui.button("Add New Place...").clicked() {
+                            self.open_create_place_dialog(u);
+                            ui.close();
+                        }
+                    }
                 }
                 ui.separator();
                 if ui.button("Open on Roblox").clicked() {
@@ -1713,6 +1895,122 @@ impl AssetManager {
             }
         } else if open {
             self.folder_dialog = Some(dlg);
+        }
+    }
+
+    fn draw_place_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.place_dialog.take() else { return };
+        let (title, submit_label, busy_label) = match &dlg {
+            PlaceDialog::Create { .. } => ("Add New Place", "Create", "Creating place on Roblox..."),
+            PlaceDialog::Rename { .. } => ("Rename Place", "Save", "Renaming place..."),
+        };
+        let mut open = true;
+        let mut commit = false;
+        let mut cancelled = false;
+        let is_submitting = match &dlg {
+            PlaceDialog::Create { submitting, .. } | PlaceDialog::Rename { submitting, .. } => *submitting,
+        };
+        let mut win = egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO);
+        if !is_submitting {
+            win = win.open(&mut open);
+        }
+        win.show(ctx, |ui| {
+            ui.set_min_width(290.0);
+            let (name, submitting, focus_requested) = match &mut dlg {
+                PlaceDialog::Create { name, submitting, focus_requested, .. }
+                | PlaceDialog::Rename { name, submitting, focus_requested, .. } => {
+                    (name, submitting, focus_requested)
+                }
+            };
+            ui.label("Place name:");
+            let mut te = egui::TextEdit::singleline(name)
+                .desired_width(280.0)
+                .hint_text("e.g. Lobby, Dungeon, Arena");
+            if *submitting {
+                te = te.interactive(false);
+            }
+            let resp = ui.add(te);
+            if !*focus_requested {
+                *focus_requested = true;
+                resp.request_focus();
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), resp.id) {
+                    let len = name.chars().count();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(len),
+                    )));
+                    state.store(ui.ctx(), resp.id);
+                }
+            }
+            let can_submit = !*submitting && !name.trim().is_empty();
+            if can_submit && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                commit = true;
+            }
+            if !*submitting && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cancelled = true;
+            }
+            if let PlaceDialog::Create { open_after, submitting, .. } = &mut dlg {
+                ui.add_space(6.0);
+                ui.add_enabled(!*submitting, egui::Checkbox::new(open_after, "Open new place after creating"));
+            }
+            let (submitting, error) = match &dlg {
+                PlaceDialog::Create { submitting, error, .. }
+                | PlaceDialog::Rename { submitting, error, .. } => (*submitting, error.as_deref()),
+            };
+            if let Some(err) = error {
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new(err).size(11.5).color(theme::error())).wrap());
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if submitting {
+                    ui.spinner();
+                    ui.label(RichText::new(busy_label).size(11.5).color(theme::text_dim()));
+                } else {
+                    ui.add_enabled_ui(can_submit, |ui| {
+                        if primary_btn(ui, submit_label).clicked() {
+                            commit = true;
+                        }
+                    });
+                    if ui.button("Cancel").clicked() {
+                        cancelled = true;
+                    }
+                }
+            });
+        });
+
+        if cancelled && !is_submitting {
+            open = false;
+        }
+        if commit && !is_submitting {
+            match &mut dlg {
+                PlaceDialog::Create { universe_id, name, open_after, submitting, error, .. } => {
+                    *submitting = true;
+                    *error = None;
+                    let u = *universe_id;
+                    let n = name.clone();
+                    let open_now = *open_after;
+                    self.place_dialog = Some(dlg);
+                    self.submit_create_place(u, n, open_now);
+                    return;
+                }
+                PlaceDialog::Rename { universe_id, place_id, name, submitting, error, .. } => {
+                    *submitting = true;
+                    *error = None;
+                    let u = *universe_id;
+                    let p = *place_id;
+                    let n = name.clone();
+                    self.place_dialog = Some(dlg);
+                    self.submit_rename_place(u, p, n);
+                    return;
+                }
+            }
+        }
+        if open {
+            self.place_dialog = Some(dlg);
         }
     }
 

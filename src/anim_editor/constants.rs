@@ -73,8 +73,9 @@ pub const LENGTH_PADDING: f32 = 1.0;
 pub const ZOOM_INCREMENT: f32 = 0.04;
 pub const CANVAS_ZOOM_INCREMENT: f32 = 0.1;
 
-/// Pixel threshold for snapping the scrubber to the nearest keyframe.
-pub const SNAP_TO_KEYFRAME_THRESHOLD: f32 = 30.0;
+/// Pixel threshold for snapping the scrubber/drag to the nearest keyframe.
+/// Kept tight so closely-spaced keyframes never swallow adjacent frames.
+pub const SNAP_TO_KEYFRAME_THRESHOLD: f32 = 8.0;
 pub const KEYFRAME_SNAP_THRESHOLD_PX: f32 = SNAP_TO_KEYFRAME_THRESHOLD;
 
 /// Double-click detection window in seconds (`DoubleClickDetector`).

@@ -114,6 +114,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             num(if e.snap_rotate { e.rotate_inc as f64 } else { 0.0 })
         }
         ("StudioService", "StudioLocaleId") => lstr(lua, "en_US")?,
+        ("StudioService", "Secrets") => lstr(lua, &rustudio_core::experience_security::load_local_secrets_json())?,
         ("StudioService", "UseLocalSpace") => written_or(lua, r, key, Value::Boolean(e.local_space))?,
         ("StudioService", "HoverInstance") => written_or(lua, r, key, Value::Nil)?,
         ("StudioService", "AlignDraggedObjects") => written_or(lua, r, key, Value::Boolean(e.align_dragged))?,
@@ -202,6 +203,21 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         }
         ("StudioService", "StudioLocaleId") if !matches!(value, Value::String(_) | Value::Integer(_) | Value::Number(_)) => {
             return Err(type_err(key, "string", value));
+        }
+        ("StudioService", "Secrets") => {
+            let Value::String(s) = value else {
+                return Err(type_err(key, "string", value));
+            };
+            let raw = s.to_str()?.to_string();
+            let prev = rustudio_core::experience_security::load_local_secrets_json();
+            rustudio_core::experience_security::save_local_secrets_json(&raw)
+                .map_err(rt_err)?;
+            if prev != raw {
+                let mut w = world(lua)?;
+                w.fire(r, "Changed", vec![Value::String(lua.create_string(key)?)]);
+                w.fire(r, "Changed:Secrets", vec![]);
+            }
+            return Ok(true);
         }
         // A bool setting takes any value as its truthiness (Studio).
         ("StudioService", "UseLocalSpace") if !matches!(value, Value::Boolean(_)) => {

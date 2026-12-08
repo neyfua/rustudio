@@ -175,19 +175,24 @@ pub fn scratch_universe() -> u64 {
 
 
 /// Whether this Play keeps DataStores, MemoryStores and Messaging in memory.
-/// A published place other than the scratch experience does, unless the
-/// user opts in (RUSTUDIO_LIVE_DATA=1 or Studio Settings > rustudio > Use
-/// live DataStores, crates/rustudio-core/src/rustudio_settings.rs; latched at Play start). RUSTUDIO_LOCAL_DATASTORE=1
-/// (a test aid) keeps everything in memory regardless: a Play of a live game must never
-/// read-modify-write real players' saves (the local player's own save
-/// included) or publish to its live servers.
+/// A published place other than the scratch experience does, unless either:
+/// - Studio Settings > rustudio > Use live DataStores (`RUSTUDIO_LIVE_DATA=1`), OR
+/// - Experience Settings > Security > Enable Studio Access to API Services is on.
+/// If Experience Settings explicitly disabled `studio_access_to_apis_allowed`
+/// for this universe, live cloud calls stay disabled even if `live_data()` is on.
+/// `RUSTUDIO_LOCAL_DATASTORE=1` (a test aid) always keeps everything in memory.
 pub fn local_mode_for(universe: u64) -> bool {
     if std::env::var("RUSTUDIO_LOCAL_DATASTORE").as_deref() == Ok("1") {
+        return true;
+    }
+    let api_allowed = rustudio_core::experience_security::studio_access_to_apis_allowed_for(universe);
+    if api_allowed == Some(false) {
         return true;
     }
     universe != 0
         && universe != scratch_universe()
         && !rustudio_core::rustudio_settings::live_data()
+        && api_allowed != Some(true)
 }
 
 pub fn install(lua: &Lua) -> mlua::Result<()> {
@@ -381,5 +386,31 @@ shared.__msg_local_got = got
             .eval::<Value>()
             .unwrap_err();
         assert!(e.to_string().contains("backend is not implemented"));
+    }
+
+    #[test]
+    fn studio_access_to_apis_controls_local_mode() {
+        use rustudio_core::experience_security::{self, ExperienceSecurity};
+        let uid = 987_654_321u64;
+        experience_security::clear_security();
+        assert!(local_mode_for(uid));
+        experience_security::set_security(ExperienceSecurity {
+            universe_id: uid,
+            studio_access_to_apis_allowed: true,
+            allow_third_party_sales: false,
+            allow_third_party_teleports: false,
+            allow_mesh_texture_apis: false,
+        });
+        assert!(!local_mode_for(uid));
+        assert!(local_mode_for(uid + 1));
+        experience_security::set_security(ExperienceSecurity {
+            universe_id: uid,
+            studio_access_to_apis_allowed: false,
+            allow_third_party_sales: false,
+            allow_third_party_teleports: false,
+            allow_mesh_texture_apis: false,
+        });
+        assert!(local_mode_for(uid));
+        experience_security::clear_security();
     }
 }

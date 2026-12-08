@@ -5,7 +5,7 @@ resolver = "2"
 [workspace.package]
 edition = "2021"
 license = "GPL-3.0-only"
-version = "0.10.0"
+version = "0.10.2"
 
 [package]
 name = "rustudio"
@@ -197,6 +197,13 @@ rbx_dom_weak = { path = "vendor/rbx_dom_weak" }
 # what the narrow phase costs inside rapier's own pipeline
 # (checks/humanoid-physics/solver/HARNESS.md "The switch").
 rapier3d = { path = "vendor/rapier3d" }
+# winit 0.30.13 patched (src/platform_impl/android/mod.rs, keycodes.rs, marked
+# rustudio): emit WindowEvent::MouseWheel / CursorMoved / MouseInput for
+# Android USB/Bluetooth mice and trackpads, emit WindowEvent::ModifiersChanged
+# from KeyEvent/MotionEvent meta_state, and map Ctrl+<key> control characters
+# back to logical letter keys so hardware-keyboard shortcuts (Ctrl+D/Z/C/V)
+# work on Android.
+winit = { path = "vendor/winit" }
 
 # Fast rebuilds for test runs by agents and for local iteration: release
 # optimisation, but compiled in many small units that are reused between

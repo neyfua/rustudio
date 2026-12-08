@@ -106,6 +106,7 @@ impl Editor {
                     "parents" => self.game.doc.selection.iter().any(|r| self.game.doc.dom.get_by_ref(*r).is_some_and(|i| i.parent().is_some())),
                     "children" => self.game.doc.selection.iter().any(|r| self.game.doc.dom.get_by_ref(*r).is_some_and(|i| !i.children().is_empty())),
                     "focus" => self.selection_bounds().is_some(),
+                    "comment" => !self.game.doc.selection.is_empty(),
                     _ => self.action_state(command).0,
                 };
                 // Checkable items (Align Dragged Objects) show their tick.
@@ -136,6 +137,7 @@ impl Editor {
             item(ui,"Select Parent(s)","","parents");
             item(ui,"Select Children","","children");
             item(ui,"Zoom to","F","focus");
+            item(ui,"Add Comment…","","comment");
             item(ui,"Show Orientation Indicator","","orientation_indicator");
             item(ui,"Align Dragged Objects","","align_dragged");
             ui.separator();
@@ -174,6 +176,11 @@ impl Editor {
                     self.select(refs);
                 }
                 "focus" => self.focus_selection(),
+                "comment" => {
+                    if let Some(&r) = self.game.doc.selection.first() {
+                        self.part_comments.open_composer(r);
+                    }
+                }
                 _ => self.ui_action(&ctx, action),
             }
         }

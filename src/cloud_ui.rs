@@ -360,6 +360,18 @@ pub struct CloudUi {
     play_when_loaded: Option<rustudio_engine::runtime::RunMode>,
     /// The live session that ended while its document stays open.
     ended_live: Option<live_status::EndedLive>,
+    /// Automatic reconnect state after a transient Team Create disconnect
+    /// (e.g. iOS/Android background suspend or network drop) while the local
+    /// document has no unpushed edits.
+    live_reconnect: Option<LiveReconnect>,
+    /// True when the user clicked `Reconnect` manually so `Ready` preserves
+    /// the camera and shows the green "Team Create reconnected" banner.
+    live_reconnect_manual: bool,
+    /// `(document_id, when)` of the last successful reconnect, driving the
+    /// temporary green "Team Create reconnected" banner.
+    live_reconnected_at: Option<(u64, std::time::Instant)>,
+    /// User dismissed the red disconnect banner for the current `ended_live`.
+    live_banner_dismissed: bool,
     /// Team Create account-risk confirmation pending before joining a live session.
     tc_confirm: Option<CloudOrigin>,
     /// User acknowledged the unofficial Team Create protocol warning this session
@@ -367,6 +379,47 @@ pub struct CloudUi {
     tc_risk_accepted: bool,
     /// Checkbox state inside the Team Create warning modal.
     tc_dont_show_again: bool,
+}
+
+const MAX_AUTO_RECONNECT_ATTEMPTS: u8 = 3;
+/// On iOS/Android, backgrounding longer than this puts the QUIC connection
+/// near/past its 30 s idle timeout; proactively reconnect on resume so edits
+/// aren't written into a dead socket for 10–30 s before timeout fires.
+const RESUME_RECONNECT_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(20);
+
+pub(super) struct LiveReconnect {
+    pub(super) universe: u64,
+    pub(super) place: u64,
+    pub(super) origin: Option<CloudOrigin>,
+    pub(super) doc_id: u64,
+    pub(super) disconnect_revision: u64,
+    pub(super) attempt: u8,
+    pub(super) next_at: std::time::Instant,
+    pub(super) in_flight: bool,
+}
+
+fn auto_reconnect_backoff(attempt: u8) -> std::time::Duration {
+    let ms = match attempt {
+        0 => 1_200,
+        1 => 3_000,
+        _ => 6_000,
+    };
+    std::time::Duration::from_millis(ms)
+}
+
+fn disconnect_code(error: &str) -> Option<u64> {
+    error
+        .rsplit("error ")
+        .next()
+        .and_then(|n| n.trim().parse::<u64>().ok())
+        .filter(|c| c >> 40 == 1)
+        .map(|c| c & 0xffff)
+}
+
+/// Fatal protocol / session-displacement disconnect codes where automatic
+/// reconnect would loop or kick another active Studio session.
+fn disconnect_allows_auto_reconnect(error: &str) -> bool {
+    !matches!(disconnect_code(error), Some(0x101 | 0x102 | 0x103 | 0x104 | 0x114))
 }
 
 // The MCP server's view of the live session (src/mcp).
@@ -408,8 +461,9 @@ fn persist_tc_warning_accepted() {
 /// code (QUIC application error `0x100_0000_0000 | code`; the texts are
 /// Studio's own, checks/tc/disconnect_codes.txt).
 fn disconnect_reason(error: &str) -> String {
-    let code = error.rsplit("error ").next().and_then(|n| n.trim().parse::<u64>().ok()).filter(|c| c >> 40 == 1).map(|c| c & 0xffff);
+    let code = disconnect_code(error);
     let text = match code {
+        Some(0x101) => "handshake hash rejected by Roblox (DisconnectBadhash — a newer Studio protocol build may be required)",
         Some(0x102) => "unsupported version",
         Some(0x103) => "protocol mismatch",
         Some(0x104) => "the server could not read an edit rustudio sent (Error while receiving data)",
@@ -425,9 +479,15 @@ fn disconnect_reason(error: &str) -> String {
 #[cfg(test)]
 #[test]
 fn disconnect_codes_name_the_server_reason() {
+    let badhash = disconnect_reason("The replication stream ended: stream reset by peer: error 1099511628033");
+    assert!(badhash.contains("DisconnectBadhash"), "{badhash}");
+    assert!(!disconnect_allows_auto_reconnect("stream reset by peer: error 1099511628033")); // 0x101
     let reason = disconnect_reason("The replication stream ended: stream reset by peer: error 1099511628036");
     assert!(reason.starts_with("the server could not read an edit"), "{reason}");
     assert_eq!(disconnect_reason("The Team Create connection ended"), "The Team Create connection ended");
+    assert!(!disconnect_allows_auto_reconnect("stream reset by peer: error 1099511628036")); // 0x104
+    assert!(!disconnect_allows_auto_reconnect("stream reset by peer: error 1099511628052")); // 0x114 joined elsewhere
+    assert!(disconnect_allows_auto_reconnect("The replication stream ended: connection lost"));
 }
 
 impl CloudUi {
@@ -479,6 +539,10 @@ impl CloudUi {
             opening: 0,
             play_when_loaded: None,
             ended_live: None,
+            live_reconnect: None,
+            live_reconnect_manual: false,
+            live_reconnected_at: None,
+            live_banner_dismissed: false,
             tc_confirm: None,
             tc_risk_accepted: std::env::var_os("RUSTUDIO_TC_SKIP_WARNING").is_some()
                 || tc_warning_persisted(),
@@ -985,28 +1049,148 @@ impl Editor {
 
     /// Join the server's live DataModel, with network work on its own thread.
     pub fn open_team_create(&mut self, universe: u64, place: u64) {
+        self.open_team_create_inner(universe, place, false);
+    }
+
+    fn open_team_create_inner(&mut self, universe: u64, place: u64, auto_reconnect: bool) {
         rustudio_account::session::set_place_context(place);
-        if self.cloud.join.is_none() {
-            let mut j = crate::join_ui::JoinProgress::new(place);
-            j.found(universe, "", "");
-            self.cloud.join = Some(j);
+        if !auto_reconnect {
+            self.cloud.live_reconnect = None;
+            if self.cloud.join.is_none() {
+                let mut j = crate::join_ui::JoinProgress::new(place);
+                j.found(universe, "", "");
+                self.cloud.join = Some(j);
+            }
         }
         match rustudio_net::live::LiveSession::connect_for_editor(universe, place) {
             Ok(session) => {
                 self.cloud.open_error = None;
+                let requested_doc_id = if auto_reconnect {
+                    self.cloud
+                        .live_reconnect
+                        .as_ref()
+                        .map(|r| r.doc_id)
+                        .unwrap_or(self.game.doc.id)
+                } else {
+                    self.game.doc.id
+                };
                 self.cloud.live = Some(LiveView {
                     session, model: rustudio_net::model::LiveModel::new(),
-                    origin: self.cloud.live_origin.take(), place, universe, document_id: None, requested_document_id: self.game.doc.id,
+                    origin: self.cloud.live_origin.take(), place, universe, document_id: None, requested_document_id: requested_doc_id,
                     owner_user: None, own_player: None, publish_service: None, save_pending: None, sync_failed: false, backlogged: false, initial_model_used: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, version_control_service: None, remote_cursor_service: None, collaborators_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(), live_ot_sessions: HashMap::new(), ot_by_session_id: HashMap::new(), next_ot_session_id: 1, remote_cursors: HashMap::new(), vc_script_editors: HashMap::new(), vc_editing_scripts: HashSet::new(), last_collab_status: None, last_remote_cursor_sent: HashMap::new(), deleted_drafts: HashMap::new(),
                     last_presence: std::time::Instant::now(), last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), unsynced: Vec::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(), terrain_shared: None,
                 });
-                self.info(format!("Joining live Team Create place {place}…"));
+                if !auto_reconnect {
+                    self.info(format!("Joining live Team Create place {place}…"));
+                }
             }
             Err(e) => {
-                if let Some(j) = self.cloud.join.as_mut() { j.fail(e.to_string()); }
-                self.error(e.to_string()); self.cloud.open_error = Some(e.to_string());
+                let msg = e.to_string();
+                if auto_reconnect {
+                    self.handle_auto_reconnect_failure(&msg);
+                } else {
+                    if let Some(j) = self.cloud.join.as_mut() { j.fail(msg.clone()); }
+                    self.error(msg.clone()); self.cloud.open_error = Some(msg);
+                }
             }
         }
+    }
+
+    fn can_auto_reconnect_live(&self, live: &LiveView, raw_error: &str) -> bool {
+        if !disconnect_allows_auto_reconnect(raw_error) || live.universe == 0 || live.place == 0 {
+            return false;
+        }
+        let Some(doc_id) = live.document_id else {
+            return false;
+        };
+        let matches_doc = doc_id == self.game.doc.id
+            || self.game.play_saved_doc().is_some_and(|d| d.id == doc_id);
+        matches_doc
+            && !live.drafts.has_unsubmitted()
+            && live.script_commits.is_empty()
+            && !live.sync_failed
+            && live.unsynced.is_empty()
+            && live.sent.iter().all(|(at, _)| at.elapsed() > UNCONFIRMED_WINDOW)
+    }
+
+    fn handle_auto_reconnect_failure(&mut self, reason: &str) {
+        let Some(rec) = self.cloud.live_reconnect.as_mut() else {
+            return;
+        };
+        rec.in_flight = false;
+        self.cloud.join = None;
+        self.cloud.open_error = None;
+        if rec.attempt < MAX_AUTO_RECONNECT_ATTEMPTS {
+            let delay = auto_reconnect_backoff(rec.attempt);
+            rec.next_at = std::time::Instant::now() + delay;
+            let attempt = rec.attempt;
+            log::warn!(
+                "Team Create auto-reconnect attempt {attempt}/{MAX_AUTO_RECONNECT_ATTEMPTS} failed ({reason}); retrying in {}ms",
+                delay.as_millis()
+            );
+        } else {
+            self.cloud.live_reconnect = None;
+            self.cloud.live_banner_dismissed = false;
+            self.warn(format!(
+                "Team Create could not reconnect after {MAX_AUTO_RECONNECT_ATTEMPTS} attempts: {reason}"
+            ));
+        }
+    }
+
+    /// Called when iOS/Android brings the app back to the foreground after being
+    /// suspended. If the app was backgrounded long enough for the QUIC idle
+    /// timeout (~30 s) to drop the Team Create stream, proactively reconnect
+    /// right away (when no local edits are unpushed) instead of letting edits
+    /// go into a half-dead socket for 10–30 s before disconnect fires.
+    pub(crate) fn on_app_resumed(&mut self, suspended_for: Option<std::time::Duration>) {
+        if let Some(rec) = self.cloud.live_reconnect.as_mut() {
+            if !rec.in_flight {
+                let settle = std::time::Instant::now() + std::time::Duration::from_millis(600);
+                if rec.next_at < settle {
+                    rec.next_at = settle;
+                }
+            }
+        }
+        let Some(elapsed) = suspended_for.filter(|&d| d >= RESUME_RECONNECT_THRESHOLD) else {
+            return;
+        };
+        let should_proactive = self.cloud.live.as_ref().is_some_and(|live| {
+            self.can_auto_reconnect_live(live, "app resumed after background suspend")
+        });
+        if !should_proactive {
+            return;
+        }
+        let Some(live) = self.cloud.live.take() else {
+            return;
+        };
+        let Some(doc_id) = live.document_id else {
+            self.cloud.live = Some(live);
+            return;
+        };
+        let edit_rev = self
+            .game
+            .play_saved_doc()
+            .filter(|d| d.id == doc_id)
+            .unwrap_or(&self.game.doc)
+            .revision;
+        let reason = format!("app resumed after {}s in background", elapsed.as_secs());
+        log::info!(
+            "Team Create: {reason}; proactively reconnecting live session (place={})",
+            live.place
+        );
+        self.note_live_ended(&live, &reason);
+        self.cloud.live_banner_dismissed = false;
+        self.cloud.live_reconnected_at = None;
+        self.cloud.live_reconnect = Some(LiveReconnect {
+            universe: live.universe,
+            place: live.place,
+            origin: live.origin.clone().or_else(|| self.game.doc.cloud.clone()),
+            doc_id,
+            disconnect_revision: edit_rev,
+            attempt: 0,
+            next_at: std::time::Instant::now() + std::time::Duration::from_millis(600),
+            in_flight: false,
+        });
     }
 
     /// (universe, place) of the live Team Create session this document is.
@@ -1042,6 +1226,8 @@ impl Editor {
     /// CONNECTION_CLOSE and flushing pending script drafts) before exit.
     pub fn disconnect_live_session(&mut self) {
         self.cloud.live = None;
+        self.cloud.live_reconnect = None;
+        self.cloud.live_reconnect_manual = false;
     }
 
     pub fn live_team_create_place(&self)->Option<u64> {
@@ -2146,7 +2332,31 @@ impl Editor {
 
     fn poll_live_team_create(&mut self, ctx: &egui::Context) {
         use rustudio_net::live::LiveEvent;
-        let Some(mut live) = self.cloud.live.take() else { return; };
+        let Some(mut live) = self.cloud.live.take() else {
+            self.poll_live_reconnect(ctx);
+            return;
+        };
+        if live.document_id.is_none() {
+            if let Some(rec) = self.cloud.live_reconnect.as_ref().filter(|r| r.in_flight) {
+                let edit_doc = self
+                    .game
+                    .play_saved_doc()
+                    .filter(|d| d.id == rec.doc_id)
+                    .unwrap_or(&self.game.doc);
+                if self.game.doc.id != rec.doc_id
+                    && !self.game.play_saved_doc().is_some_and(|d| d.id == rec.doc_id)
+                {
+                    self.cloud.live_reconnect = None;
+                    return;
+                }
+                if edit_doc.revision != rec.disconnect_revision {
+                    self.cloud.live_reconnect = None;
+                    self.cloud.live_banner_dismissed = false;
+                    self.warn("Team Create auto-reconnect paused to keep your local edits.");
+                    return;
+                }
+            }
+        }
         let live_doc = live.document_id.unwrap_or(live.requested_document_id);
         if live_doc != self.game.doc.id {
             // Play shows its own document and keeps the live one aside: the
@@ -2275,8 +2485,18 @@ impl Editor {
             }
         }
         // Limit UI work per frame while retaining the stream's batch ordering.
+        // During initial join (modal progress dialog only), grant a generous
+        // drain slice so 500k+ instance places ingest quickly without backpressuring
+        // QUIC into a server stream reset (0x106).
         let started = std::time::Instant::now();
-        let budget = std::time::Duration::from_millis(if live.backlogged { 60 } else { 12 });
+        let joining_now = live.document_id.is_none();
+        let budget = std::time::Duration::from_millis(if joining_now {
+            120
+        } else if live.backlogged {
+            60
+        } else {
+            12
+        });
         live.backlogged = true;
         while started.elapsed() < budget {
             let event = match live.session.events.try_recv() {
@@ -2720,11 +2940,15 @@ impl Editor {
                         live.model.apply(op);
                         // Unions whose geometry just arrived on the 0xa5 channel.
                         for r in live.model.take_resolved() {
-                            live_marks.push(rustudio_core::doc::Mark::Prop(r, rbx_dom_weak::ustr("SolidMeshHolder")));
+                            if !joining {
+                                live_marks.push(rustudio_core::doc::Mark::Prop(r, rbx_dom_weak::ustr("SolidMeshHolder")));
+                            }
                         }
                         // References sent before the instances they name, filled in now.
                         for (r, name) in live.model.take_resolved_refs() {
-                            live_marks.push(rustudio_core::doc::Mark::Prop(r, name));
+                            if !joining {
+                                live_marks.push(rustudio_core::doc::Mark::Prop(r, name));
+                            }
                         }
                         // The time of day as the server sends it (2026-11-05: rustudio
                         // joined Place B at ~02:xx while the place saves 14:00).
@@ -2737,16 +2961,18 @@ impl Editor {
                                 }
                             }
                         }
-                        if let Some((id, prop)) = touched {
-                            match live.model.reference(id).filter(|r| live.model.dom_mut().get_by_ref(*r).is_some()) {
-                                Some(r) => live_marks.push(match prop {
-                                    Some(name) => rustudio_core::doc::Mark::Prop(r, rbx_dom_weak::ustr(&name)),
-                                    None => rustudio_core::doc::Mark::Tree(r),
-                                }),
-                                // A NewInstance parked until its parent arrives
-                                // touches nothing yet; a pending drain later
-                                // shows up as its parent's own NewInstance.
-                                None => {}
+                        if !joining {
+                            if let Some((id, prop)) = touched {
+                                match live.model.reference(id).filter(|r| live.model.dom_mut().get_by_ref(*r).is_some()) {
+                                    Some(r) => live_marks.push(match prop {
+                                        Some(name) => rustudio_core::doc::Mark::Prop(r, rbx_dom_weak::ustr(&name)),
+                                        None => rustudio_core::doc::Mark::Tree(r),
+                                    }),
+                                    // A NewInstance parked until its parent arrives
+                                    // touches nothing yet; a pending drain later
+                                    // shows up as its parent's own NewInstance.
+                                    None => {}
+                                }
                             }
                         }
                         if let Some(id)=source_id {
@@ -2784,6 +3010,23 @@ impl Editor {
                 LiveEvent::Ready => {
                     self.cloud.join = None;
                     if live.document_id.is_none() {
+                        let auto_rec = self.cloud.live_reconnect.take();
+                        let manual_rec = std::mem::take(&mut self.cloud.live_reconnect_manual);
+                        let was_reconnect = auto_rec.is_some() || manual_rec;
+                        if let Some(rec) = &auto_rec {
+                            let edit_doc = self
+                                .game
+                                .play_saved_doc()
+                                .filter(|d| d.id == rec.doc_id)
+                                .unwrap_or(&self.game.doc);
+                            if edit_doc.revision != rec.disconnect_revision {
+                                self.cloud.live_banner_dismissed = false;
+                                self.warn("Team Create auto-reconnect paused to keep your local edits.");
+                                keep = false;
+                                break;
+                            }
+                        }
+                        let prev_cam = was_reconnect.then(|| self.game.cam.clone());
                         let dom = std::mem::replace(live.model.dom_mut(), rbx_dom_weak::WeakDom::new(
                             rbx_dom_weak::InstanceBuilder::new("DataModel")));
                         let title = live.origin.as_ref().map(|o| o.name.clone())
@@ -2814,6 +3057,9 @@ impl Editor {
                         document.cloud = Some(origin);
                         document.ensure_current_camera(); // Studio's own, never sent (live_sync::local_camera)
                         self.set_document(document);
+                        if let Some(cam) = prev_cam {
+                            self.game.cam = cam;
+                        }
                         // A test run's --camera holds for the live document too.
                         if let Some([x, y, z, yaw, pitch]) = self.harness.run.camera {
                             self.game.cam.pos = glam::Vec3::new(x, y, z);
@@ -2822,6 +3068,12 @@ impl Editor {
                             self.game.cam.focus = self.game.cam.pos + self.game.cam.forward() * 50.0;
                         }
                         live.document_id = Some(self.game.doc.id);
+                        self.cloud.ended_live = None;
+                        self.cloud.live_banner_dismissed = false;
+                        if was_reconnect {
+                            self.cloud.live_reconnected_at = Some((self.game.doc.id, std::time::Instant::now()));
+                            ctx.request_repaint();
+                        }
                         self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
                         if live.initial_model_used {
                             let mut draft_warnings = Vec::new();
@@ -2860,7 +3112,11 @@ impl Editor {
                         }
                         Self::send_collab_status(&mut live, 1);
                         self.cloud.open = false;
-                        self.info(format!("Joined live Team Create place {}: {} instances", live.place, live.model.instance_count()));
+                        if was_reconnect {
+                            self.info(format!("Reconnected to live Team Create place {}: {} instances", live.place, live.model.instance_count()));
+                        } else {
+                            self.info(format!("Joined live Team Create place {}: {} instances", live.place, live.model.instance_count()));
+                        }
                         rustudio_core::platform::log_memory("after Team Create join");
                         if (live.terrain_lods.is_empty() && terrain_packets.is_empty()
                             && live_terrain_without_voxels(&self.game.doc).is_some())
@@ -2901,15 +3157,57 @@ impl Editor {
                 }
                 LiveEvent::Notice(message) => self.warn(format!("Team Create: {message}")),
                 LiveEvent::Error(e) => {
+                    if live.document_id.is_none()
+                        && self.cloud.live_reconnect.as_ref().is_some_and(|r| r.in_flight)
+                    {
+                        self.handle_auto_reconnect_failure(&e);
+                        keep = false;
+                        break;
+                    }
+                    self.cloud.live_reconnect_manual = false;
                     if live.document_id.is_none() { if let Some(j) = self.cloud.join.as_mut() { j.fail(e.clone()); } }
-                    self.error(format!("Team Create: {e}")); self.note_live_ended(&live, &e); self.cloud.open_error = Some(e); self.report_live_loss(&live); keep = false; break;
+                    self.error(format!("Team Create: {e}")); self.note_live_ended(&live, &e); self.cloud.live_banner_dismissed = false; self.cloud.live_reconnected_at = None; self.cloud.open_error = Some(e); self.report_live_loss(&live); keep = false; break;
                 }
                 LiveEvent::Disconnected(e) => {
-                    if live.document_id.is_none() { if let Some(j) = self.cloud.join.as_mut() { j.fail(e.clone()); } }
                     let reason = disconnect_reason(&e);
-                    self.warn(format!("Team Create disconnected: {reason}"));
+                    if live.document_id.is_none()
+                        && self.cloud.live_reconnect.as_ref().is_some_and(|r| r.in_flight)
+                    {
+                        self.handle_auto_reconnect_failure(&reason);
+                        keep = false;
+                        break;
+                    }
+                    self.cloud.live_reconnect_manual = false;
+                    if live.document_id.is_none() { if let Some(j) = self.cloud.join.as_mut() { j.fail(reason.clone()); } }
                     self.note_live_ended(&live, &reason);
-                    self.report_live_loss(&live); keep = false; break;
+                    self.cloud.live_banner_dismissed = false;
+                    self.cloud.live_reconnected_at = None;
+                    if self.can_auto_reconnect_live(&live, &e) {
+                        let doc_id = live.document_id.unwrap_or(self.game.doc.id);
+                        let edit_rev = self
+                            .game
+                            .play_saved_doc()
+                            .filter(|d| d.id == doc_id)
+                            .unwrap_or(&self.game.doc)
+                            .revision;
+                        self.cloud.live_reconnect = Some(LiveReconnect {
+                            universe: live.universe,
+                            place: live.place,
+                            origin: live.origin.clone().or_else(|| self.game.doc.cloud.clone()),
+                            doc_id,
+                            disconnect_revision: edit_rev,
+                            attempt: 0,
+                            next_at: std::time::Instant::now() + auto_reconnect_backoff(0),
+                            in_flight: false,
+                        });
+                        self.warn(format!("Team Create disconnected ({reason}); reconnecting automatically…"));
+                        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                    } else {
+                        self.warn(format!("Team Create disconnected: {reason}"));
+                        self.report_live_loss(&live);
+                    }
+                    keep = false;
+                    break;
                 }
             }
         }
@@ -3010,6 +3308,54 @@ impl Editor {
             self.fail_live_save(&mut live, "Team Create disconnected before confirming the save; check Version History before retrying");
             rustudio_core::terrain_store::materialize(&mut self.game.doc.dom);
         }
+    }
+
+    fn poll_live_reconnect(&mut self, ctx: &egui::Context) {
+        let Some(rec) = self.cloud.live_reconnect.as_mut() else {
+            return;
+        };
+        let play_saved_matches = self
+            .game
+            .play_saved_doc()
+            .is_some_and(|d| d.id == rec.doc_id);
+        if self.game.doc.id != rec.doc_id && !play_saved_matches {
+            self.cloud.live_reconnect = None;
+            return;
+        }
+        let edit_doc = self
+            .game
+            .play_saved_doc()
+            .filter(|d| d.id == rec.doc_id)
+            .unwrap_or(&self.game.doc);
+        if edit_doc.revision != rec.disconnect_revision {
+            self.cloud.live_reconnect = None;
+            self.cloud.live_banner_dismissed = false;
+            self.warn("Team Create auto-reconnect paused to keep your local edits.");
+            return;
+        }
+        if self.game.is_playing() || self.app_suspended {
+            rec.next_at = std::time::Instant::now() + std::time::Duration::from_millis(800);
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            return;
+        }
+        let now = std::time::Instant::now();
+        if now < rec.next_at {
+            let wait = (rec.next_at - now).min(std::time::Duration::from_millis(250));
+            ctx.request_repaint_after(wait.max(std::time::Duration::from_millis(16)));
+            return;
+        }
+        rec.attempt = rec.attempt.saturating_add(1);
+        rec.in_flight = true;
+        let attempt = rec.attempt;
+        let universe = rec.universe;
+        let place = rec.place;
+        let origin = rec.origin.clone();
+        log::info!(
+            "Team Create auto-reconnect attempt {attempt}/{MAX_AUTO_RECONNECT_ATTEMPTS} (place={place}, universe={universe})"
+        );
+        self.cloud.live_origin = origin;
+        self.open_team_create_inner(universe, place, true);
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
 
     /// Rebuild `live.collaborators`, `live.players`, and `live.own_player` strictly
@@ -3602,6 +3948,7 @@ impl Editor {
         self.tc_confirm_modal(ctx);
         self.save_error_modal(ctx);
         self.join_modal(ctx);
+        self.live_connection_banner_ui(ctx);
     }
 
     pub(crate) fn begin_team_create_join(&mut self, o: CloudOrigin) {
@@ -3863,7 +4210,19 @@ impl Editor {
     }
 
     pub(crate) fn reconnect_team_create(&mut self, universe: u64, place: u64) {
+        if self.cloud.live_origin.is_none() {
+            self.cloud.live_origin = self
+                .game
+                .doc
+                .cloud
+                .clone()
+                .filter(|c| c.place_id == place && (c.universe_id == 0 || c.universe_id == universe));
+        }
+        self.cloud.live_reconnect = None;
         self.cloud.ended_live = None;
+        self.cloud.live_banner_dismissed = false;
+        self.cloud.live_reconnected_at = None;
+        self.cloud.live_reconnect_manual = true;
         self.open_team_create(universe, place);
     }
 

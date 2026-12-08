@@ -229,8 +229,20 @@ pub fn build_transport_config() -> quinn_proto::TransportConfig {
     tc.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into().unwrap()));
     tc.max_concurrent_uni_streams(256u32.into());
     tc.datagram_receive_buffer_size(Some(1 << 20));
-    tc.stream_receive_window((64u32 << 20).into());
-    tc.receive_window((128u32 << 20).into());
+    // On WASM the QUIC packets traverse a browser WebSocket <-> UDP relay
+    // drained in bounded JS event-loop slices; advertising a 64/128 MiB window
+    // lets RCC burst thousands of datagrams into a >1s FIFO backlog, expiring
+    // UDMUX RUPP TT tokens and causing all client ACKs/pings to be dropped.
+    #[cfg(target_arch = "wasm32")]
+    {
+        tc.stream_receive_window((1u32 << 20).into());
+        tc.receive_window((2u32 << 20).into());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tc.stream_receive_window((64u32 << 20).into());
+        tc.receive_window((128u32 << 20).into());
+    }
     tc
 }
 

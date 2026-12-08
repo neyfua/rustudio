@@ -128,6 +128,37 @@ impl Profile {
         let sprite = usize::from(SPRITE_QUALITY[usize::from(self.0 - 1)]);
         rustudio_core::mech::FX_PARTICLES_MAX * (sprite + 3) / 20
     }
+    /// Maximum summed viewport-clipped particle quad area per frame (`1.0` =
+    /// one full screen of blended fragment overdraw). Prevents fill-rate
+    /// collapse when the camera moves inside or very close to dense particle
+    /// clouds (e.g. stacked `Fire` or high-rate `ParticleEmitter` balls)
+    /// while leaving normal scenes untouched.
+    pub fn particle_overdraw_budget(self) -> f32 {
+        let t = f32::from(SPRITE_QUALITY[usize::from(self.0 - 1)]) / 17.0;
+        if cfg!(any(target_os = "ios", target_os = "android"))
+            || (cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui())
+        {
+            20.0 + 60.0 * t
+        } else if rustudio_core::rustudio_settings::weak_gpu() {
+            20.0 + 60.0 * t
+        } else {
+            20.0 + 100.0 * t
+        }
+    }
+}
+
+/// Particle screen-area overdraw budget when manual quality mode is active
+/// (`FrameIn::quality == None`).
+pub fn default_particle_overdraw_budget() -> f32 {
+    if cfg!(any(target_os = "ios", target_os = "android"))
+        || (cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui())
+    {
+        96.0
+    } else if rustudio_core::rustudio_settings::weak_gpu() {
+        96.0
+    } else {
+        128.0
+    }
 }
 
 struct History {
@@ -399,5 +430,18 @@ mod tests {
         assert!(Profile::at(16).depth_of_field());
         assert!(!Profile::at(15).sun_rays());
         assert!(Profile::at(16).sun_rays());
+    }
+
+    #[test]
+    fn particle_overdraw_budget_scales_monotonically_with_quality() {
+        let mut prev = Profile::at(1).particle_overdraw_budget();
+        assert!(prev >= 16.0 && prev <= 40.0, "L1 overdraw budget out of range: {prev}");
+        for lvl in 2..=21 {
+            let cur = Profile::at(lvl).particle_overdraw_budget();
+            assert!(cur >= prev, "L{lvl} overdraw budget {cur} < L{} {prev}", lvl - 1);
+            prev = cur;
+        }
+        assert!(prev <= 160.0, "L21 overdraw budget should stay bounded: {prev}");
+        assert!(default_particle_overdraw_budget() >= Profile::at(1).particle_overdraw_budget());
     }
 }

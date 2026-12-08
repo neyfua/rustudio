@@ -710,6 +710,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    g.set(
+        "has_handler",
+        lua.create_function(|lua, (inst, name): (Value, String)| {
+            let Some(r) = opt_inst(&inst) else {
+                return Ok(false);
+            };
+            Ok(has_any_handler(lua, r, &[name.as_str()]))
+        })?,
+    )?;
     // Studio's error / warning lines (Output) without throwing.
     g.set(
         "log",
@@ -975,6 +984,16 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, ()| {
             // (The World borrow ends before inst_value borrows it again.)
             let m = world(lua)?.input.mouse;
+            match m {
+                Some(m) => inst_value(lua, m),
+                None => Ok(Value::Nil),
+            }
+        })?,
+    )?;
+    g.set(
+        "tool_mouse",
+        lua.create_function(|lua, ()| {
+            let m = world(lua)?.input.tool_mouse;
             match m {
                 Some(m) => inst_value(lua, m),
                 None => Ok(Value::Nil),
@@ -1660,6 +1679,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     g.set(
+        "drag_held",
+        lua.create_function(|_, ()| {
+            let sh = crate::gui::share();
+            Ok(sh.buttons[0] || sh.touch_dragging)
+        })?,
+    )?;
+    g.set(
         "content_text",
         lua.create_function(|_, s: String| Ok(crate::gui::content_text(&s)))?,
     )?;
@@ -1817,7 +1843,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(match super::avatar::web::poll(id) {
                 None => MultiValue::new(),
                 Some(Ok((status, text))) => MultiValue::from_vec(vec![
-                    Value::Integer(status as i64),
+                    crate::lua_int(status as i64),
                     Value::String(lua.create_string(text)?),
                 ]),
                 Some(Err(e)) => MultiValue::from_vec(vec![Value::Integer(0), Value::String(lua.create_string(e)?)]),

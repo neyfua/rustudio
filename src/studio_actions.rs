@@ -312,10 +312,13 @@ impl Editor {
             "show_grid" => (true, Some(self.show_grid)),
             "mobile_ui" => (true, Some(rustudio_core::rustudio_settings::mobile_ui())),
             "fly_pad" => (true, Some(rustudio_core::rustudio_settings::desktop_fly_pad())),
+            "customize_fly_pad" => (!rustudio_core::rustudio_settings::mobile_ui(), Some(self.mobile_ui.desktop_fly_customize)),
+            "show_status_bar" => (true, Some(self.ui.show_status_bar)),
             "show_welds" => (true, Some(self.show_welds)),
             "constraint_details" => (true, Some(self.show_constraint_details)),
             "draw_constraints_on_top" => (true, Some(self.draw_constraints_on_top)),
             "show_light_guides" => (true, Some(crate::studio_settings::flag("Studio", "Show Light Guides", true))),
+            "show_part_comments" => (true, Some(self.part_comments.visible)),
             "align_dragged" => (true, Some(self.align_dragged)),
             "dragger_menu" | "dragger_physical" | "dragger_geometric" => (true, None),
             "grid_2" => (self.show_grid, Some(self.ui.grid_size == 2.0)),
@@ -858,6 +861,20 @@ impl Editor {
             "fly_pad" => {
                 let on = !rustudio_core::rustudio_settings::desktop_fly_pad();
                 rustudio_core::rustudio_settings::set_desktop_fly_pad(on);
+                if !on {
+                    self.mobile_ui.desktop_fly_customize = false;
+                }
+            }
+            "customize_fly_pad" => {
+                if !rustudio_core::rustudio_settings::desktop_fly_pad() {
+                    rustudio_core::rustudio_settings::set_desktop_fly_pad(true);
+                }
+                self.mobile_ui.desktop_fly_customize = !self.mobile_ui.desktop_fly_customize;
+                self.mobile_ui.desktop_fly_drag = None;
+            }
+            "show_status_bar" => {
+                self.ui.show_status_bar = !self.ui.show_status_bar;
+                self.ui.layout_dirty = true;
             }
             "show_welds" => {
                 self.show_welds = !self.show_welds;
@@ -875,6 +892,9 @@ impl Editor {
                 let next = !crate::studio_settings::flag("Studio", "Show Light Guides", true);
                 crate::studio_settings::set("Studio", "Show Light Guides", crate::studio_settings::Val::Bool(next));
                 crate::studio_settings::flush();
+            }
+            "show_part_comments" => {
+                self.part_comments.visible = !self.part_comments.visible;
             }
             "align_dragged" => {
                 self.align_dragged = !self.align_dragged;
@@ -1321,14 +1341,20 @@ impl Editor {
                 let expected_popup_id = ui.next_auto_id().with("popup");
                 let was_open = egui::Popup::is_id_open(&ctx, expected_popup_id);
                 let r = ui.menu_button(*title, |ui| {
-                    self.menu_items(ui, items, &mut chosen);
-                    if *title == "Plugins" {
-                        // One submenu per plugin toolbar (src/plugin_host/ui_ribbon.rs).
-                        self.plugins_menu_toolbars(ui);
-                    }
-                    if *title == "Window" {
-                        self.window_menu_addon_panels(ui, &mut chosen);
-                    }
+                    let max_h = (ui.ctx().content_rect().height() - 68.0).max(160.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("top_menu_scroll", *title))
+                        .max_height(max_h)
+                        .show(ui, |ui| {
+                            self.menu_items(ui, items, &mut chosen);
+                            if *title == "Plugins" {
+                                // One submenu per plugin toolbar (src/plugin_host/ui_ribbon.rs).
+                                self.plugins_menu_toolbars(ui);
+                            }
+                            if *title == "Window" {
+                                self.window_menu_addon_panels(ui, &mut chosen);
+                            }
+                        });
                 });
                 self.ui_rects.insert(menu_rect_key(title), r.response.rect);
                 if center_menus {
@@ -1401,18 +1427,30 @@ impl Editor {
                     let recent = self.ui.recent.clone();
                     ui.add_enabled_ui(!recent.is_empty(), |ui| {
                         ui.menu_button(sub_label("Recent"), |ui| {
-                            for p in recent {
-                                if ui.button(p.display().to_string()).clicked() {
-                                    self.request(PendingAction::Open(Some(p)));
-                                    ui.close();
-                                }
-                            }
+                            let max_h = (ui.ctx().content_rect().height() - 68.0).max(160.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("top_menu_scroll_recent")
+                                .max_height(max_h)
+                                .show(ui, |ui| {
+                                    for p in recent {
+                                        if ui.button(p.display().to_string()).clicked() {
+                                            self.request(PendingAction::Open(Some(p)));
+                                            ui.close();
+                                        }
+                                    }
+                                });
                         });
                     });
                 }
                 M::Sub(label, sub) => {
                     ui.menu_button(sub_label(label), |ui| {
-                        self.menu_items(ui, sub, chosen);
+                        let max_h = (ui.ctx().content_rect().height() - 68.0).max(160.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("top_menu_scroll_sub", *label))
+                            .max_height(max_h)
+                            .show(ui, |ui| {
+                                self.menu_items(ui, sub, chosen);
+                            });
                     });
                 }
             }

@@ -79,6 +79,7 @@ pub mod camera_store;
 mod panel_cache;
 pub mod panels;
 pub mod part_drag;
+pub mod part_comments;
 pub mod output_panel;
 pub mod os_clipboard;
 pub mod wayland_dnd;

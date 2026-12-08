@@ -610,6 +610,10 @@ struct Conn {
     once: bool,
     /// The connecting thread's identity: handlers run at it (security.rs).
     ident: u8,
+    /// The connecting thread's Roblox-visible `getfenv(0)` environment
+    /// (globals_parity.rs): handlers inherit it even when `func` is a wrapper
+    /// closure from another module (e.g. Roact's `SingleEventManager`).
+    env: Option<Table>,
 }
 
 /// Maximum pre-connect invocations buffered per `(RemoteEvent, event)` before
@@ -1334,9 +1338,10 @@ impl UserData for LConn {
         f.add_meta_field_with("__index", |lua| {
             crate::cmeta::cached(lua, "rs_conn_index", |lua| {
                 let inner = lua.create_function(|lua, (this, key): (AnyUserData, String)| {
+                    let key = key.split('\0').next().unwrap_or(&key);
                     let this = this.borrow::<LConn>()?.clone();
-                    match key.as_str() {
-                        "Connected" => Ok(Value::Boolean(
+                    match key {
+                        "Connected" | "connected" => Ok(Value::Boolean(
                             signals(lua)?
                                 .conns
                                 .get(&this.key)
@@ -1359,7 +1364,7 @@ impl UserData for LConn {
                             })?;
                             Ok(Value::Function(crate::cmeta::method(
                                 lua,
-                                &key,
+                                key,
                                 Some(check),
                                 None,
                                 Some("RBXScriptConnection"),
@@ -1903,29 +1908,35 @@ fn lua_method_args(name: &str, args: &MultiValue) -> mlua::Result<()> {
 
 /// A method's function, one per descriptor (base, name) per VM as in
 /// Studio: a C function named after the method (crates/rustudio-engine/src/cmeta.rs).
-fn method_fn(lua: &Lua, name: &'static str, base: &'static str) -> mlua::Result<Function> {
-    if let Some(f) = cache(lua)?.methods.get(&(base, name)) {
+fn method_fn(
+    lua: &Lua,
+    name: &'static str,
+    base: &'static str,
+    alias: Option<&'static str>,
+) -> mlua::Result<Function> {
+    let cache_key = alias.unwrap_or(name);
+    if let Some(f) = cache(lua)?.methods.get(&(base, cache_key)) {
         return Ok(f.clone());
     }
     let over = cache(lua)?.overrides.get(name).cloned();
     if let Some(imp) = over {
         let check = lua.create_function(move |lua, args: MultiValue| {
-            checked(lua, member_self(lua, &args, base, name).map(|_| MultiValue::new()))
+            checked(lua, member_self(lua, &args, base, cache_key).map(|_| MultiValue::new()))
         })?;
-        let f = crate::cmeta::method(lua, name, Some(check), Some(imp), None)?;
-        cache(lua)?.methods.insert((base, name), f.clone());
+        let f = crate::cmeta::method(lua, cache_key, Some(check), Some(imp), None)?;
+        cache(lua)?.methods.insert((base, cache_key), f.clone());
         return Ok(f);
     }
     let raw = lua.create_function(move |lua, args: MultiValue| {
         crate::lua_bridge::site(lua, "call", name);
         let r = rustudio_core::bench::api_timed("call", name, || {
-            checked(lua, member_self(lua, &args, base, name).and_then(|_| call_method(lua, name, args)))
+            checked(lua, member_self(lua, &args, base, cache_key).and_then(|_| call_method(lua, name, args)))
         });
         signal_timing::flush_immediate(lua);
         r
     })?;
-    let f = crate::cmeta::method(lua, name, Some(raw), None, None)?;
-    cache(lua)?.methods.insert((base, name), f.clone());
+    let f = crate::cmeta::method(lua, cache_key, Some(raw), None, None)?;
+    cache(lua)?.methods.insert((base, cache_key), f.clone());
     Ok(f)
 }
 
@@ -1959,6 +1970,7 @@ fn lua_methods(lua: &Lua) -> mlua::Result<Table> {
 /// `X is not a valid member of Class "Full.Name"` (the DataModel by its
 /// name: `… of DataModel "Game"`).
 fn not_member(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Error {
+    let key = key.split('\0').next().unwrap_or(key);
     let full = match world(lua) {
         Ok(w) => {
             let full = w.full_name(r);
@@ -2559,6 +2571,7 @@ pub(crate) fn native_call(lua: &Lua, r: Ref, name: &str, atom: i32, args: &[NArg
         }
         "GetService" | "FindService" => {
             let c = str1()?;
+            let c = c.split('\0').next().unwrap_or(c);
             if security::service_hidden(lua, c) {
                 Ok((Fv::V(Value::Nil), true))
             } else {
@@ -2981,7 +2994,9 @@ fn index_routed(
             )));
         }
         Disp::LuaMethod(method, base) => return Ok(Value::Function(lua_method_fn(lua, method, base)?)),
-        Disp::Method(method, base) => return Ok(Value::Function(method_fn(lua, method, base)?)),
+        Disp::Method(method, base) => {
+            return Ok(Value::Function(method_fn(lua, method, base, ext::deprecated_name(key))?));
+        }
         Disp::Event => {
             crate::lua_bridge::event_used(lua, class, key);
             return signal(lua, r, key);
@@ -3463,8 +3478,26 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
         w.dm().mark_tree(r);
         w.structure_changed = true;
         let descendants: Vec<Ref> = w.d().dom.descendants_of(r).map(|i| i.referent()).collect();
-        // An Explosion entering Workspace (directly or via an ancestor) detonates
-        // on the next step (`descendants_of(r)` already includes `r` itself).
+        // Keep physics touch-interest in sync when a loose Tool or its Handle
+        // enters/leaves Workspace (e.g. Instance.new("Tool", workspace) or Backspace drop).
+        if w.mode != RunMode::Edit {
+            let d = w.d();
+            let touches_tool = descendants
+                .iter()
+                .any(|&cand| d.class_of(cand).is_some_and(|c| doc::is_a(&c, "Tool")))
+                || (d
+                    .dom
+                    .get_by_ref(r)
+                    .is_some_and(|i| i.name == "Handle" && doc::is_a(&i.class, "BasePart"))
+                    && (d.class_of(old).is_some_and(|c| doc::is_a(&c, "Tool"))
+                        || d.class_of(new_parent).is_some_and(|c| doc::is_a(&c, "Tool"))));
+            if touches_tool {
+                w.touch_rev = w.touch_rev.wrapping_add(1);
+            }
+        }
+        // An Explosion entering Workspace (directly or via an ancestor) subscribes
+        // to IStepped and detonates on the next step.
+        // (`descendants_of(r)` already includes `r` itself.)
         if enters_ws {
             for &cand in &descendants {
                 if w.d().class_of(cand).is_some_and(|c| c == "Explosion") {
@@ -4852,7 +4885,7 @@ fn newindex_routed(
                 adjust_joints_after_part_move(lua, r)?;
                 return fire_changed(lua, r, key);
             }
-            "BrickColor" => {
+            "BrickColor" | "brickColor" => {
                 let b = opt_ud::<LBrickColor>(&value)
                     .ok_or_else(|| bad_assign(key, "BrickColor", &value))?;
                 return store_prop(lua, r, "Color", Variant::Color3uint8(b.0.to_color3uint8()));
@@ -4881,19 +4914,26 @@ fn newindex_routed(
         return store_prop(lua, r, "Color3", Variant::Color3(c3));
     }
     let Some(info) = rt.set else {
-        if let Some(cap) = capitalized(key)
-            .filter(|c| prop_desc(class, c).is_some() || c == "Parent" || c == "Name")
-        {
-            return newindex(lua, r, &cap, value);
+        // Only allow lowercase property writes when the lowercase name itself
+        // is a deprecated property in Roblox's reflection (e.g. `archivable`,
+        // `brickColor`, `name`, `parent`, `className`, `localPlayer`), not
+        // arbitrary auto-capitalized properties like `part.position`.
+        let lower_prop_exists = matches!(key, "name" | "parent" | "className" | "archivable")
+            || rustudio_core::api::get()
+                .and_then(|a| a.lookup(class, key))
+                .is_some_and(|(_, m)| m.kind == rustudio_core::api::Kind::Property);
+        if lower_prop_exists {
+            if let Some(cap) = capitalized(key)
+                .filter(|c| prop_desc(class, c).is_some() || c == "Parent" || c == "Name" || c == "ClassName")
+            {
+                return newindex(lua, r, &cap, value);
+            }
         }
         if stubs::assign(lua, r, class, key, &value)? {
             return Ok(());
         }
         crate::lua_bridge::gap(lua, "missing", class, key);
-        let full = world(lua)?.full_name(r);
-        return Err(rt_err(format!(
-            "{key} is not a valid member of {class} \"{full}\""
-        )));
+        return Err(not_member(lua, r, class, key));
     };
     let canon = info.canon.as_str();
     if info.read_only {
@@ -4912,6 +4952,19 @@ fn newindex_routed(
                 })
         };
         if !core_ok {
+            if matches!(info.ty, Some((VariantType::Ref, _))) && !value.is_nil() {
+                if let Some(want) = rustudio_core::api::get()
+                    .and_then(|a| a.lookup(class, canon))
+                    .and_then(|(_, m)| m.value_class.as_deref())
+                {
+                    let ok = opt_inst(&value)
+                        .and_then(|ir| world(lua).ok()?.d().class_of(ir))
+                        .is_some_and(|c| doc::is_a(c.as_str(), want));
+                    if !ok {
+                        return Err(bad_assign(key, want, &value));
+                    }
+                }
+            }
             return Err(rt_err(format!(
                 "Unable to assign property {key}. Property is read only"
             )));
@@ -5544,10 +5597,14 @@ fn service_studio_only(lua: &Lua, class: &str) -> bool {
 }
 
 fn get_service(lua: &Lua, class: &str, create: bool) -> mlua::Result<Option<Ref>> {
+    let class = class.split('\0').next().unwrap_or(class);
+    if class == "AuroraScript" {
+        return Err(rt_err("This type can not be instantiated"));
+    }
     if service_studio_only(lua, class) {
         return Ok(None);
     }
-    let mut w = world(lua)?;
+    let w = world(lua)?;
     let root = w.d().dom.root_ref();
     if let Some(r) = w.d().find_child(root, class) {
         return Ok(Some(r));
@@ -5574,13 +5631,23 @@ fn get_service(lua: &Lua, class: &str, create: bool) -> mlua::Result<Option<Ref>
         }
         return Ok(None);
     }
+    drop(w);
+    security::check_create(lua, class)?;
     if !create {
         return Ok(None);
     }
+    let service_name = match class {
+        "RunService" => "Run Service",
+        "TeleportService" => "Teleport Service",
+        "ScriptContext" => "Script Context",
+        _ => class,
+    };
+    let mut w = world(lua)?;
+    let root = w.d().dom.root_ref();
     let r = w
         .dm()
         .dom
-        .insert(root, InstanceBuilder::new(class).with_name(class));
+        .insert(root, InstanceBuilder::new(class).with_name(service_name));
     w.dm().mark_tree(r);
     w.structure_changed = true;
     Ok(Some(r))
@@ -6674,8 +6741,17 @@ fn call_method_routed(
         }
         "GetPropertyChangedSignal" => {
             let p = arg_str(&args, 1, "string")?;
+            let p = p.split('\0').next().unwrap_or(&p);
             let (class, _, _) = inst_meta(lua, this)?;
-            let canon = prop_desc(&class, &p).map_or(p.as_str(), |(c, _, _)| c);
+            let is_prop = prop_desc(&class, p).is_some()
+                || matches!(p, "Name" | "Parent" | "ClassName" | "name" | "parent" | "className")
+                || rustudio_core::api::get()
+                    .and_then(|a| a.lookup(&class, p))
+                    .is_some_and(|(_, m)| m.kind == rustudio_core::api::Kind::Property);
+            if !is_prop {
+                return Err(rt_err(format!("{p} is not a valid property name.")));
+            }
+            let canon = prop_desc(&class, p).map_or(p, |(c, _, _)| c);
             one(signal(lua, this, &format!("Changed:{canon}"))?)
         }
         "GetAttributeChangedSignal" => {
@@ -6684,10 +6760,11 @@ fn call_method_routed(
         }
         "GetService" | "FindService" => {
             let c = arg_str(&args, 1, "string")?;
-            if security::service_hidden(lua, &c) {
+            let c = c.split('\0').next().unwrap_or(&c);
+            if security::service_hidden(lua, c) {
                 return one(Value::Nil);
             }
-            let r = get_service(lua, &c, name == "GetService")?;
+            let r = get_service(lua, c, name == "GetService")?;
             one(opt_ref_value(lua, r)?)
         }
         "GetPrimaryPartCFrame" => {
@@ -6974,6 +7051,7 @@ function Signal:ConnectParallel(fn)
     if not __rs_caller_vm() then error("Scripts that connect in parallel must be rooted under an Actor.", 0) end
     return connect(self, fn, false)
 end
+Signal.connectParallel = Signal.ConnectParallel
 function Signal:Wait()
     gate(self, "wait")
     can_yield()
@@ -7039,6 +7117,10 @@ local function require_path(path, ctx)
         alias, rest = path:match("^@([^/]*)/?(.*)$")
         if alias == "self" then node = ctx
         elseif alias == "game" then node = game
+        elseif alias == "rbx" then
+            local pl = game:FindFirstChild("PlatformLibraries") or game:FindService("PlatformLibraries")
+            node = pl and pl:FindFirstChild("rbx")
+            if not node then fail('could not resolve alias "rbx"') end
         else fail('could not resolve alias "' .. tostring(alias) .. '"') end
     else
         fail("require path must start with a valid prefix: ./, ../, or @")
@@ -7183,7 +7265,7 @@ __rs_lua_methods = {}
 -- (Adonis: `RemoteFunction.InvokeServer(workspace)` must say exactly this).
 -- typeof only: a script's proxy userdata must not see an __index.
 function __rs_member_check(self, class, name)
-    if typeof(self) ~= "Instance" or not self:IsA(class) then
+    if typeof(self) ~= "Instance" or not self.IsA(self, class) then
         error("Expected ':' not '.' calling member function " .. name, 0)
     end
 end
@@ -7465,11 +7547,21 @@ impl Runtime {
                 if let Some(s) = b.start {
                     // Studio Settings > Debugger > Script Timeout Length
                     // (0 or less: no limit; the default without the store).
-                    let limit = domains::settings_host::num(
+                    // Edit-mode plugins (e.g. Rojo initial sync decoding msgpack
+                    // and diffing large places on mobile CPUs) need more headroom
+                    // than Play's 10 s default while still catching runaway loops.
+                    let base_limit = domains::settings_host::num(
                         "Studio",
                         "ScriptTimeoutLength",
                         mech::SCRIPT_TIMEOUT_S as f64,
                     );
+                    let limit = if base_limit > 0.0
+                        && world(lua).is_ok_and(|w| w.mode == RunMode::Edit)
+                    {
+                        base_limit.max(60.0)
+                    } else {
+                        base_limit
+                    };
                     if limit > 0.0 && s.elapsed() > Duration::from_secs_f64(limit.min(1e9)) {
                         // Name the script and line that ran too long.
                         let at = (0..32)
@@ -7519,6 +7611,7 @@ impl Runtime {
         inst.set(
             "new",
             lua.create_function(|lua, (class, parent): (String, Value)| {
+                let class = class.split('\0').next().unwrap_or(&class).to_string();
                 security::check_create(lua, &class)?;
                 if !doc::is_script_creatable(&class) {
                     return Err(rt_err(format!(
@@ -7640,19 +7733,32 @@ impl Runtime {
         g.set("Instance", inst)?;
 
         let task = lua.create_table()?;
-        task.set(
-            "spawn",
-            lua.create_function(|lua, args: Variadic<Value>| {
-                let mut it = args.into_iter();
-                let th = thread_arg(lua, it.next(), "task.spawn")?;
-                crate::script_profiler::with_entry(
-                    crate::script_profiler::EntryKind::Spawn,
-                    || (None, None),
-                    || resume(lua, &th, it.collect()),
-                );
-                Ok(th)
-            })?,
-        )?;
+        let task_spawn = lua.create_function(|lua, args: Variadic<Value>| {
+            let mut it = args.into_iter();
+            let th = thread_arg(lua, it.next(), "task.spawn")?;
+            {
+                let s = sched(lua)?;
+                if s.timers.iter().any(|t| t.thread == th && t.child_wait.is_none())
+                    || s.ready.iter().any(|t| t.thread == th && t.child_wait.is_none())
+                {
+                    return Err(rt_err(
+                        "Cannot call task.spawn on a thread that is already 'waiting' in the task library",
+                    ));
+                }
+                if s.deferred.iter().any(|(t, _)| *t == th) {
+                    return Err(rt_err(
+                        "Cannot call task.spawn on a thread that is already 'deferred' in the task library",
+                    ));
+                }
+            }
+            crate::script_profiler::with_entry(
+                crate::script_profiler::EntryKind::Spawn,
+                || (None, None),
+                || resume(lua, &th, it.collect()),
+            );
+            Ok(th)
+        })?;
+        task.set("spawn", crate::cmeta::wrap(lua, task_spawn, false)?)?;
         task.set(
             "defer",
             lua.create_function(|lua, args: Variadic<Value>| {
@@ -7906,7 +8012,12 @@ impl Runtime {
                     } else {
                         security::current_script(lua).or_else(|| script_of_function(&f))
                     };
-                    list.push(Conn { id, func: f, owner, once, ident: security::current(lua) });
+                    let env = if security::is_engine_function(&f) {
+                        None
+                    } else {
+                        crate::globals_parity::current_thread_env(lua)
+                    };
+                    list.push(Conn { id, func: f, owner, once, ident: security::current(lua), env });
                     s.note_connection(&key, owner);
                     if first {
                         s.note_name(inst.0, &name);
@@ -8388,8 +8499,8 @@ impl Runtime {
                 Ok(match entry {
                     Some((f, ident, owner)) => MultiValue::from_iter([
                         Value::Function(f),
-                        Value::Integer(ident as i64),
-                        Value::Integer(security::script_slot(lua, owner) as i64),
+                        crate::lua_int(ident as i64),
+                        crate::lua_int(security::script_slot(lua, owner) as i64),
                     ]),
                     None => MultiValue::from_iter([Value::Nil]),
                 })
@@ -8528,7 +8639,17 @@ impl Runtime {
         g.set("__rs_call_action", Value::Nil)?;
         g.set("__rs_get_script_owner", Value::Nil)?;
         // UserGameSettings' values, for its property hooks (domains/services).
-        lua.set_named_registry_value("rs_user_game_settings", g.get::<Table>("__rs_user_game_settings")?)?;
+        let ugs_tbl: Table = g.get("__rs_user_game_settings")?;
+        if rustudio_core::rustudio_settings::classic_thumbstick() {
+            if let Ok(enums) = g.get::<Table>("Enum") {
+                if let Ok(tmm) = enums.get::<Table>("TouchMovementMode") {
+                    if let Ok(thumb) = tmm.get::<Value>("Thumbstick") {
+                        let _ = ugs_tbl.set("TouchMovementMode", thumb);
+                    }
+                }
+            }
+        }
+        lua.set_named_registry_value("rs_user_game_settings", ugs_tbl)?;
         editable::install(lua)?;
         domains::install(lua)?;
         crate::dtmeta::install_all(lua)?;
@@ -8957,6 +9078,48 @@ impl Runtime {
             },
         };
         m.and_then(|r| inst_value(lua, r).ok()).unwrap_or(Value::Nil)
+    }
+
+    /// Creates a fresh per-equip `PlayerMouse` for `Tool.Equipped(mouse)`,
+    /// disconnecting any previous equipped tool's mouse first.
+    pub fn begin_tool_mouse(&self) -> Value {
+        self.end_tool_mouse();
+        let lua = &self.lua;
+        let m = match ext::create_any(lua, "PlayerMouse") {
+            Ok(m) => {
+                if let Ok(mut w) = world(lua) {
+                    w.input.tool_mouse = Some(m);
+                }
+                Some(m)
+            }
+            Err(_) => None,
+        };
+        m.and_then(|r| inst_value(lua, r).ok()).unwrap_or(Value::Nil)
+    }
+
+    /// Disconnects and clears the active `Tool.Equipped` mouse so handlers
+    /// bound to it (e.g. classic Gears' `mouse.Button1Down`) stop firing once
+    /// the tool is unequipped or dropped.
+    pub fn end_tool_mouse(&self) {
+        let lua = &self.lua;
+        let prev = world(lua).ok().and_then(|mut w| w.input.tool_mouse.take());
+        let Some(m) = prev else { return };
+        if let Ok(mut s) = signals(lua) {
+            if let Some(names) = s.conn_names.remove(&m) {
+                for name in names {
+                    let key = (m, name);
+                    if let Some(v) = s.conns.remove(&key) {
+                        for conn in v {
+                            s.forget_connection(&key, conn.owner);
+                        }
+                    }
+                }
+            }
+            s.waiters.retain(|k, _| k.0 != m);
+        }
+        if let Ok(mut w) = world(lua) {
+            w.listening.remove(&m);
+        }
     }
 
     /// Re-anchors pending timers' wall-clock timestamps to now so synchronous
@@ -11313,6 +11476,53 @@ mod tests {
     }
 
     #[test]
+    fn uis_get_keys_pressed_and_cas_mouse_movement_change() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = Side::Client;
+        w.keys_down.insert("LeftShift".into());
+        w.keys_down.insert("X".into());
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local UIS = game:GetService("UserInputService")
+            local CAS = game:GetService("ContextActionService")
+            local pressed = UIS:GetKeysPressed()
+            assert(#pressed == 2, "expected 2 pressed keys, got " .. tostring(#pressed))
+            local names = {}
+            for _, io in ipairs(pressed) do
+                assert(io.UserInputType == Enum.UserInputType.Keyboard)
+                assert(io.UserInputState == Enum.UserInputState.Begin)
+                table.insert(names, io.KeyCode.Name)
+            end
+            table.sort(names)
+            assert(names[1] == "LeftShift" and names[2] == "X", table.concat(names, ","))
+
+            -- MouseMovement Begin before binding must not block dynamically bound
+            -- MouseMovement actions (F3X FreeDragging pattern).
+            __rs_input_event("Begin", "MouseMovement", "Unknown", 10, 10, 0, 0, 0, false)
+            local moves = 0
+            CAS:BindAction("StartDrag", function(_, state)
+                if state == Enum.UserInputState.Begin then
+                    CAS:BindAction("WatchDrag", function(_, mstate)
+                        if mstate == Enum.UserInputState.Change then
+                            moves += 1
+                        end
+                        return Enum.ContextActionResult.Pass
+                    end, false, Enum.UserInputType.MouseMovement)
+                end
+                return Enum.ContextActionResult.Pass
+            end, false, Enum.UserInputType.MouseButton1)
+            __rs_input_event("Begin", "MouseButton1", "Unknown", 10, 10, 0, 0, 0, false)
+            __rs_input_event("Change", "MouseMovement", "Unknown", 20, 15, 0, 10, 5, false)
+            assert(moves == 1, "expected newly bound MouseMovement action to hear Change, got " .. tostring(moves))
+        "#).exec().unwrap();
+        rt.step(1.0 / 60.0);
+        let out = rt.leave().output;
+        assert!(out.iter().all(|(level, _)| *level != Level::Error), "{out:?}");
+    }
+
+    #[test]
     fn input_actions_follow_ui_button_presses() {
         let rt = Runtime::new().unwrap();
         let mut w = World::new(Document::new_place(), RunMode::Play);
@@ -12263,6 +12473,50 @@ mod legacy_tests {
         );
         assert!(
             text.iter().any(|t| t.starts_with("prefix") && t.contains("must start with a valid prefix")),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn require_rbx_alias_resolves_platform_libraries() {
+        assert!(doc::is_service("PlatformLibraries"));
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let pl = d.dom.insert(root, InstanceBuilder::new("PlatformLibraries").with_name("PlatformLibraries"));
+        let rbx = d.dom.insert(pl, InstanceBuilder::new("Folder").with_name("rbx"));
+        let aa = d.dom.insert(
+            rbx,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("AvatarAbilities")
+                .with_property("Source", "return { version = '1.1.0', sub = require('@self/Sub') }".to_string()),
+        );
+        d.dom.insert(
+            aa,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("Sub")
+                .with_property("Source", "return 'ok'".to_string()),
+        );
+        let sss = d.find_child(root, "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("Main").with_property(
+                "Source",
+                "local aa = require('@rbx/AvatarAbilities')\n\
+                 print('rbx', aa.version, aa.sub)\n\
+                 print('miss', select(2, pcall(function() return require('@rbx/DoesNotExist') end)))"
+                    .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.step(1.0 / 60.0);
+        let out = rt.leave().output;
+        let text: Vec<&str> = out.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(text.iter().any(|t| t.starts_with("rbx 1.1.0 ok")), "{text:?}");
+        assert!(
+            text.iter().any(|t| t.starts_with("miss") && t.contains("could not resolve child component \"DoesNotExist\"")),
             "{text:?}"
         );
     }
@@ -13797,6 +14051,7 @@ mod weld_offset_tests {
                 ("ShoulderAccessory".into(), 2003),
                 ("BackAccessory".into(), 2004),
             ],
+            accessory_meta: Vec::new(),
             accessories: Vec::new(),
             body_parts: Vec::new(),
             head: Vec::new(),
@@ -14852,5 +15107,54 @@ mod weld_offset_tests {
         assert!(w.output.iter().all(|(l, _)| *l != Level::Error), "{:?}", w.output);
         assert_eq!(line(&w.output, "HUM"), "1 2 35 0 0", "{:?}", w.output);
         assert_eq!(w.died, vec![hum]);
+    }
+
+    #[test]
+    fn inspect_player_from_user_id_with_ctx_fires_request_or_falls_back() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let sss = d.dom.insert(root, InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService"));
+        let script = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("Test").with_property(
+                "Source",
+                r#"
+                local GuiService = game:GetService("GuiService")
+                local got_id, got_ctx, got_close = 0, "", 0
+                local c1 = GuiService.InspectPlayerFromUserIdWithCtxRequest:Connect(function(uid, ctx)
+                    got_id = uid
+                    got_ctx = ctx
+                end)
+                local c2 = GuiService.CloseInspectMenuRequest:Connect(function()
+                    got_close += 1
+                end)
+                GuiService:InspectPlayerFromUserIdWithCtx(12345, "playerList")
+                GuiService:CloseInspectMenu()
+                task.wait()
+                print("REQ", got_id, got_ctx, got_close)
+                c1:Disconnect()
+                c2:Disconnect()
+
+                -- Without a CoreScript listener, InspectPlayerFromUserIdWithCtx opens the built-in fallback.
+                GuiService:InspectPlayerFromUserIdWithCtx(12345, "playerList")
+                local open_after = GuiService.MenuIsOpen
+                GuiService:CloseInspectMenu()
+                local closed_after = GuiService.MenuIsOpen
+                print("FALLBACK", open_after, closed_after)
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script_as(script, security::CORE);
+        for _ in 0..4 {
+            rt.step(1.0 / 60.0);
+        }
+        let w = rt.leave();
+        assert!(w.output.iter().all(|(l, _)| *l != Level::Error), "{:?}", w.output);
+        assert_eq!(line(&w.output, "REQ"), "12345 playerList 1", "{:?}", w.output);
+        assert_eq!(line(&w.output, "FALLBACK"), "true false", "{:?}", w.output);
     }
 }

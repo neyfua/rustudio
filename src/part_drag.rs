@@ -309,7 +309,7 @@ impl Solid {
             return Geometry { verts, edges, faces };
         }
         if self.kind == MeshKind::CornerWedge {
-            // CornerWedge geometry (apex at +X, +Y, -Z).
+            // Studio getGeometry.txt CornerWedge tables (apex at +X, +Y, -Z).
             let verts = vec![
                 v(1., 1., -1.),
                 v(1., -1., 1.),

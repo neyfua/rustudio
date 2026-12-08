@@ -10,6 +10,7 @@
 
 pub mod client_joints;
 pub mod collision;
+pub mod controller;
 pub mod humanoid;
 pub mod ik;
 pub mod physics;

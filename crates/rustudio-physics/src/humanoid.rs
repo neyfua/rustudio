@@ -371,6 +371,9 @@ pub struct Humanoid {
     pub unstick_gs: f32,
     /// S..0x120: the average contact normal of the last gather.
     pub contact_n: Vec3,
+    /// Driven by a `ControllerManager` (`Humanoid.EvaluateStateMachine == false`)
+    /// rather than the legacy Humanoid state machine.
+    pub controller_manager: bool,
 }
 
 impl Default for Humanoid {
@@ -405,6 +408,7 @@ impl Default for Humanoid {
             unstick_t: 0.0,
             unstick_gs: 0.0,
             contact_n: Vec3::ZERO,
+            controller_manager: false,
         }
     }
 }
@@ -620,6 +624,55 @@ impl Humanoid {
         }
         self.enter(to, from, inp);
         Some((from, to))
+    }
+
+    /// Configure this controller from a Roblox `ControllerManager` and its
+    /// `ActiveController` (`GroundController`, `AirController`, `ClimbController`,
+    /// `SwimController`) when `Humanoid.EvaluateStateMachine == false`.
+    pub fn configure_controller(
+        &mut self,
+        state: State,
+        v_target: Vec3,
+        w_target_y: f32,
+        inp: &FrameIn,
+    ) {
+        self.controller_manager = true;
+        if inp.floor.is_some() {
+            self.air = 0.0;
+        }
+        self.timer -= inp.dt;
+        self.air += inp.dt;
+        self.scale = if inp.scale > EPS { inp.scale } else { 1.0 };
+        if self.state != state {
+            let from = self.state;
+            self.enter(state, from, inp);
+        }
+        self.v_target = v_target;
+        self.w_target_y = w_target_y;
+        match state {
+            State::Running => {
+                self.v_des.y -= self.nudge;
+                self.nudge = 0.0;
+                self.running_base(inp);
+                if inp.dt != 0.0 && self.floor_target_y.is_finite() {
+                    let e = ((self.floor_target_y - inp.root_pos.y) * NUDGE_GAIN).clamp(-NUDGE_MAX, NUDGE_MAX);
+                    if e.abs() > NUDGE_MIN {
+                        self.nudge = e / inp.dt;
+                        self.v_des.y += self.nudge;
+                    }
+                }
+            }
+            State::Climbing => self.running_base(inp),
+            State::Freefall => {
+                self.v_air = self.v_target;
+                self.w_air = Vec3::new(0.0, self.w_target_y, 0.0);
+                self.carry = Vec3::ZERO;
+            }
+            State::Swimming => {
+                self.v_swim = if self.v_target.length() < SWIM_MIN_SPEED { Vec3::ZERO } else { self.v_target };
+            }
+            _ => {}
+        }
     }
 
     /// The state's update, vtable slot 7.
@@ -870,10 +923,15 @@ impl Humanoid {
             let alpha_y = ((w_des + self.floor_w - w).dot(up)) * YAW_GAIN;
             let torque = b.inertia * (up * alpha_y);
             let alpha_c = alpha_y.clamp(-YAW_ALPHA_MAX, YAW_ALPHA_MAX);
-            // Altitude PD.
+            // Altitude PD. Under ControllerManager (`GroundController`), an
+            // upward jump impulse (`BasePart:ApplyImpulse` from AvatarAbilities'
+            // Jumping ability) arrives while GroundController is still active on
+            // the launch frame: never apply downward PD braking against upward
+            // lift-off velocity.
             let mut fpd = 0.0;
             let mut steep = false;
-            if let (Some(f), true) = (floor, self.floor_target_y < f32::INFINITY) {
+            let cm_liftoff = self.controller_manager && !climbing && (v.y - self.floor_v.y) > 1.0;
+            if let (Some(f), true) = (floor, self.floor_target_y < f32::INFINITY && !cm_liftoff) {
                 let s = self.slide;
                 let slide = if s.length_squared() <= EPS || s.y >= SLIDE_Y_MAX {
                     0.0
@@ -1498,5 +1556,72 @@ mod tests {
         }
         assert!(rot.y_axis.y > 0.98, "treading water must recover upright: {:?}", rot.y_axis);
         assert!(w.length() < 0.2, "treading angular velocity should settle: {w:?}");
+    }
+
+    #[test]
+    fn controller_manager_ground_drives_horizontal_and_allows_jump_impulse() {
+        let mut hum = Humanoid::default();
+        let floor = Floor {
+            y: 0.0,
+            point: Vec3::ZERO,
+            normal: Vec3::Y,
+            v: Vec3::ZERO,
+            w: Vec3::ZERO,
+            mu: 0.3,
+            solid: true,
+        };
+        let inp = FrameIn {
+            dt: 1.0 / 60.0,
+            move_dir: Vec3::NEG_Z,
+            move_mag: 1.0,
+            walk_speed: 16.0,
+            auto_rotate: true,
+            camera_relative: None,
+            jump: false,
+            jump_velocity: 0.0,
+            sit: false,
+            has_seat: false,
+            platform_stand: false,
+            dead: false,
+            anchored: false,
+            floor: Some(floor),
+            full_hip: 3.0,
+            cos_max_slope: 89.0_f32.to_radians().cos(),
+            ladder: false,
+            in_water: false,
+            submerged: false,
+            scale: 1.0,
+            root_rot: Mat3::IDENTITY,
+            root_pos: Vec3::new(0.0, 3.0, 0.0),
+            root_v: Vec3::ZERO,
+            root_w: Vec3::ZERO,
+            torso_up: Some(Vec3::Y),
+        };
+        let step = StepIn {
+            floor: Some(floor),
+            full_hip: 3.0,
+            cos_max_slope: inp.cos_max_slope,
+            ladder: false,
+            jump_velocity: 0.0,
+            accel_scale: 1.0,
+            ceiling: false,
+        };
+        hum.configure_controller(State::Running, Vec3::new(0.0, 0.0, 16.0), 4.0, &inp);
+        let b_stand = body(Vec3::new(0.0, 3.0, 0.0), 10.0);
+        let f_walk = hum.force(&b_stand, &step, 1, H);
+        assert!(f_walk.force.z > 100.0, "GroundController should accelerate along MovingDirection: {:?}", f_walk.force);
+        assert!(f_walk.torque.y > 0.0, "GroundController should turn toward FacingDirection: {:?}", f_walk.torque);
+
+        // Upward jump impulse while GroundController is still active must not be braked downward.
+        let mut b_jump = body(Vec3::new(0.0, 2.8, 0.0), 10.0);
+        b_jump.v = Vec3::new(0.0, 50.0, 0.0);
+        let f_jump = hum.force(&b_jump, &step, 1, H);
+        assert!(f_jump.force.y >= -1e-3, "GroundController must not pull downward on upward jump impulse: {:?}", f_jump.force);
+
+        // AirController accelerates horizontally and turns in mid-air.
+        hum.configure_controller(State::Freefall, Vec3::new(16.0, 0.0, 0.0), -3.0, &inp);
+        let f_air = hum.force(&b_jump, &step, 1, H);
+        assert!(f_air.force.x > 100.0, "AirController should steer horizontally: {:?}", f_air.force);
+        assert!(f_air.torque.y < 0.0, "AirController should apply yaw torque: {:?}", f_air.torque);
     }
 }

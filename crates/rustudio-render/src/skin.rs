@@ -583,21 +583,22 @@ pub fn lookup(doc: &Document, part: Ref, base: &Base) -> Arc<Lookup> {
         }
     }
     let _s = rustudio_core::bench::scope("skin_lookup");
-    let mut by_name: HashMap<&str, Ref> = HashMap::new();
-    fn own<'d>(doc: &'d Document, h: Ref, by_name: &mut HashMap<&'d str, Ref>) {
+    let mut own_bones: HashMap<&str, Ref> = HashMap::new();
+    let mut other_bones: HashMap<&str, Ref> = HashMap::new();
+    fn collect_bones<'d>(doc: &'d Document, h: Ref, dst: &mut HashMap<&'d str, Ref>) {
         for i in doc.dom.descendants_of(h) {
             if i.class == "Bone" {
-                by_name.entry(i.name.as_str()).or_insert(i.referent());
+                dst.entry(i.name.as_str()).or_insert(i.referent());
             }
         }
     }
-    own(doc, part, &mut by_name);
+    collect_bones(doc, part, &mut own_bones);
     // Walk the assembly's joints only when some mesh bone has no Bone on
     // `part` itself (the BFS over the model's joints is the costly part).
     let mut rest_map: HashMap<Ref, Xform> = HashMap::new();
     let mut rest_joints: Vec<Ref> = Vec::new();
     let mut part_by_name: HashMap<&str, Ref> = HashMap::new();
-    if base.skin.bones.iter().any(|b| !by_name.contains_key(b.name.as_str())) {
+    if base.skin.bones.iter().any(|b| !own_bones.contains_key(b.name.as_str())) {
         (rest_map, rest_joints) = assembly_rest_poses(doc, part);
         if rest_map.len() > 1 {
             if let Some(i) = doc.dom.get_by_ref(part) {
@@ -607,7 +608,7 @@ pub fn lookup(doc: &Document, part: Ref, base: &Base) -> Arc<Lookup> {
                 if h == part {
                     continue;
                 }
-                own(doc, h, &mut by_name);
+                collect_bones(doc, h, &mut other_bones);
                 if let Some(i) = doc.dom.get_by_ref(h) {
                     part_by_name.entry(i.name.as_str()).or_insert(h);
                 }
@@ -617,8 +618,10 @@ pub fn lookup(doc: &Document, part: Ref, base: &Base) -> Arc<Lookup> {
     let mut bones: Vec<Option<Target>> = Vec::with_capacity(base.skin.bones.len());
     let mut part_rest: Vec<Option<Xform>> = Vec::with_capacity(base.skin.bones.len());
     let mut has_other_part = false;
+    let mut has_bone_target = false;
     for b in &base.skin.bones {
-        if let Some(&r) = by_name.get(b.name.as_str()) {
+        if let Some(&r) = own_bones.get(b.name.as_str()) {
+            has_bone_target = true;
             bones.push(Some(Target::Bone(r)));
             part_rest.push(None);
         } else if let Some(&p) = part_by_name.get(b.name.as_str()) {
@@ -627,13 +630,21 @@ pub fn lookup(doc: &Document, part: Ref, base: &Base) -> Arc<Lookup> {
             }
             bones.push(Some(Target::Part(p)));
             part_rest.push(rest_map.get(&p).map(inv));
+        } else if let Some(&r) = other_bones.get(b.name.as_str()) {
+            has_bone_target = true;
+            bones.push(Some(Target::Bone(r)));
+            part_rest.push(None);
         } else {
             bones.push(None);
             part_rest.push(None);
         }
     }
     let mut deps = face_controls(doc, part);
-    let any = !deps.is_empty() || !by_name.is_empty() || has_other_part || has_bones(doc, part);
+    let any = !deps.is_empty()
+        || !own_bones.is_empty()
+        || has_bone_target
+        || has_other_part
+        || has_bones(doc, part);
     let mut seen: std::collections::HashSet<Ref> = deps.iter().copied().collect();
     for t in bones.iter().flatten() {
         match *t {
@@ -700,6 +711,21 @@ pub fn forget_part(part: Ref) -> Vec<u32> {
         });
     }
     freed
+}
+
+/// Drops all per-part skinning lookups, cached palettes, and deformed GPU mesh
+/// slot bindings (called when switching to a new place and resetting the
+/// renderer's mesh pool).
+pub fn clear_slots() {
+    if let Ok(mut m) = LOOKUPS.lock() {
+        m.clear();
+    }
+    if let Ok(mut m) = LAST.lock() {
+        m.clear();
+    }
+    if let Ok(mut s) = SLOTS.lock() {
+        s.clear();
+    }
 }
 
 /// FACS offsets (bone name → local frame) from the part's FaceControls.
@@ -953,16 +979,30 @@ pub fn origin_of(doc: &Document, part: Ref) -> Vec3 {
     inv(&cf(doc, part, "CFrame")).pos
 }
 
+/// Explicit `InitialSize` or `MeshSize` stored on `part` (ignoring reflection
+/// defaults and zero/non-finite placeholders).
+pub fn initial_size_of(doc: &Document, part: Ref) -> Option<Vec3> {
+    let inst = doc.dom.get_by_ref(part)?;
+    for k in ["InitialSize", "MeshSize"] {
+        if let Some(Variant::Vector3(v)) = inst.properties.get(&rbx_dom_weak::ustr(k)) {
+            let v = Vec3::new(v.x, v.y, v.z);
+            if v.is_finite() && v.min_element() > 1e-4 {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
 /// The part's Size / InitialSize (mesh units → studs), else Size / extent.
 pub fn scale_of(doc: &Document, part: Ref, base: &Base) -> Vec3 {
-    let v = |k: &str| match doc.prop(part, k) {
-        Some(Variant::Vector3(v)) => Some(Vec3::new(v.x, v.y, v.z)),
-        _ => None,
+    let size = match doc.prop(part, "Size") {
+        Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+        _ => base.extent,
     };
-    let size = v("Size").unwrap_or(base.extent);
-    match v("InitialSize").or_else(|| v("MeshSize")) {
-        Some(i) if i.min_element() > 1e-4 => size / i,
-        _ => size / base.extent,
+    match initial_size_of(doc, part) {
+        Some(i) => size / i,
+        None => size / base.extent,
     }
 }
 
@@ -1526,6 +1566,97 @@ mod tests {
         // Both meshes put the seam vertex at the same place.
         let (us, ls) = (upper_rest.apply(up[0]), lower_now.apply(lp[0]));
         assert!(us.abs_diff_eq(ls, 1e-5), "seam gap: upper {us:?} lower {ls:?}");
+    }
+
+    #[test]
+    fn initial_size_ignores_zero_and_falls_back_to_mesh_size() {
+        use rbx_dom_weak::types::Vector3;
+        use rbx_dom_weak::InstanceBuilder;
+
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let p_none = doc.dom.insert(ws, InstanceBuilder::new("MeshPart").with_name("NoInit"));
+        assert_eq!(initial_size_of(&doc, p_none), None);
+
+        let p_zero = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_name("ZeroInit")
+                .with_property("InitialSize", Vector3::new(0.0, 0.0, 0.0))
+                .with_property("MeshSize", Vector3::new(2.0, 4.0, 2.0)),
+        );
+        assert_eq!(initial_size_of(&doc, p_zero), Some(Vec3::new(2.0, 4.0, 2.0)));
+    }
+
+    #[test]
+    fn s15_part_beats_dynamic_head_bone_of_same_name() {
+        use rbx_dom_weak::types::Vector3;
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_core::mesh::{Skin, SkinBone};
+
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let m = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("S15"));
+        let torso = doc.dom.insert(
+            m,
+            InstanceBuilder::new("MeshPart")
+                .with_name("UpperTorso")
+                .with_property("Size", Vector3::new(2.0, 2.0, 1.0))
+                .with_property("CFrame", Xform { pos: Vec3::new(0.0, 2.0, 0.0), rot: Mat3::IDENTITY }.to_cframe()),
+        );
+        let head = doc.dom.insert(
+            m,
+            InstanceBuilder::new("MeshPart")
+                .with_name("Head")
+                .with_property("Size", Vector3::new(1.2, 1.2, 1.2))
+                .with_property("CFrame", Xform { pos: Vec3::new(0.0, 3.6, 0.0), rot: Mat3::IDENTITY }.to_cframe()),
+        );
+        doc.dom.insert(
+            head,
+            InstanceBuilder::new("Bone")
+                .with_name("Head")
+                .with_property("CFrame", Xform { pos: Vec3::new(0.0, -0.2, 0.0), rot: Mat3::from_rotation_x(0.8) }.to_cframe()),
+        );
+        doc.dom.insert(
+            head,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Neck")
+                .with_property("Part0", Variant::Ref(torso))
+                .with_property("Part1", Variant::Ref(head))
+                .with_property("C0", Xform { pos: Vec3::new(0.0, 1.0, 0.0), rot: Mat3::IDENTITY }.to_cframe())
+                .with_property("C1", Xform { pos: Vec3::new(0.0, -0.6, 0.0), rot: Mat3::IDENTITY }.to_cframe()),
+        );
+
+        let base = Base {
+            positions: vec![Vec3::ZERO; 3],
+            normals: vec![Vec3::Y; 3],
+            uvs: vec![Vec2::ZERO; 3],
+            colors: vec![Vec4::ONE; 3],
+            extent: Vec3::new(2.0, 2.0, 1.0),
+            center: Vec3::ZERO,
+            skin: Skin {
+                bones: vec![
+                    SkinBone { name: "UpperTorso".into(), parent: None, pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+                    SkinBone { name: "Head".into(), parent: Some(0), pos: Vec3::new(0.0, 1.6, 0.0), rot: Mat3::IDENTITY },
+                ],
+                corner_bones: vec![[0, 1, 0, 0]; 3],
+                corner_weights: vec![[0.5, 0.5, 0.0, 0.0]; 3],
+                corner_vertex: vec![0, 1, 2],
+                vertex_bones: vec![],
+                vertex_weights: vec![],
+            },
+            firsts: vec![0, 1, 2],
+            corner_unique: vec![0, 1, 2],
+            facs: None,
+            whole: true,
+        };
+        let l = lookup(&doc, torso, &base);
+        assert!(matches!(l.bones[0], Some(Target::Part(p)) if p == torso));
+        assert!(
+            matches!(l.bones[1], Some(Target::Part(p)) if p == head),
+            "UpperTorso's Head bone must bind to sibling Part(Head), not Head's internal Bone: {:?}",
+            l.bones[1]
+        );
     }
 }
 

@@ -233,8 +233,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 
 pub fn write_acts(class: &str, key: &str) -> bool {
     // TestService.Timeout / ExecuteWithStudioRun / NumberOfPlayers steer the
-    // test run.
-    class == "TestService" && matches!(key, "Timeout" | "ExecuteWithStudioRun" | "NumberOfPlayers")
+    // test run; StudioService.Secrets updates local secrets for HttpService:GetSecret.
+    (class == "TestService" && matches!(key, "Timeout" | "ExecuteWithStudioRun" | "NumberOfPlayers"))
+        || (class == "StudioService" && key == "Secrets")
 }
 
 pub fn install(lua: &Lua) -> mlua::Result<()> {

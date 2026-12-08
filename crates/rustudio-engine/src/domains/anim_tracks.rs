@@ -2056,6 +2056,43 @@ pub fn mark_mirrored(lua: &Lua, track: &Value) {
     }
 }
 
+/// Normalizes an animation asset id to its trailing numeric id when present so
+/// `http://www.roblox.com/asset/?id=...` and `rbxassetid://...` compare equal.
+pub fn anim_id_key(id: &str) -> &str {
+    let trimmed = id.trim();
+    let prefix = trimmed.trim_end_matches(|c: char| c.is_ascii_digit());
+    let digits = &trimmed[prefix.len()..];
+    if !digits.is_empty() { digits } else { trimmed }
+}
+
+/// Whether `animator` already has a non-mirrored track (loaded or playing) for
+/// `asset_id`. Used under Server Authority so client-predicted tracks (such as
+/// `humanoidAnimateSAuth`) are not duplicated while server-only tracks (such as
+/// carry/emote animations played solely on the server) still mirror to the
+/// owning client.
+pub fn has_local_track(lua: &Lua, animator: Ref, asset_id: &str) -> bool {
+    let want = anim_id_key(asset_id);
+    if want.is_empty() {
+        return false;
+    }
+    let anim_refs: Vec<Ref> = {
+        let t = tracks(lua);
+        t.all
+            .values()
+            .filter(|s| s.owner == animator && !s.mirrored)
+            .filter_map(|s| opt_inst(&s.anim))
+            .collect()
+    };
+    if anim_refs.is_empty() {
+        return false;
+    }
+    let Ok(w) = crate::runtime::world(lua) else { return false };
+    anim_refs.into_iter().any(|a| {
+        rustudio_render::scene::content_string(w.d().prop(a, "AnimationId"))
+            .is_some_and(|id| anim_id_key(&id) == want)
+    })
+}
+
 /// Marks a server-side track mirrored from a client's character Animator so
 /// `publish` forwards it to every other client without echoing back to `player`.
 pub fn mark_mirrored_from_client(lua: &Lua, track: &Value, player: Ref) {
@@ -2080,6 +2117,7 @@ fn new_track(lua: &Lua, (me, anim, owner, rig, id): (Value, Value, Value, Value,
         .map(|e| crate::ltypes::enum_value(lua, e))
         .transpose()?
         .unwrap_or(Value::Nil);
+    let id_for_dedup = id.clone();
     let st = Track {
         me: Value::Nil,
         anim,
@@ -2109,9 +2147,22 @@ fn new_track(lua: &Lua, (me, anim, owner, rig, id): (Value, Value, Value, Value,
         mirrored: false,
         origin_player: None,
     };
+    let owner_ref = st.owner;
     let mut t = tracks(lua);
     t.all.insert(r, st);
     t.order.push(r);
+    drop(t);
+    // If a predicted client Animator just loaded a local track for an asset
+    // that the server had already mirrored before the client caught up, drop
+    // the mirrored copy so the Animator keeps a single set of tracks.
+    let predicted_client = crate::runtime::world(lua).is_ok_and(|w| {
+        w.side == crate::runtime::Side::Client
+            && w.authority.server
+            && w.predicted.on.contains(&owner_ref)
+    });
+    if predicted_client && !id_for_dedup.is_empty() {
+        crate::anim_replicate::drop_mirrored_for(lua, owner_ref, &id_for_dedup);
+    }
     Ok(())
 }
 

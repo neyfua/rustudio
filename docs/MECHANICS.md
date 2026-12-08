@@ -3109,8 +3109,7 @@ the head, `ticks/own-contact-solve.patch`); pushing a server-owned character (T1
 bodies that are not characters and their 60 Hz stepping (T14); a pushed block lagging its pusher by a tick of
 friction (T10).
 
-## Fire and Smoke (reverse engineered from Studio 0.746)
-
+## Fire and Smoke
 
 | What | Value / Rule | Source |
 |---|---|---|

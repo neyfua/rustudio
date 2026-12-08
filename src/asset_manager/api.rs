@@ -27,6 +27,34 @@ pub async fn fetch_places_async(session: &Session, universe_id: u64) -> Result<V
     api.places_async(universe_id).await.map_err(|e| e.0)
 }
 
+/// Creates a new sub-place inside `universe_id` and sets its name.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn create_place(session: &Session, universe_id: u64, name: &str) -> Result<u64, String> {
+    let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
+    api.create_place(universe_id, name).map_err(|e| e.0)
+}
+
+/// Creates a new sub-place inside `universe_id` and sets its name (browser async).
+#[cfg(target_arch = "wasm32")]
+pub async fn create_place_async(session: &Session, universe_id: u64, name: &str) -> Result<u64, String> {
+    let api = CloudApi::new(session.downloader(), Endpoints::default(), None);
+    api.create_place_async(universe_id, name).await.map_err(|e| e.0)
+}
+
+/// Renames an existing place.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn rename_place(session: &Session, place_id: u64, name: &str) -> Result<(), String> {
+    let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
+    api.rename_place(place_id, name).map_err(|e| e.0)
+}
+
+/// Renames an existing place (browser async).
+#[cfg(target_arch = "wasm32")]
+pub async fn rename_place_async(session: &Session, place_id: u64, name: &str) -> Result<(), String> {
+    let api = CloudApi::new(session.downloader(), Endpoints::default(), None);
+    api.rename_place_async(place_id, name).await.map_err(|e| e.0)
+}
+
 /// Fetches the first page of a user's or group's creations + inventory across
 /// the core Asset Manager asset kinds.
 #[cfg(not(target_arch = "wasm32"))]

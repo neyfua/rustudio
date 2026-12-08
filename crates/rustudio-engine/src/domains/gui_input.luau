@@ -23,6 +23,8 @@ local LM = __rs_lua_methods -- library methods this domain takes over
 -- A service, or nil when the DataModel's copy is gone (GetService can
 -- hand back a destroyed one on a live client).
 local function svc(name)
+    if game == nil then refresh_game() end
+    if game == nil then return nil end
     local ok, s = pcall(game.GetService, game, name)
     if ok and s and pcall(function() return s.Parent end) then return s end
     return game:FindFirstChildOfClass(name)
@@ -293,7 +295,7 @@ for _, n in {
     "SetHardwareSafeAreaInsets", "SetPurchasePromptIsShown", "SetSafeZoneOffsets", "SetUIScaleMultiplier",
     "SetUiMessage", "ToggleGuiIsVisibleForCaptures", "ToggleGuiIsVisibleIfAllowed",
     "OnNotificationDisplayed", "OnNotificationInteraction", "OpenBrowserWindow", "OpenNativeOverlay",
-    "SendUIOcclusionMetricsForQueryRegion", "InspectPlayerFromUserIdWithCtx",
+    "SendUIOcclusionMetricsForQueryRegion",
 } do
     methods["GuiService." .. n] = function() end
 end
@@ -444,9 +446,7 @@ local function open_inspect(title_fn, desc_fn)
         G.inspect_set({ title = tostring(title) .. "'s Avatar", robux = total, items = items, loading = false })
     end)
 end
-methods["GuiService.InspectPlayerFromUserId"] = function(_, id)
-    id = tonumber(id)
-    if id == nil or id <= 0 then error("GuiService:InspectPlayerFromUserId - Got invalid userId.", 0) end
+local function open_inspect_for_user(id)
     local players = svc("Players")
     open_inspect(function()
         local p = players:GetPlayerByUserId(id)
@@ -467,11 +467,43 @@ methods["GuiService.InspectPlayerFromUserId"] = function(_, id)
         return ids
     end)
 end
+methods["GuiService.InspectPlayerFromUserIdWithCtx"] = function(_, id, ctx)
+    id = tonumber(id)
+    if id == nil or id <= 0 then error("GuiService:InspectPlayerFromUserIdWithCtx - Got invalid userId.", 0) end
+    local gs = svc("GuiService")
+    local ctx_str = ctx ~= nil and tostring(ctx) or ""
+    if gs and G.has_handler(gs, "InspectPlayerFromUserIdWithCtxRequest") then
+        fire(gs, "InspectPlayerFromUserIdWithCtxRequest", math.floor(id), ctx_str)
+    else
+        open_inspect_for_user(id)
+    end
+end
+methods["GuiService.InspectPlayerFromUserId"] = function(_, id)
+    id = tonumber(id)
+    if id == nil or id <= 0 then error("GuiService:InspectPlayerFromUserId - Got invalid userId.", 0) end
+    local gs = svc("GuiService")
+    if gs and G.has_handler(gs, "InspectPlayerFromUserIdWithCtxRequest") then
+        fire(gs, "InspectPlayerFromUserIdWithCtxRequest", math.floor(id), "developer")
+    else
+        open_inspect_for_user(id)
+    end
+end
 methods["GuiService.InspectPlayerFromHumanoidDescription"] = function(_, desc, name)
     if not isa(desc, "HumanoidDescription") then error("Unable to cast value to Object", 0) end
-    open_inspect(function() return tostring(name) end, function() return desc end)
+    local gs = svc("GuiService")
+    if gs and G.has_handler(gs, "InspectPlayerFromHumanoidDescriptionRequest") then
+        fire(gs, "InspectPlayerFromHumanoidDescriptionRequest", desc, tostring(name))
+    else
+        open_inspect(function() return tostring(name) end, function() return desc end)
+    end
 end
-methods["GuiService.CloseInspectMenu"] = function() close_inspect() end
+methods["GuiService.CloseInspectMenu"] = function()
+    local gs = svc("GuiService")
+    if gs and G.has_handler(gs, "CloseInspectMenuRequest") then
+        fire(gs, "CloseInspectMenuRequest")
+    end
+    close_inspect()
+end
 get["GuiService.MenuIsOpen"] = function() return next(gs_state.open_menus) ~= nil or gs_state.inspect_open or G.menu_open() end
 local function step_inspect()
     if G.inspect_closed() then close_inspect() end
@@ -952,6 +984,9 @@ local function step_focus()
             if e.button == 0 then
                 io = input_object({ UserInputType = Enum.UserInputType.Keyboard, UserInputState = Enum.UserInputState.Begin,
                     KeyCode = e.enter and Enum.KeyCode.Return or Enum.KeyCode.Escape })
+                if e.enter and svc("UserInputService").TouchEnabled then
+                    fire(e.box, "ReturnPressedFromOnScreenKeyboard")
+                end
             elseif e.button then
                 io = input_object({ UserInputType = Enum.UserInputType["MouseButton" .. e.button],
                     UserInputState = Enum.UserInputState.Begin, Position = Vector3.new(e.x, e.y, 0) })
@@ -1228,6 +1263,8 @@ local function drag_step(kind, x, y)
         drag.start_pos = o.Position
         drag.start_rot = o.Rotation
         drag.x0, drag.y0 = x, y
+        drag.last_x, drag.last_y = x, y
+        drag.rem_x, drag.rem_y = 0, 0
         local dd = detector_of(o)
         drag.dd = dd
         if dd then
@@ -1293,9 +1330,23 @@ local function drag_step(kind, x, y)
         fire(dd, kind == 2 and "DragEnd" or "DragContinue", Vector2.new(x, y))
     elseif o.Draggable then
         if kind == 1 then
-            o.Position = drag.start_pos + UDim2.fromOffset(dx, dy)
+            -- Match Studio's `GuiObject::handleDrag`: incremental integer-offset delta
+            -- on the current `o.Position` with fractional remainder accumulator.
+            if x ~= drag.last_x or y ~= drag.last_y then
+                local ax = (drag.rem_x or 0) + (x - drag.last_x)
+                local ay = (drag.rem_y or 0) + (y - drag.last_y)
+                local ix = math.modf(ax)
+                local iy = math.modf(ay)
+                drag.rem_x = ax - ix
+                drag.rem_y = ay - iy
+                local cur = o.Position
+                o.Position = UDim2.new(cur.X.Scale, cur.X.Offset + ix, cur.Y.Scale, cur.Y.Offset + iy)
+                drag.last_x, drag.last_y = x, y
+            end
         else
-            fire(o, "DragStopped", x, y)
+            local ix = math.modf(x)
+            local iy = math.modf(y)
+            fire(o, "DragStopped", ix, iy)
         end
     end
 end
@@ -1308,7 +1359,7 @@ local function step_drags()
             if e.kind == 2 then drag = nil end
         end
     end
-    if drag and not G.buttons() then
+    if drag and not G.drag_held() then
         local _, _, mx, my = G.view()
         pcall(drag_step, 2, mx, my - 58)
         drag = nil
@@ -2792,39 +2843,50 @@ local mouse_moved = false
 local prompt_key
 local function on_input(state, uit, key, x, y, z, gpe, dx, dy, pointer)
     local mouse = G.mouse()
+    local tool_mouse = G.tool_mouse()
+    local function fire_mice(ev, ...)
+        if mouse then fire(mouse, ev, ...) end
+        if tool_mouse and tool_mouse ~= mouse then fire(tool_mouse, ev, ...) end
+    end
     if uit == "Keyboard" then
         local kc = Enum.KeyCode[key]
-        if kc and not gpe then
+        if kc and (state == "Begin" or state == "End") then
             local down = state == "Begin"
-            if state == "Begin" or state == "End" then
+            -- Never swallow a release of a key we already tracked as held,
+            -- even if focus/hover shifted onto GUI before the key came up.
+            if not gpe or (not down and held[kc]) then
                 actions_input(kc, down)
                 if prompt_key then prompt_key(kc, down) end
             end
         end
-        if mouse and not gpe and (state == "Begin" or state == "End") then
+        if (mouse or tool_mouse) and not gpe and (state == "Begin" or state == "End") then
             local kc2 = Enum.KeyCode[key]
             local ch = kc2 and kc2.Value < 256 and string.char(kc2.Value):lower() or key:lower()
-            fire(mouse, state == "Begin" and "KeyDown" or "KeyUp", ch)
+            fire_mice(state == "Begin" and "KeyDown" or "KeyUp", ch)
         end
         if key == "Space" and state == "Begin" and not gpe then
             fire(svc("UserInputService"), "JumpRequest")
         end
         last_device = "Keyboard"
     elseif mouse_keys[uit] then
-        if not gpe and (state == "Begin" or state == "End") then
-            actions_input(Enum.KeyCode[mouse_keys[uit]], state == "Begin")
+        if state == "Begin" or state == "End" then
+            local kc = Enum.KeyCode[mouse_keys[uit]]
+            local down = state == "Begin"
+            if not gpe or (not down and held[kc]) then
+                actions_input(kc, down)
+            end
         end
         if uit == "MouseButton1" and state == "End" then release_ui_buttons(false) end
         last_device = "Keyboard"
     elseif uit == "MouseMovement" then
         mouse_moved = true
-        if mouse then fire(mouse, "Move") end
+        fire_mice("Move")
         if not gpe then
             analog_input("MousePosition", x, y)
             if (dx or 0) ~= 0 or (dy or 0) ~= 0 then analog_input("MouseDelta", dx, dy) end
         end
     elseif uit == "MouseWheel" then
-        if mouse then fire(mouse, (z or 0) > 0 and "WheelForward" or "WheelBackward") end
+        fire_mice((z or 0) > 0 and "WheelForward" or "WheelBackward")
         -- (InputActions get the wheel as PointerAction does, half of Position.Z
         -- a notch: an estimate kept from before the two were told apart.)
         if not gpe and (z or 0) ~= 0 then analog_input("MouseWheel", pointer or z, 0) end
@@ -2980,7 +3042,11 @@ end
 
 local function step_mouse()
     local mouse = G.mouse()
-    if mouse and not mouse_moved then fire(mouse, "Idle") end
+    local tool_mouse = G.tool_mouse()
+    if not mouse_moved then
+        if mouse then fire(mouse, "Idle") end
+        if tool_mouse and tool_mouse ~= mouse then fire(tool_mouse, "Idle") end
+    end
     mouse_moved = false
 end
 

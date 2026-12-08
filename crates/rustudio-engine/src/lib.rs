@@ -61,3 +61,14 @@ mod attachment_runtime;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "selftest/bridge.rs"]
 mod bridge;
+
+/// Convert an `i64` into a Luau `Value`, using `Value::Integer` when it fits
+/// in `mlua::Integer` (`i64` on 64-bit / wasm32, `i32` on 32-bit native) and
+/// falling back to `Value::Number` (IEEE-754 `f64`, exact up to 2^53) so large
+/// 64-bit IDs never truncate on 32-bit targets.
+#[inline]
+pub fn lua_int(n: i64) -> mlua::Value {
+    mlua::Integer::try_from(n)
+        .map(mlua::Value::Integer)
+        .unwrap_or(mlua::Value::Number(n as f64))
+}

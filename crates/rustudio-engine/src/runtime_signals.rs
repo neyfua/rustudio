@@ -259,13 +259,13 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
     let key = (r, name.to_string());
     let (funcs, waiters, removed) = {
         let Ok(mut s) = signals(lua) else { return };
-        let funcs: Vec<(Function, u8, Option<Ref>)> = s
+        let funcs: Vec<(Function, u8, Option<Ref>, Option<Table>)> = s
             .conns
             .get(&key)
             .map(|v| {
                 v.iter()
                     .filter(|c| c.id <= seq && ((c.ident >= super::security::CORE) == core_only))
-                    .map(|c| (c.func.clone(), c.ident, c.owner))
+                    .map(|c| (c.func.clone(), c.ident, c.owner, c.env.clone()))
                     .collect()
             })
             .unwrap_or_default();
@@ -290,10 +290,11 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
     if removed {
         super::prune_listener(lua, key.0);
     }
-    for (f, ident, owner) in funcs {
+    for (f, ident, owner, env) in funcs {
         let th = domains::assets_cloud::scene::create_thread(lua, f.clone()).inspect(|th| {
             super::security::set(th, ident);
             super::security::set_script(lua, th, owner);
+            crate::globals_parity::set_thread_env(lua, th, env.as_ref());
         });
         match th {
             Ok(th) => resume(lua, &th, args.to_vec()),
@@ -309,16 +310,16 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
 fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
     let (funcs, waiters, removed) = {
         let Ok(mut s) = signals(lua) else { return };
-        let mut funcs: Vec<(Function, u8, Option<Ref>)> = s
+        let mut funcs: Vec<(Function, u8, Option<Ref>, Option<Table>)> = s
             .conns
             .get(key)
-            .map(|v| v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident, c.owner)).collect())
+            .map(|v| v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident, c.owner, c.env.clone())).collect())
             .unwrap_or_default();
         let mut removed = s.remove_connections(key, false, |c| c.once && c.id <= seq);
         if key.1 == "AncestryChanged" {
             if let Some((cutoff, v)) = s.destroyed_ancestry.get(&key.0) {
                 if seq <= *cutoff {
-                    funcs.extend(v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident, c.owner)));
+                    funcs.extend(v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident, c.owner, c.env.clone())));
                     s.remove_connections(key, true, |c| c.once && c.id <= seq);
                 }
             }
@@ -345,11 +346,12 @@ fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
     if world(lua).is_ok_and(|w| w.mode == RunMode::Edit) {
         funcs.reverse();
     }
-    for (f, ident, owner) in funcs {
+    for (f, ident, owner, env) in funcs {
         // A handler runs at its connector's identity and script owner, not the firer's,
         // on a spare thread when there is one (scene::handler_thread).
         let th = domains::assets_cloud::scene::handler_thread(lua, f.clone(), ident).inspect(|(th, _)| {
             super::security::set_script(lua, th, owner);
+            crate::globals_parity::set_thread_env(lua, th, env.as_ref());
         });
         match th {
             Ok((th, reusable)) => {

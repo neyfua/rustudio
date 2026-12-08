@@ -459,7 +459,7 @@ pub fn set_gpu_info(name: &str, backend: &str, driver: &str, driver_info: &str) 
     if let Ok(mut g) = ring().lock() {
         g.set_gpu(name, backend, driver, driver_info);
     }
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         crate::android_telemetry::push(
             "gpu",
@@ -474,7 +474,7 @@ pub fn record_debug(level: &'static str, text: &str) {
     if let Ok(mut g) = ring().lock() {
         g.push(level, text);
     }
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     crate::android_telemetry::push(level, text);
 }
 

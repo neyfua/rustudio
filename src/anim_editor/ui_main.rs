@@ -19,7 +19,7 @@ use crate::anim_editor::ui_dialogs::{
     show_active_dialog, show_inactive_cover, show_start_screen, show_toasts, DialogOutcome,
 };
 use crate::anim_editor::ui_menus::{show_settings_menu, MenuCommand};
-use crate::anim_editor::ui_timeline::TimelineMetrics;
+use crate::anim_editor::ui_timeline::{TimelineMetrics, TIMELINE_RULER_HEIGHT};
 
 /// Per-frame side effects emitted by [`show_animation_editor_panel`] for the host editor.
 #[derive(Debug, Default)]
@@ -126,6 +126,8 @@ pub fn show_animation_editor_panel(
         Rect::from_min_size(left_rect.min, Vec2::new(left_rect.width(), TIMELINE_HEIGHT));
     let mut open_clip_menu_pos: Option<Pos2> = None;
     let mut toggled_clip_menu = false;
+    let mut open_clip_selector_pos: Option<Pos2> = None;
+    let mut toggled_clip_selector = false;
     ui.scope_builder(UiBuilder::new().max_rect(control_rect), |ui| {
         ui.set_clip_rect(control_rect);
         match crate::anim_editor::ui_control_panel::show_control_panel(ui, state, &theme) {
@@ -133,6 +135,10 @@ pub fn show_animation_editor_panel(
             crate::anim_editor::ui_control_panel::ControlPanelAction::OpenClipMenu(pos) => {
                 open_clip_menu_pos = Some(pos);
                 toggled_clip_menu = true;
+            }
+            crate::anim_editor::ui_control_panel::ControlPanelAction::OpenClipSelector(pos) => {
+                open_clip_selector_pos = Some(pos);
+                toggled_clip_selector = true;
             }
             crate::anim_editor::ui_control_panel::ControlPanelAction::PlayheadChanged => {
                 result.needs_rig_step = true;
@@ -143,12 +149,21 @@ pub fn show_animation_editor_panel(
             }
         }
     });
+    let clip_menu_id = ui.id().with("ace_clip_menu_popup");
+    let clip_menu_pos_id = clip_menu_id.with("anchor_pos");
     if toggled_clip_menu {
         state.menus.show_clip_menu = !state.menus.show_clip_menu;
+        if state.menus.show_clip_menu {
+            state.menus.show_clip_selector = false;
+            state.menus.clip_selector_filter.clear();
+            if let Some(pos) = open_clip_menu_pos {
+                ui.data_mut(|d| d.insert_temp(clip_menu_pos_id, pos));
+            }
+        }
     }
-    let clip_menu_id = ui.id().with("ace_clip_menu_popup");
-    let menu_pos =
-        open_clip_menu_pos.unwrap_or_else(|| Pos2::new(control_rect.min.x, control_rect.max.y));
+    let menu_pos = open_clip_menu_pos
+        .or_else(|| ui.data(|d| d.get_temp::<Pos2>(clip_menu_pos_id)))
+        .unwrap_or_else(|| Pos2::new(control_rect.min.x, control_rect.max.y));
     let mut clip_menu_open = state.menus.show_clip_menu;
     let mut close_clip_menu = false;
     egui::Popup::new(
@@ -158,9 +173,12 @@ pub fn show_animation_editor_panel(
         ui.layer_id(),
     )
     .kind(egui::PopupKind::Menu)
+    .layout(egui::Layout::top_down_justified(egui::Align::Min))
+    .style(egui::containers::menu::menu_style)
     .open_bool(&mut clip_menu_open)
     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
     .show(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         if let Some(cmd) = crate::anim_editor::ui_menus::show_animation_clip_menu(ui, state) {
             result.menu_cmd = Some(cmd);
             close_clip_menu = true;
@@ -169,12 +187,58 @@ pub fn show_animation_editor_panel(
     });
     state.menus.show_clip_menu = clip_menu_open && !close_clip_menu;
 
-    let track_list_rect = Rect::from_min_max(
-        Pos2::new(left_rect.min.x, control_rect.max.y),
-        left_rect.max,
-    );
-    ui.scope_builder(UiBuilder::new().max_rect(track_list_rect), |ui| {
-        match crate::anim_editor::ui_tracklist::show_track_list(ui, state, &theme, TRACK_HEIGHT) {
+    let clip_selector_id = ui.id().with("ace_clip_selector_popup");
+    let clip_selector_pos_id = clip_selector_id.with("anchor_pos");
+    if toggled_clip_selector {
+        state.menus.show_clip_selector = !state.menus.show_clip_selector;
+        if state.menus.show_clip_selector {
+            state.menus.show_clip_menu = false;
+            state.menus.clip_selector_filter.clear();
+            if let Some(pos) = open_clip_selector_pos {
+                ui.data_mut(|d| d.insert_temp(clip_selector_pos_id, pos));
+            }
+        }
+    }
+    let selector_pos = open_clip_selector_pos
+        .or_else(|| ui.data(|d| d.get_temp::<Pos2>(clip_selector_pos_id)))
+        .unwrap_or_else(|| Pos2::new(control_rect.min.x + 2.0, control_rect.max.y));
+    let mut clip_selector_open = state.menus.show_clip_selector;
+    let mut close_clip_selector = false;
+    egui::Popup::new(
+        clip_selector_id,
+        ui.ctx().clone(),
+        egui::PopupAnchor::Position(selector_pos),
+        ui.layer_id(),
+    )
+    .kind(egui::PopupKind::Menu)
+    .open_bool(&mut clip_selector_open)
+    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+    .show(|ui| {
+        let sel_out =
+            crate::anim_editor::ui_menus::show_animation_clip_selector(ui, state, &theme);
+        if let Some(cmd) = sel_out.cmd {
+            result.menu_cmd = Some(cmd);
+        }
+        if sel_out.close {
+            close_clip_selector = true;
+            ui.close();
+        }
+    });
+    state.menus.show_clip_selector = clip_selector_open && !close_clip_selector;
+    if !state.menus.show_clip_selector {
+        state.menus.clip_selector_filter.clear();
+    }
+
+    // In wide panels, place the mode/tool pills in the top 24px bar right of
+    // ControlPanel so the timeline ruler stays a compact 22px strip instead of
+    // stretching across 48px. On narrow panels, keep the pills in Column 1.
+    let wide_top_bar = center_rect.width() >= 250.0;
+    let ruler_h = TIMELINE_RULER_HEIGHT;
+
+    let mut apply_tracklist_action =
+        |act: crate::anim_editor::ui_tracklist::TrackListAction,
+         state: &mut EditorState,
+         result: &mut PanelFrameResult| match act {
             crate::anim_editor::ui_tracklist::TrackListAction::None
             | crate::anim_editor::ui_tracklist::TrackListAction::SelectionChanged => {}
             crate::anim_editor::ui_tracklist::TrackListAction::ValueEdited
@@ -201,16 +265,32 @@ pub fn show_animation_editor_panel(
             crate::anim_editor::ui_tracklist::TrackListAction::ToggleFaceControls => {
                 state.facs.show_panel = !state.facs.show_panel;
             }
-        }
+        };
+
+    let track_list_rect = Rect::from_min_max(
+        Pos2::new(left_rect.min.x, control_rect.max.y),
+        left_rect.max,
+    );
+    ui.scope_builder(UiBuilder::new().max_rect(track_list_rect), |ui| {
+        let act = crate::anim_editor::ui_tracklist::show_track_list(
+            ui,
+            state,
+            &theme,
+            TRACK_HEIGHT,
+            ruler_h,
+            !wide_top_bar,
+        );
+        apply_tracklist_action(act, state, &mut result);
     });
 
     // ------------------------------------------------------------------------
-    // Column 2: Draggable TrackListBorder splitter (2px visual / 5px hit area)
+    // Column 2: Draggable TrackListBorder splitter (2px visual / wider touch hit area)
     // ------------------------------------------------------------------------
     ui.painter().rect_filled(splitter_rect, 0.0, theme.border);
+    let touch_pad = if rustudio_core::rustudio_settings::mobile_ui() { 11.0 } else { 2.0 };
     let splitter_hit = Rect::from_min_max(
-        Pos2::new(splitter_rect.min.x - 2.0, splitter_rect.min.y),
-        Pos2::new(splitter_rect.max.x + 1.0, splitter_rect.max.y),
+        Pos2::new(splitter_rect.min.x - touch_pad, splitter_rect.min.y),
+        Pos2::new(splitter_rect.max.x + touch_pad, splitter_rect.max.y),
     );
     let split_resp = ui.interact(
         splitter_hit,
@@ -226,13 +306,46 @@ pub fn show_animation_editor_panel(
     }
 
     // ------------------------------------------------------------------------
-    // Column 3: TimelineHeader + (DopeSheet | CurveEditor) + ScaleControls + Scrubber + ZoomBar
+    // Column 3: Top Mode Toolbar (wide) + Compact TimelineHeader + Body + ZoomBar
     // ------------------------------------------------------------------------
-    // Match Column 1's combined ControlPanel (TIMELINE_HEIGHT) + TrackList header toolbar (TIMELINE_HEIGHT)
-    // so Events, Summary, and every Track row align 1:1 horizontally across TrackList and DopeSheet.
+    let timeline_top = if wide_top_bar {
+        let mode_bar_rect = Rect::from_min_size(
+            center_rect.min,
+            Vec2::new(center_rect.width(), TIMELINE_HEIGHT),
+        );
+        ui.scope_builder(UiBuilder::new().max_rect(mode_bar_rect), |ui| {
+            ui.set_clip_rect(mode_bar_rect);
+            let act = crate::anim_editor::ui_tracklist::show_mode_toolbar(
+                ui,
+                mode_bar_rect.width(),
+                mode_bar_rect.height(),
+                theme.background,
+                state,
+                &theme,
+            );
+            apply_tracklist_action(act, state, &mut result);
+        });
+        mode_bar_rect.max.y
+    } else if state.editor_mode == EditorMode::Curves {
+        // CurveEditor doesn't need 1:1 row alignment with DopeSheet rows.
+        center_rect.min.y
+    } else {
+        // Narrow DopeSheet: keep top spacer aligned with ControlPanel so Events/Summary/Tracks align 1:1.
+        let spacer_rect = Rect::from_min_size(
+            center_rect.min,
+            Vec2::new(center_rect.width(), TIMELINE_HEIGHT),
+        );
+        ui.painter().rect_filled(spacer_rect, 0.0, theme.background);
+        ui.painter().line_segment(
+            [spacer_rect.left_bottom(), spacer_rect.right_bottom()],
+            Stroke::new(1.0, theme.border),
+        );
+        spacer_rect.max.y
+    };
+
     let timeline_rect = Rect::from_min_size(
-        center_rect.min,
-        Vec2::new(center_rect.width(), TIMELINE_HEIGHT * 2.0),
+        Pos2::new(center_rect.min.x, timeline_top),
+        Vec2::new(center_rect.width(), ruler_h),
     );
     let zoom_bar_rect = Rect::from_min_max(
         Pos2::new(
@@ -316,8 +429,8 @@ pub fn show_animation_editor_panel(
         }
     }
 
-    // Scrubber vertical line + head overlay
-    draw_scrubber_overlay(ui, center_rect, body_rect, state, &metrics, &theme);
+    // Scrubber vertical line + head overlay (anchored to the compact timeline ruler)
+    draw_scrubber_overlay(ui, timeline_rect, body_rect, state, &metrics, &theme);
 
     // Horizontal ZoomBar at bottom of center column
     ui.scope_builder(UiBuilder::new().max_rect(zoom_bar_rect), |ui| {
@@ -325,11 +438,11 @@ pub fn show_animation_editor_panel(
     });
 
     // ------------------------------------------------------------------------
-    // Column 4: SettingsButton gear icon + Vertical track scrollbar
+    // Column 4: Compact SettingsButton gear icon + Vertical track scrollbar
     // ------------------------------------------------------------------------
     let settings_btn_rect = Rect::from_min_size(
         right_strip_rect.min,
-        Vec2::new(SCROLL_BAR_SIZE, TIMELINE_HEIGHT * 2.0),
+        Vec2::new(SCROLL_BAR_SIZE, TIMELINE_HEIGHT),
     );
     let settings_resp = ui.put(
         settings_btn_rect,
@@ -343,11 +456,24 @@ pub fn show_animation_editor_panel(
             show_settings_menu(ui, state);
         });
 
+    if timeline_rect.max.y > settings_btn_rect.max.y {
+        let cap_rect = Rect::from_min_max(
+            Pos2::new(right_strip_rect.min.x, settings_btn_rect.max.y),
+            Pos2::new(right_strip_rect.max.x, timeline_rect.max.y),
+        );
+        ui.painter().rect_filled(cap_rect, 0.0, theme.timeline_bg);
+        ui.painter().line_segment(
+            [cap_rect.left_bottom(), cap_rect.right_bottom()],
+            Stroke::new(1.0, theme.border),
+        );
+    }
+
+    let vscroll_top = settings_btn_rect.max.y.max(timeline_rect.max.y);
     let vscroll_rect = Rect::from_min_max(
-        Pos2::new(right_strip_rect.min.x, settings_btn_rect.max.y),
+        Pos2::new(right_strip_rect.min.x, vscroll_top),
         Pos2::new(
             right_strip_rect.max.x,
-            (right_strip_rect.max.y - SCROLL_BAR_SIZE).max(settings_btn_rect.max.y),
+            (right_strip_rect.max.y - SCROLL_BAR_SIZE).max(vscroll_top),
         ),
     );
     if state.editor_mode == EditorMode::DopeSheet {
@@ -611,7 +737,7 @@ fn find_adjacent_summary_tick(state: &EditorState, forward: bool) -> Option<Tick
 
 fn draw_scrubber_overlay(
     ui: &Ui,
-    center_rect: Rect,
+    timeline_rect: Rect,
     body_rect: Rect,
     state: &EditorState,
     metrics: &TimelineMetrics,
@@ -623,22 +749,22 @@ fn draw_scrubber_overlay(
     }
 
     let pad = metrics.left_pad;
-    let usable_w = (center_rect.width() - metrics.left_pad - metrics.right_pad).max(1.0);
+    let usable_w = (timeline_rect.width() - metrics.left_pad - metrics.right_pad).max(1.0);
     let span = (metrics.end_tick - metrics.start_tick).max(1) as f32;
-    let x = center_rect.min.x + pad + ((playhead - metrics.start_tick) as f32 / span) * usable_w;
+    let x = timeline_rect.min.x + pad + ((playhead - metrics.start_tick) as f32 / span) * usable_w;
 
     let painter = ui.painter_at(Rect::from_min_max(
-        center_rect.min,
-        Pos2::new(center_rect.max.x, body_rect.max.y),
+        timeline_rect.min,
+        Pos2::new(timeline_rect.max.x, body_rect.max.y),
     ));
 
-    // Scrubber head (5x5 inverted triangle/pentagon at top of timeline)
+    // Compact scrubber head pentagon at top of the timeline ruler
     let head_pts = vec![
-        Pos2::new(x - 4.0, center_rect.min.y + 1.0),
-        Pos2::new(x + 4.0, center_rect.min.y + 1.0),
-        Pos2::new(x + 4.0, center_rect.min.y + 7.0),
-        Pos2::new(x, center_rect.min.y + 12.0),
-        Pos2::new(x - 4.0, center_rect.min.y + 7.0),
+        Pos2::new(x - 4.0, timeline_rect.min.y + 1.0),
+        Pos2::new(x + 4.0, timeline_rect.min.y + 1.0),
+        Pos2::new(x + 4.0, timeline_rect.min.y + 5.5),
+        Pos2::new(x, timeline_rect.min.y + 9.5),
+        Pos2::new(x - 4.0, timeline_rect.min.y + 5.5),
     ];
     painter.add(egui::Shape::convex_polygon(
         head_pts,
@@ -649,7 +775,7 @@ fn draw_scrubber_overlay(
     // 1px vertical scrubber line
     painter.line_segment(
         [
-            Pos2::new(x, center_rect.min.y + 11.0),
+            Pos2::new(x, timeline_rect.min.y + 9.0),
             Pos2::new(x, body_rect.max.y),
         ],
         Stroke::new(1.0, theme.scrubber),

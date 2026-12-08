@@ -13,6 +13,7 @@
   <link data-trunk rel="copy-file" href="apple-touch-icon.png" />
   <link data-trunk rel="copy-file" href="manifest.webmanifest" />
   <link data-trunk rel="copy-file" href="../assets/icons/rustudio-512.png" />
+  <link data-trunk rel="copy-file" href="android-og.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
   <link rel="manifest" href="./manifest.webmanifest" />
   <link data-trunk rel="rust" href="../crates/rustudio-web/Cargo.toml" data-bin="rustudio-web" data-cargo-profile-release="release-web" data-wasm-opt="3" data-wasm-opt-params="--enable-simd --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-exception-handling --enable-reference-types --enable-multivalue --enable-mutable-globals" />
@@ -74,6 +75,7 @@
           const isTouch = ("ontouchstart" in window) || (navigator.maxTouchPoints > 0);
           if (isTouch) {
             let lastBsHandledAt = 0;
+            let lastEnterHandledAt = 0;
             let hasZwsSentinel = false;
             const seedZws = () => {
               if (document.activeElement === el && el.value === "") {
@@ -105,6 +107,31 @@
               synth.__rswSyntheticBs = true;
               el.dispatchEvent(synth);
             };
+            const fireSyntheticEnter = () => {
+              const now = performance.now();
+              if (now - lastEnterHandledAt < 35) return;
+              lastEnterHandledAt = now;
+              for (const type of ["keydown", "keyup"]) {
+                const synth = new KeyboardEvent(type, {
+                  key: "Enter",
+                  code: "Enter",
+                  keyCode: 13,
+                  which: 13,
+                  bubbles: true,
+                  cancelable: true,
+                });
+                try {
+                  if (synth.keyCode !== 13) {
+                    Object.defineProperty(synth, "keyCode", { get: () => 13 });
+                  }
+                  if (synth.which !== 13) {
+                    Object.defineProperty(synth, "which", { get: () => 13 });
+                  }
+                } catch {}
+                synth.__rswSyntheticEnter = true;
+                el.dispatchEvent(synth);
+              }
+            };
             el.addEventListener("focus", () => {
               inputBlurredFlag = false;
               queueMicrotask(seedZws);
@@ -118,8 +145,15 @@
               }
             }, true);
             el.addEventListener("keydown", (e) => {
-              if (e.__rswSyntheticBs) return;
-              if (e.key === "Backspace" && e.keyCode !== 0 && e.keyCode !== 229) {
+              if (e.__rswSyntheticBs || e.__rswSyntheticEnter) return;
+              if (e.key === "Enter") {
+                lastEnterHandledAt = performance.now();
+                queueMicrotask(seedZws);
+              } else if (e.keyCode === 13) {
+                e.preventDefault();
+                fireSyntheticEnter();
+                queueMicrotask(seedZws);
+              } else if (e.key === "Backspace" && e.keyCode !== 0 && e.keyCode !== 229) {
                 lastBsHandledAt = performance.now();
                 // eframe already cleared el.value = "" synchronously in its earlier
                 // bubble listener; re-seed synchronously before dispatchEvent returns
@@ -132,6 +166,13 @@
             }, false);
             el.addEventListener("beforeinput", (e) => {
               const t = e.inputType || "";
+              if (t === "insertLineBreak" || t === "insertParagraph") {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                fireSyntheticEnter();
+                queueMicrotask(seedZws);
+                return;
+              }
               if ((t === "deleteContentBackward" || t === "deleteWordBackward") && el.value === ZWS) {
                 e.preventDefault();
                 e.stopImmediatePropagation();
@@ -147,6 +188,14 @@
             document.addEventListener("input", (e) => {
               if (e.target !== el) return;
               const t = e.inputType || "";
+              if (t === "insertLineBreak" || t === "insertParagraph") {
+                if (el.value.replaceAll(ZWS, "") === "" || el.value.includes("\n") || el.value.includes("\r")) {
+                  el.value = "";
+                  fireSyntheticEnter();
+                  queueMicrotask(seedZws);
+                  return;
+                }
+              }
               if ((t === "deleteContentBackward" || t === "deleteWordBackward") && el.value === "") {
                 if (hasZwsSentinel) {
                   const now = performance.now();
@@ -2396,29 +2445,96 @@
         else navigator.vibrate(16);
       } catch {}
     };
-    window.__rswCopyText = (text) => {
+    const rswShowCopySheet = (text) => {
       try {
-        if (navigator.clipboard && window.isSecureContext) {
-          navigator.clipboard.writeText(text).catch(() => {});
-          return true;
-        }
-      } catch {}
+        const existing = document.getElementById("rsw-copy-sheet");
+        if (existing) existing.remove();
+        const bar = document.createElement("div");
+        bar.id = "rsw-copy-sheet";
+        bar.style.cssText =
+          "position:fixed;left:12px;right:12px;bottom:max(16px,env(safe-area-inset-bottom));z-index:2147483647;" +
+          "background:#1e222b;color:#f3f5f9;border:1px solid #3c4456;border-radius:10px;padding:10px 12px;" +
+          "display:flex;align-items:center;gap:10px;box-shadow:0 10px 28px rgba(0,0,0,0.55);" +
+          "font:13px/1.35 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;";
+        const preview = document.createElement("input");
+        preview.type = "text";
+        preview.readOnly = true;
+        preview.value = text;
+        preview.style.cssText =
+          "flex:1;min-width:0;background:#11141a;color:#e6eaf2;border:1px solid #2e3545;border-radius:6px;" +
+          "padding:7px 8px;font:12px ui-monospace,SFMono-Regular,Menlo,monospace;";
+        preview.addEventListener("focus", () => preview.select());
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = "Copy";
+        btn.style.cssText =
+          "background:#00a2ff;color:#fff;border:0;border-radius:6px;padding:8px 14px;font-weight:600;font-size:13px;flex-shrink:0;";
+        const closeBtn = document.createElement("button");
+        closeBtn.type = "button";
+        closeBtn.textContent = "✕";
+        closeBtn.style.cssText =
+          "background:transparent;color:#9aa3b5;border:0;padding:6px 8px;font-size:15px;flex-shrink:0;";
+        const dismiss = () => { if (bar.parentNode) bar.remove(); };
+        closeBtn.addEventListener("click", dismiss);
+        btn.addEventListener("click", () => {
+          let ok = false;
+          try {
+            preview.focus();
+            preview.select();
+            preview.setSelectionRange(0, text.length);
+            ok = document.execCommand("copy");
+          } catch {}
+          if (!ok && navigator.clipboard && window.isSecureContext) {
+            navigator.clipboard.writeText(text).then(() => {
+              btn.textContent = "Copied!";
+              setTimeout(dismiss, 900);
+            }).catch(() => {});
+            return;
+          }
+          btn.textContent = ok ? "Copied!" : "Select & Copy";
+          if (ok) setTimeout(dismiss, 900);
+        });
+        bar.appendChild(preview);
+        bar.appendChild(btn);
+        bar.appendChild(closeBtn);
+        document.body.appendChild(bar);
+      } catch {
+        try { window.prompt("Copy text:", text); } catch {}
+      }
+    };
+    const rswExecCommandCopy = (text) => {
       try {
         const ta = document.createElement("textarea");
         ta.value = text;
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
+        ta.setAttribute("readonly", "");
+        ta.style.cssText = "position:fixed;top:0;left:0;width:2px;height:2px;opacity:0;";
         document.body.appendChild(ta);
         ta.focus();
         ta.select();
+        ta.setSelectionRange(0, text.length);
         const ok = document.execCommand("copy");
         ta.remove();
-        if (!ok) window.prompt("Copy Rustudio layout share code:", text);
         return ok;
       } catch {
-        window.prompt("Copy Rustudio layout share code:", text);
         return false;
       }
+    };
+    window.__rswCopyText = (text) => {
+      // On iOS Safari, navigator.clipboard.writeText rejects with NotAllowedError
+      // when invoked from requestAnimationFrame (outside a live DOM click gesture).
+      // Fall back to execCommand and, if Safari still blocks it, show a native
+      // DOM copy bar whose button fires inside a real user gesture.
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          navigator.clipboard.writeText(text).catch(() => {
+            if (!rswExecCommandCopy(text)) rswShowCopySheet(text);
+          });
+          return true;
+        }
+      } catch {}
+      if (rswExecCommandCopy(text)) return true;
+      rswShowCopySheet(text);
+      return false;
     };
     window.__rswPromptPaste = () => {
       return window.prompt("Paste from clipboard:") || "";

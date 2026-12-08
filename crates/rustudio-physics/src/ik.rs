@@ -1,6 +1,7 @@
-//! Studio Physical Dragger IK solver (`Workspace:IKMoveTo`).
+//! Studio Physical Dragger IK solver (`Workspace:IKMoveTo` / `RBX::IKDragger`).
 //!
-//! Matches Studio's IK dragger behavior:
+//! Reverse-engineered directly from Roblox Studio (`IKDragger::initWithParts`,
+//! `IKDragger::moveTo`, `IKDragger::solve`, `stepIk`, `setIKConfig`):
 //! - Rigid assemblies are built from enabled rigid joints (`Weld`, `WeldConstraint`,
 //!   `Motor6D`, `RigidConstraint`, `Snap`, `Glue`, kinematic `AnimationConstraint`)
 //!   plus temporary movement welds uniting the dragged selection.
@@ -319,8 +320,8 @@ fn ik_level_cfg() -> LevelCfg {
     cfg.slop_max = 0.01;
     cfg.slop_min = 0.01;
     cfg.slop_spin = 1e-4;
-    cfg.c_v = 0.999;
-    cfg.c_p = 0.999;
+    cfg.c_v = f32::from_bits(0x3f7fbe77); // 0.999
+    cfg.c_p = f32::from_bits(0x3f7fbe77); // 0.999
     cfg.ang_factor = 0.3;
     cfg.warm = false;
     cfg.store = false;

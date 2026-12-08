@@ -95,7 +95,11 @@ function resolveStaticFile(rel) {
     } catch {}
     return null;
   }
-  const dirs = isStudioPackPath(rel) ? STUDIO_PACKS_DIRS : [DIST];
+  const dirs = isStudioPackPath(rel)
+    ? STUDIO_PACKS_DIRS
+    : rel === "android-og.png"
+      ? [DIST, path.join(ROOT, "web")]
+      : [DIST];
   for (const baseDir of dirs) {
     const full = path.resolve(baseDir, rel);
     if (!isInsideDir(baseDir, full)) continue;
@@ -276,6 +280,190 @@ async function handleRbxProxy(req, res, rawUrl) {
   }
 }
 
+const LINK_PREVIEW_BOT_RE =
+  /\b(Discordbot|Twitterbot|Slackbot|TelegramBot|WhatsApp|facebookexternalhit|Facebot|LinkedInBot|Embedly|Applebot|SkypeUriPreview|vkShare|Pinterest|Snapchat|Iframely|Bluesky|BskyBot|Synapse|Matrix)\b/i;
+
+function isLinkPreviewBot(req) {
+  return LINK_PREVIEW_BOT_RE.test(String(req.headers["user-agent"] || ""));
+}
+
+function escapeHtmlAttr(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+    .replace(/\r?\n/g, "&#10;");
+}
+
+function requestPublicOrigin(req) {
+  const configured = process.env.PUBLIC_ORIGIN || process.env.MCP_PUBLIC_ORIGIN;
+  if (configured) return String(configured).replace(/\/+$/, "");
+  const host = String(req.headers["x-forwarded-host"] || req.headers.host || "web.rustudio.org")
+    .split(",")[0]
+    .trim();
+  const protoHeader = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+  let proto = protoHeader === "https" || protoHeader === "http" ? protoHeader : "";
+  if (!proto && req.headers["cf-visitor"]) {
+    try {
+      const cfv = JSON.parse(String(req.headers["cf-visitor"]));
+      if (cfv?.scheme === "https" || cfv?.scheme === "http") proto = cfv.scheme;
+    } catch {}
+  }
+  if (!proto) {
+    const isLocal = /^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host);
+    proto = req.socket?.encrypted || !isLocal ? "https" : "http";
+  }
+  return `${proto}://${host}`;
+}
+
+function readAndroidManifest() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(ANDROID_DIR, "latest.json"), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function formatBytesMb(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function buildAndroidEmbedMeta(req, urlPath, manifest, fallbackApkStat) {
+  const origin = requestPublicOrigin(req);
+  const apks = manifest?.apks && typeof manifest.apks === "object" ? manifest.apks : {};
+  const abi = apks["arm64-v8a"] ? "arm64-v8a" : Object.keys(apks)[0] || "arm64-v8a";
+  const apk = apks[abi] || null;
+  const rawTarget = apk?.url || manifest?.page || manifest?.url;
+  const target = typeof rawTarget === "string" && rawTarget.trim() ? rawTarget.trim() : null;
+
+  const version = typeof manifest?.version === "string" && manifest.version.trim() ? manifest.version.trim() : null;
+  let buildNum = null;
+  const nameMatch = typeof apk?.name === "string" ? /-b(\d+)-/i.exec(apk.name) : null;
+  if (nameMatch) {
+    buildNum = Number(nameMatch[1]);
+  } else if (Number.isInteger(manifest?.version_code) && manifest.version_code > 0) {
+    const rem = manifest.version_code % 1000;
+    if (rem > 0) buildNum = rem;
+  }
+  const sizeStr = formatBytesMb(apk?.size || fallbackApkStat?.size);
+
+  const authorParts = ["Official Android Build"];
+  if (version) {
+    authorParts.push(buildNum ? `v${version} (Build ${buildNum})` : `v${version}`);
+  }
+  if (sizeStr) authorParts.push(sizeStr);
+  if (abi) authorParts.push(abi);
+
+  const rawNotes = typeof manifest?.notes === "string" ? manifest.notes.replace(/\s+/g, " ").trim() : "";
+  const notes = rawNotes.length > 180 ? `${rawNotes.slice(0, 179).trimEnd()}…` : rawNotes;
+
+  const title = "Rustudio — Official APK Download";
+  const description = notes
+    ? `Direct download for the official signed Rustudio Android APK.\n\nLatest: ${notes}`
+    : "Direct download for the official signed Rustudio Android APK — native Roblox Studio built in Rust for Android.";
+
+  const canonicalUrl = `${origin}${urlPath === "/android" || urlPath === "/android/" ? "/android/latest.apk" : urlPath}`;
+  const oembedUrl = `${origin}/android/oembed.json`;
+
+  let imageUrl = `${origin}/rustudio-512.png`;
+  let imageWidth = 512;
+  let imageHeight = 512;
+  let twitterCard = "summary";
+  const ogFile = resolveStaticFile("android-og.png");
+  if (ogFile) {
+    try {
+      const st = fs.statSync(ogFile);
+      const rev = `${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}`;
+      imageUrl = `${origin}/android-og.png?v=${rev}`;
+    } catch {
+      imageUrl = `${origin}/android-og.png`;
+    }
+    imageWidth = 1200;
+    imageHeight = 630;
+    twitterCard = "summary_large_image";
+  }
+
+  return {
+    origin,
+    target,
+    title,
+    description,
+    authorName: authorParts.join(" · "),
+    canonicalUrl,
+    oembedUrl,
+    imageUrl,
+    imageWidth,
+    imageHeight,
+    twitterCard,
+  };
+}
+
+function sendAndroidEmbedHtml(req, res, urlPath, manifest, fallbackApkStat = null) {
+  const m = buildAndroidEmbedMeta(req, urlPath, manifest, fallbackApkStat);
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeHtmlAttr(m.title)}</title>
+  <meta name="theme-color" content="#26BDFD" />
+  <meta name="description" content="${escapeHtmlAttr(m.description)}" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Rustudio" />
+  <meta property="og:title" content="${escapeHtmlAttr(m.title)}" />
+  <meta property="og:description" content="${escapeHtmlAttr(m.description)}" />
+  <meta property="og:url" content="${escapeHtmlAttr(m.canonicalUrl)}" />
+  <meta property="og:image" content="${escapeHtmlAttr(m.imageUrl)}" />
+  <meta property="og:image:secure_url" content="${escapeHtmlAttr(m.imageUrl)}" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="${m.imageWidth}" />
+  <meta property="og:image:height" content="${m.imageHeight}" />
+  <meta property="og:image:alt" content="${escapeHtmlAttr(m.title)}" />
+  <meta name="twitter:card" content="${m.twitterCard}" />
+  <meta name="twitter:title" content="${escapeHtmlAttr(m.title)}" />
+  <meta name="twitter:description" content="${escapeHtmlAttr(m.description)}" />
+  <meta name="twitter:image" content="${escapeHtmlAttr(m.imageUrl)}" />
+  <link rel="alternate" type="application/json+oembed" href="${escapeHtmlAttr(m.oembedUrl)}" title="${escapeHtmlAttr(m.title)}" />
+</head>
+<body>
+  <p>${escapeHtmlAttr(m.title)}</p>
+</body>
+</html>
+`;
+  const payload = Buffer.from(html, "utf8");
+  res.writeHead(200, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Content-Length": payload.length,
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+    Vary: "User-Agent",
+  });
+  res.end(req.method === "HEAD" ? undefined : payload);
+}
+
+function sendAndroidOembedJson(req, res, manifest) {
+  const m = buildAndroidEmbedMeta(req, "/android/latest.apk", manifest, null);
+  const payload = Buffer.from(
+    JSON.stringify({
+      version: "1.0",
+      type: "link",
+      provider_name: "Rustudio",
+      provider_url: m.origin,
+      author_name: m.authorName,
+      author_url: `${m.origin}/android/latest.apk`,
+    }),
+    "utf8",
+  );
+  res.writeHead(200, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": payload.length,
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+  });
+  res.end(req.method === "HEAD" ? undefined : payload);
+}
+
 const mcpRelay = createMcpRelay({
   publicOrigin: process.env.MCP_PUBLIC_ORIGIN || undefined,
 });
@@ -376,20 +564,31 @@ function handle(req, res) {
     res.end();
     return;
   }
+  if (urlPath === "/android/oembed.json") {
+    sendAndroidOembedJson(req, res, readAndroidManifest());
+    return;
+  }
   if (urlPath === "/android" || urlPath === "/android/" || urlPath === "/android/latest.apk") {
-    try {
-      const manifest = JSON.parse(fs.readFileSync(path.join(ANDROID_DIR, "latest.json"), "utf8"));
-      const rawTarget = manifest?.apks?.["arm64-v8a"]?.url || manifest?.page || manifest?.url;
-      const target = typeof rawTarget === "string" && rawTarget.trim() ? rawTarget.trim() : null;
-      if (target) {
-        res.writeHead(302, {
-          Location: target,
-          "Cache-Control": "no-cache, no-store, must-revalidate",
-        });
-        res.end();
-        return;
-      }
-    } catch {}
+    const manifest = readAndroidManifest();
+    const rawTarget =
+      manifest?.apks?.["arm64-v8a"]?.url ||
+      (manifest?.apks && typeof manifest.apks === "object" ? Object.values(manifest.apks)[0]?.url : null) ||
+      manifest?.page ||
+      manifest?.url;
+    const target = typeof rawTarget === "string" && rawTarget.trim() ? rawTarget.trim() : null;
+    if (isLinkPreviewBot(req)) {
+      sendAndroidEmbedHtml(req, res, urlPath, manifest);
+      return;
+    }
+    if (target) {
+      res.writeHead(302, {
+        Location: target,
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        Vary: "User-Agent",
+      });
+      res.end();
+      return;
+    }
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("No Android APK published yet");
     return;
@@ -403,6 +602,14 @@ function handle(req, res) {
   }
 
   const ext = path.extname(full).toLowerCase();
+  if (ext === ".apk" && urlPath.startsWith("/android/") && isLinkPreviewBot(req)) {
+    let apkStat = null;
+    try {
+      apkStat = fs.statSync(full);
+    } catch {}
+    sendAndroidEmbedHtml(req, res, urlPath, readAndroidManifest(), apkStat);
+    return;
+  }
   const contentType = MIME[ext] || "application/octet-stream";
   const ae = String(req.headers["accept-encoding"] || "");
 
@@ -431,7 +638,7 @@ function handle(req, res) {
     "Content-Length": stat.size,
     "Cache-Control": cacheHeader(urlPath),
     ETag: etag,
-    Vary: "Accept-Encoding",
+    Vary: ext === ".apk" ? "Accept-Encoding, User-Agent" : "Accept-Encoding",
   };
   if (encoding) {
     headers["Content-Encoding"] = encoding;

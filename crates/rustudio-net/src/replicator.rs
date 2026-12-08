@@ -1334,6 +1334,9 @@ pub struct Decoder {
     pub schema: Option<Schema>,
     /// Shared strings by hash (script sources and other blobs).
     pub shared: HashMap<[u8; 16], Vec<u8>>,
+    /// Newly inserted shared-string hashes waiting to be synced incrementally
+    /// into `SharedSent` (keeps large-place joins O(N) instead of O(N^2)).
+    new_shared: Vec<[u8; 16]>,
     /// Undecoded tails of the initial-stream stages (records cross chunks).
     stage_buf: HashMap<u8, Vec<u8>>,
     began: bool,
@@ -2053,6 +2056,22 @@ impl Decoder {
         Ok(())
     }
 
+    /// Drains shared-string hashes newly added to `self.shared` since the last
+    /// drain, allowing callers to sync `SharedSent` in O(delta) instead of O(N).
+    pub fn drain_new_shared(&mut self) -> std::vec::Drain<'_, [u8; 16]> {
+        self.new_shared.drain(..)
+    }
+
+    pub fn has_new_shared(&self) -> bool {
+        !self.new_shared.is_empty()
+    }
+
+    fn insert_shared(&mut self, hash: [u8; 16], data: Vec<u8>) {
+        if self.shared.insert(hash, data).is_none() {
+            self.new_shared.push(hash);
+        }
+    }
+
     /// The inline copy of a shared string after its hash: `<hash> 00
     /// <varint len> <bytes>`. The server leaves it out when this peer already
     /// holds the string (a live place, 2026-11-21: a 37-byte frame echoing a Source our
@@ -2067,7 +2086,8 @@ impl Decoder {
             return bad("shared-string encoding");
         }
         let len = c.varint()? as usize;
-        self.shared.insert(*expected, c.take(len)?.to_vec());
+        let data = c.take(len)?.to_vec();
+        self.insert_shared(*expected, data);
         Ok(())
     }
 
@@ -2077,7 +2097,8 @@ impl Decoder {
             let h: [u8; 16] = c.take(16)?.try_into().unwrap();
             c.u8()?;
             let n = c.varint()? as usize;
-            self.shared.insert(h, c.take(n)?.to_vec());
+            let data = c.take(n)?.to_vec();
+            self.insert_shared(h, data);
         }
         Ok(())
     }

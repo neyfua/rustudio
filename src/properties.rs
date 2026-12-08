@@ -841,9 +841,41 @@ impl SubEdit {
 enum Edit {
     Prop(String, Variant),
     SubProp(String, SubEdit),
+    CustomPhysField(usize, f32),
     Frame(Frame, Option<Vec3>, Option<Vec3>),
     AddTag(String),
     RemoveTag(String),
+}
+
+fn part_phys_array(doc: &doc::Document, r: Ref) -> [f32; 6] {
+    let p = rustudio_physics::physics::phys_props(doc, r);
+    let acoustic = match doc.prop(r, "CustomPhysicalProperties") {
+        Some(Variant::PhysicalProperties(PhysicalProperties::Custom(c))) => c.acoustic_absorption(),
+        _ => 1.0,
+    };
+    [p.density, p.friction, p.elasticity, p.friction_weight, p.elasticity_weight, acoustic]
+}
+
+fn material_variants_in_service(doc: &doc::Document) -> Vec<(String, u32)> {
+    let Some(ms) = doc.find_child(doc.dom.root_ref(), "MaterialService") else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, u32)> = doc
+        .dom
+        .descendants_of(ms)
+        .filter(|i| i.class == "MaterialVariant" && !i.name.is_empty())
+        .map(|i| {
+            let base = match doc.prop(i.referent(), "BaseMaterial") {
+                Some(Variant::Enum(e)) => e.to_u32(),
+                Some(Variant::EnumItem(e)) => e.value,
+                _ => 256, // Plastic
+            };
+            (i.name.clone(), base)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()).then(a.1.cmp(&b.1)));
+    out.dedup();
+    out
 }
 
 struct Painter<'a> {
@@ -1467,12 +1499,15 @@ impl Editor {
             p.ui.painter().rect_filled(Rect::from_min_max(r.min, Pos2::new(div, r.max.y - 1.0)), 0.0, row_sel());
         }
         let custom_set = name == "CustomPhysicalProperties" && matches!(value, Some(Variant::Bool(true)));
+        let phys_expandable = custom_set || name == "CurrentPhysicalProperties";
         let arrow = if audio_content_row {
             Some(!audio_folded)
+        } else if phys_expandable {
+            Some(open)
         } else {
             vec_like
                 .then_some(open)
-                .or((matches!(value, Some(Variant::Faces(_))) || matches!(name, "ResizeableFaces" | "CurrentPhysicalProperties") || custom_set).then_some(false))
+                .or((matches!(value, Some(Variant::Faces(_))) || name == "ResizeableFaces").then_some(false))
         };
         Self::name_text_styled(p, r, 0.0, name, color, arrow, bold);
         self.props.drawn.push(name.to_string());
@@ -1482,7 +1517,7 @@ impl Editor {
                 if !self.props.open_rows.remove("fold:AudioContent") {
                     self.props.open_rows.insert("fold:AudioContent".to_string());
                 }
-            } else if vec_like {
+            } else if vec_like || phys_expandable {
                 if !self.props.open_rows.remove(name) {
                     self.props.open_rows.insert(name.to_string());
                 }
@@ -1509,7 +1544,45 @@ impl Editor {
                 }
                 if clicked_value && !ro {
                     let next = if mixed { true } else { !*b };
+                    if name == "CustomPhysicalProperties" && next {
+                        self.props.open_rows.insert(name.to_string());
+                    }
                     edits.push(Edit::Prop(name.to_string(), Variant::Bool(next)));
+                }
+                if phys_expandable && open {
+                    const FIELDS: &[(&str, f32, f32)] = &[
+                        ("Density", 0.01, 100.0),
+                        ("Friction", 0.0, 2.0),
+                        ("Elasticity", 0.0, 1.0),
+                        ("FrictionWeight", 0.0, 100.0),
+                        ("ElasticityWeight", 0.0, 100.0),
+                        ("AcousticAbsorption", 0.0, 1.0),
+                    ];
+                    let vals: Vec<[f32; 6]> = sel
+                        .iter()
+                        .copied()
+                        .filter(|r| self.game.doc.class_of(*r).is_some_and(|c| doc::is_a(&c, "BasePart")))
+                        .map(|r| part_phys_array(&self.game.doc, r))
+                        .collect();
+                    let sub_ro = ro || name == "CurrentPhysicalProperties";
+                    let sub_col = if sub_ro { read_only() } else { text() };
+                    for (idx, &(label, lo, hi)) in FIELDS.iter().enumerate() {
+                        let key = format!("{name}.{label}");
+                        let (sr, sv, sresp) = Self::cells(p, &key);
+                        Self::name_text(p, sr, 1.0, label, sub_col, None);
+                        let first_v = vals.first().map(|a| a[idx]).unwrap_or(0.0);
+                        let field_mixed = vals.len() > 1
+                            && vals.iter().skip(1).any(|a| (a[idx] - first_v).abs() > 1e-4);
+                        let shown = if field_mixed { String::new() } else { fmt_num(first_v as f64) };
+                        let on_sub_val = sresp.interact_pointer_pos().is_some_and(|q| q.x >= sv.min.x);
+                        if let Some(t) = self.text_cell(p, &key, sv, &shown, sub_ro, sresp.clicked() && on_sub_val && !sub_ro) {
+                            if let Ok(parsed) = t.trim().parse::<f32>() {
+                                if parsed.is_finite() {
+                                    edits.push(Edit::CustomPhysField(idx, parsed.clamp(lo, hi)));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Variant::Color3(_) | Variant::Color3uint8(_) | Variant::BrickColor(_) => {
@@ -2316,6 +2389,116 @@ impl Editor {
                     }
                 }
             }
+            Variant::String(cur_s)
+                if !ro
+                    && ((name == "MaterialVariant" && doc::is_a(class, "BasePart"))
+                        || (class == "MaterialService"
+                            && name.ends_with("Name")
+                            && doc::enum_item_value("Material", name.strip_suffix("Name").unwrap_or("")).is_some())) =>
+            {
+                let is_part_mv = name == "MaterialVariant" && doc::is_a(class, "BasePart");
+                let target_mat: u32 = if is_part_mv {
+                    match self.game.doc.prop(first, "Material") {
+                        Some(Variant::Enum(e)) => e.to_u32(),
+                        Some(Variant::EnumItem(e)) => e.value,
+                        _ => 256, // Plastic
+                    }
+                } else {
+                    doc::enum_item_value("Material", name.strip_suffix("Name").unwrap_or("")).unwrap_or(256)
+                };
+                let all_variants = material_variants_in_service(&self.game.doc);
+                let matching: Vec<(String, u32)> = all_variants
+                    .iter()
+                    .filter(|(_, bm)| *bm == target_mat)
+                    .cloned()
+                    .collect();
+                let others: Vec<(String, u32)> = if is_part_mv {
+                    all_variants
+                        .iter()
+                        .filter(|(_, bm)| *bm != target_mat)
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let shown = if mixed { "" } else { cur_s.as_str() };
+                Self::value_label(p, v, shown, color);
+                let id = egui::Id::new(("mat_variant_popup", name));
+                if clicked_value {
+                    egui::Popup::open_id(p.ui.ctx(), id);
+                }
+                if egui::Popup::is_id_open(p.ui.ctx(), id) {
+                    self.props.enum_popup_open = true;
+                }
+                let mut picked: Option<(String, Option<u32>)> = None;
+                const ITEM_H: f32 = 19.0;
+                let width = v.width().max(160.0);
+                egui::Popup::new(id, p.ui.ctx().clone(), egui::PopupAnchor::Position(v.left_bottom()), p.ui.layer_id())
+                    .kind(egui::PopupKind::Menu)
+                    .open_memory(None)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                    .width(width)
+                    .frame(egui::Frame::popup(p.ui.style()).inner_margin(egui::Margin::same(2)).corner_radius(0))
+                    .show(|ui| {
+                        ui.set_width(width - 4.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(ITEM_H * 12.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                // Clear / Default option
+                                let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), Sense::click());
+                                let is_sel = !mixed && cur_s.is_empty();
+                                if is_sel || resp.hovered() {
+                                    let bg = if is_sel { row_sel() } else { rustudio_engine::theme::panel_alt() };
+                                    ui.painter().rect_filled(r, 0.0, bg);
+                                }
+                                ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, "(None)", FontId::proportional(FONT), read_only());
+                                if resp.clicked() {
+                                    picked = Some((String::new(), None));
+                                }
+                                for (vname, _) in &matching {
+                                    let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), Sense::click());
+                                    let is_sel = !mixed && cur_s == vname;
+                                    if is_sel || resp.hovered() {
+                                        let bg = if is_sel { row_sel() } else { rustudio_engine::theme::panel_alt() };
+                                        ui.painter().rect_filled(r, 0.0, bg);
+                                    }
+                                    ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, vname, FontId::proportional(FONT), text());
+                                    if resp.clicked() {
+                                        picked = Some((vname.clone(), None));
+                                    }
+                                }
+                                if !others.is_empty() {
+                                    ui.separator();
+                                    for (vname, bm) in &others {
+                                        let bm_name = doc::enum_item_name("Material", *bm).unwrap_or_else(|| bm.to_string());
+                                        let lbl = format!("{vname} ({bm_name})");
+                                        let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), Sense::click());
+                                        if resp.hovered() {
+                                            ui.painter().rect_filled(r, 0.0, rustudio_engine::theme::panel_alt());
+                                        }
+                                        ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, &lbl, FontId::proportional(FONT), text());
+                                        if resp.clicked() {
+                                            picked = Some((vname.clone(), Some(*bm)));
+                                        }
+                                    }
+                                }
+                                if matching.is_empty() && others.is_empty() {
+                                    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), Sense::hover());
+                                    ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, "No MaterialVariants in MaterialService", FontId::proportional(FONT - 1.0), read_only());
+                                }
+                            });
+                    });
+                if let Some((vname, switch_mat)) = picked {
+                    if let Some(bm) = switch_mat {
+                        edits.push(Edit::Prop("Material".to_string(), Variant::Enum(Enum::from_u32(bm))));
+                    }
+                    if mixed || vname != *cur_s || switch_mat.is_some() {
+                        edits.push(Edit::Prop(name.to_string(), Variant::String(vname)));
+                    }
+                }
+            }
             other if !ro && number_of(other).is_some() && crate::prop_slider::spec_for(class, name).is_some() => {
                 let spec = crate::prop_slider::spec_for(class, name).unwrap_or(crate::prop_slider::SliderSpec { min: 0.0, max: 1.0, ticks: 20.0, square: false });
                 self.slider_cell(p, name, other, mixed, spec, v, &resp, clicked_value, edits);
@@ -2876,6 +3059,16 @@ impl Editor {
         }
     }
 
+    /// Drives the floating "Select Color" dialog when opened from the Mobile
+    /// Tool Settings bar while the Properties drawer is closed.
+    pub(crate) fn mobile_color_dialog_ui(&mut self, ctx: &egui::Context) {
+        if self.props.color_dialog.is_none() {
+            return;
+        }
+        let mut edits = Vec::new();
+        self.color_editors_ui(ctx, &mut edits);
+    }
+
     /// The BrickColor popup and the Select Color dialog, when open.
     fn color_editors_ui(&mut self, ctx: &egui::Context, edits: &mut Vec<Edit>) {
         use crate::color_editors::{brick_popup_ui, color_dialog_ui, BrickPick, DialogOut};
@@ -3182,21 +3375,44 @@ impl Editor {
                     let changes = collision_fidelity_prop_changes(&self.game.doc, sel, e);
                     self.game.doc.set_props("Set CollisionFidelity", changes, None);
                 }
-                // Ticking CustomPhysicalProperties starts from Plastic's values
-                // (density 0.7, friction 0.3, elasticity 0.5, weights 1).
+                // Ticking CustomPhysicalProperties seeds each part from its
+                // material's physical properties (or resets to Default).
                 Edit::Prop(name, Variant::Bool(on)) if name == "CustomPhysicalProperties" => {
-                    let v = Variant::PhysicalProperties(if on {
-                        PhysicalProperties::Custom(CustomPhysicalProperties::new(0.7, 0.3, 0.5, 1.0, 1.0, 1.0))
-                    } else {
-                        PhysicalProperties::Default
-                    });
-                    let changes = sel
+                    let changes: Vec<_> = sel
                         .iter()
                         .copied()
                         .filter(|r| self.game.doc.class_of(*r).is_some_and(|c| doc::is_a(&c, "BasePart")))
-                        .map(|r| (r, ustr("CustomPhysicalProperties"), v.clone()))
+                        .map(|r| {
+                            let v = Variant::PhysicalProperties(if on {
+                                let a = part_phys_array(&self.game.doc, r);
+                                PhysicalProperties::Custom(CustomPhysicalProperties::new(
+                                    a[0], a[1], a[2], a[3], a[4], a[5],
+                                ))
+                            } else {
+                                PhysicalProperties::Default
+                            });
+                            (r, ustr("CustomPhysicalProperties"), v)
+                        })
                         .collect();
                     self.game.doc.set_props("Set CustomPhysicalProperties", changes, None);
+                }
+                Edit::CustomPhysField(idx, val) => {
+                    let changes: Vec<_> = sel
+                        .iter()
+                        .copied()
+                        .filter(|r| self.game.doc.class_of(*r).is_some_and(|c| doc::is_a(&c, "BasePart")))
+                        .map(|r| {
+                            let mut a = part_phys_array(&self.game.doc, r);
+                            a[idx] = val;
+                            let v = Variant::PhysicalProperties(PhysicalProperties::Custom(
+                                CustomPhysicalProperties::new(a[0], a[1], a[2], a[3], a[4], a[5]),
+                            ));
+                            (r, ustr("CustomPhysicalProperties"), v)
+                        })
+                        .collect();
+                    if !changes.is_empty() {
+                        self.game.doc.set_props("Set CustomPhysicalProperties", changes, None);
+                    }
                 }
                 // Editing AudioContent on Sound / AudioPlayer keeps legacy
                 // SoundId / Asset in sync (Roblox treats the pair as one property).

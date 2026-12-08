@@ -491,7 +491,11 @@ fn enable_server_authority(doc: &mut Document, module: Ref) {
 /// the names inserted.
 pub fn insert_player_scripts(doc: &mut Document) -> Result<Vec<&'static str>, String> {
     let Some(root_dir) = studio_dir() else {
-        return Ok(insert_own_loader(doc));
+        let mut added = insert_own_loader(doc);
+        if crate::authority::mode(doc) == crate::authority::Mode::Server {
+            added.extend(insert_server_authority_fallback(doc));
+        }
+        return Ok(added);
     };
     insert_player_scripts_from(doc, &root_dir)
 }
@@ -527,6 +531,329 @@ fn insert_own_loader(doc: &mut Document) -> Vec<&'static str> {
     let r = doc.dom.insert(sps, script("LocalScript", "PlayerScriptsLoader", PLAYER_SCRIPTS_LOADER.to_string()));
     doc.mark_tree(r);
     vec!["PlayerScriptsLoader"]
+}
+
+const SA_FALLBACK_PLAYER_MODULE: &str = "\
+-- rustudio built-in fallback PlayerModule when Studio content is unavailable
+-- in an AuthorityMode = Server place (mobile / standalone desktop).
+local PlayerModule = {}
+local Controls = {}
+function Controls:GetMoveVector() return Vector3.zero end
+function Controls:Enable() end
+function Controls:Disable() end
+local Cameras = {}
+function Cameras:GetActiveCameraController() return nil end
+function PlayerModule.new()
+\treturn setmetatable({ controls = Controls, cameras = Cameras }, { __index = PlayerModule })
+end
+function PlayerModule:GetControls() return self.controls end
+function PlayerModule:GetCameras() return self.cameras end
+return PlayerModule.new()
+";
+
+const SA_FALLBACK_INPUT_SETUP: &str = "\
+local Players = game:GetService(\"Players\")
+local template = script.Parent:FindFirstChild(\"InputContexts\")
+if not template then return end
+local function setup(player)
+\tif not player:FindFirstChild(\"InputContexts\") then
+\t\tlocal copy = template:Clone()
+\t\tcopy.Parent = player
+\tend
+end
+Players.PlayerAdded:Connect(setup)
+for _, p in Players:GetPlayers() do
+\tsetup(p)
+end
+";
+
+const SA_FALLBACK_SERVER: &str = "\
+local Players = game:GetService(\"Players\")
+local RunService = game:GetService(\"RunService\")
+
+local function declareFields(cs)
+\tcs:AddVector3Field(\"Move\", Vector3.zero, 1)
+\tcs:AddBoolField(\"Jump\", false)
+\tcs:AddBoolField(\"RotateToLookDirection\", false)
+\tcs:AddUnitVector3Field(\"LookDirection\", Vector3.new(0, 0, -1))
+end
+
+local function attachCharacter(player, character)
+\tif not character then return end
+\tlocal cs = character:FindFirstChildWhichIsA(\"ControlState\")
+\tif not cs then
+\t\tcs = Instance.new(\"ControlState\")
+\t\tcs.Name = \"ControlState\"
+\t\tcs.Owner = player
+\t\tdeclareFields(cs)
+\t\tcs.Parent = character
+\telse
+\t\tif cs.Owner ~= player then
+\t\t\tcs.Owner = player
+\t\tend
+\t\tdeclareFields(cs)
+\tend
+end
+
+local function setupPlayer(player)
+\tplayer.CharacterAdded:Connect(function(ch)
+\t\tattachCharacter(player, ch)
+\tend)
+\tif player.Character then
+\t\tattachCharacter(player, player.Character)
+\tend
+end
+
+Players.PlayerAdded:Connect(setupPlayer)
+for _, p in Players:GetPlayers() do
+\tsetupPlayer(p)
+end
+
+RunService:BindToAnimation(function()
+\tfor _, player in Players:GetPlayers() do
+\t\tlocal ch = player.Character
+\t\tif not ch then continue end
+\t\tlocal cs = ch:FindFirstChildWhichIsA(\"ControlState\")
+\t\tlocal hum = ch:FindFirstChildOfClass(\"Humanoid\")
+\t\tif not (cs and hum) then continue end
+\t\tlocal st = cs:GetState()
+\t\tlocal move = st.Move
+\t\tif typeof(move) == \"Vector3\" then
+\t\t\thum:Move(move, false)
+\t\tend
+\t\tif st.Jump == true then
+\t\t\thum.Jump = true
+\t\tend
+\tend
+end, Enum.StepFrequency.Hz60, 100)
+";
+
+const SA_FALLBACK_CLIENT: &str = "\
+local Players = game:GetService(\"Players\")
+local RunService = game:GetService(\"RunService\")
+local UserInputService = game:GetService(\"UserInputService\")
+
+local player = Players.LocalPlayer
+if not player then return end
+
+local function declareFields(cs)
+\tcs:AddVector3Field(\"Move\", Vector3.zero, 1)
+\tcs:AddBoolField(\"Jump\", false)
+\tcs:AddBoolField(\"RotateToLookDirection\", false)
+\tcs:AddUnitVector3Field(\"LookDirection\", Vector3.new(0, 0, -1))
+end
+
+local declared = setmetatable({}, { __mode = \"k\" })
+local function ensureDeclared(cs)
+\tif cs and not declared[cs] then
+\t\tdeclared[cs] = true
+\t\tdeclareFields(cs)
+\tend
+end
+
+local function readMove2D()
+\tlocal ctxFolder = player:FindFirstChild(\"InputContexts\")
+\tlocal charCtx = ctxFolder and ctxFolder:FindFirstChild(\"CharacterContext\")
+\tlocal moveAct = charCtx and charCtx:FindFirstChild(\"MoveAction\")
+\tif moveAct and moveAct:IsA(\"InputAction\") then
+\t\tlocal v = moveAct:GetState()
+\t\tif typeof(v) == \"Vector2\" and v.Magnitude > 1e-3 then
+\t\t\treturn v.X, v.Y
+\t\tend
+\tend
+\tif UserInputService:GetFocusedTextBox() then
+\t\treturn 0, 0
+\tend
+\tlocal x, y = 0, 0
+\tif UserInputService:IsKeyDown(Enum.KeyCode.W) or UserInputService:IsKeyDown(Enum.KeyCode.Up) then y += 1 end
+\tif UserInputService:IsKeyDown(Enum.KeyCode.S) or UserInputService:IsKeyDown(Enum.KeyCode.Down) then y -= 1 end
+\tif UserInputService:IsKeyDown(Enum.KeyCode.D) or UserInputService:IsKeyDown(Enum.KeyCode.Right) then x += 1 end
+\tif UserInputService:IsKeyDown(Enum.KeyCode.A) or UserInputService:IsKeyDown(Enum.KeyCode.Left) then x -= 1 end
+\treturn x, y
+end
+
+local function readJump()
+\tlocal ctxFolder = player:FindFirstChild(\"InputContexts\")
+\tlocal charCtx = ctxFolder and ctxFolder:FindFirstChild(\"CharacterContext\")
+\tlocal jumpAct = charCtx and charCtx:FindFirstChild(\"JumpAction\")
+\tif jumpAct and jumpAct:IsA(\"InputAction\") and jumpAct:GetState() == true then
+\t\treturn true
+\tend
+\tif UserInputService:GetFocusedTextBox() then
+\t\treturn false
+\tend
+\treturn UserInputService:IsKeyDown(Enum.KeyCode.Space)
+end
+
+RunService:BindToAnimation(function()
+\tlocal ch = player.Character
+\tif not ch then return end
+\tlocal cs = ch:FindFirstChildWhichIsA(\"ControlState\")
+\tif not cs then return end
+\tensureDeclared(cs)
+\tlocal mx, my = readMove2D()
+\tlocal cam = workspace.CurrentCamera
+\tlocal look = Vector3.new(0, 0, -1)
+\tif cam then
+\t\tlocal lv = cam.CFrame.LookVector
+\t\tlocal flat = Vector3.new(lv.X, 0, lv.Z)
+\t\tif flat.Magnitude > 1e-4 then
+\t\t\tlook = flat.Unit
+\t\tend
+\tend
+\tlocal right = Vector3.new(-look.Z, 0, look.X)
+\tlocal moveWorld = right * mx + look * my
+\tif moveWorld.Magnitude > 1 then
+\t\tmoveWorld = moveWorld.Unit
+\tend
+\tcs:UpdateFields({
+\t\tMove = moveWorld,
+\t\tJump = readJump(),
+\t\tRotateToLookDirection = false,
+\t\tLookDirection = look,
+\t})
+end, Enum.StepFrequency.Hz60, 100)
+
+-- Minimal follow camera when CameraType is Custom and no Studio CameraModule is installed.
+local camYaw, camPitch, camDist = 0, 0.35, 12
+local dragging = false
+UserInputService.InputBegan:Connect(function(input, gpe)
+\tif not gpe and input.UserInputType == Enum.UserInputType.MouseButton2 then
+\t\tdragging = true
+\tend
+end)
+UserInputService.InputEnded:Connect(function(input)
+\tif input.UserInputType == Enum.UserInputType.MouseButton2 then
+\t\tdragging = false
+\tend
+end)
+UserInputService.InputChanged:Connect(function(input, gpe)
+\tif gpe then return end
+\tif dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+\t\tcamYaw -= input.Delta.X * 0.006
+\t\tcamPitch = math.clamp(camPitch + input.Delta.Y * 0.006, -1.2, 1.35)
+\telseif input.UserInputType == Enum.UserInputType.MouseWheel then
+\t\tcamDist = math.clamp(camDist - input.Position.Z * 1.5, 4, 40)
+\tend
+end)
+RunService.RenderStepped:Connect(function()
+\tlocal cam = workspace.CurrentCamera
+\tif not cam or cam.CameraType ~= Enum.CameraType.Custom then return end
+\tlocal ch = player.Character
+\tlocal root = ch and (ch:FindFirstChild(\"HumanoidRootPart\") or ch.PrimaryPart)
+\tif not root then return end
+\tlocal focus = root.Position + Vector3.new(0, 1.5, 0)
+\tlocal rot = CFrame.Angles(0, camYaw, 0) * CFrame.Angles(-camPitch, 0, 0)
+\tlocal pos = focus + (rot * Vector3.new(0, 0, camDist))
+\tcam.Focus = CFrame.new(focus)
+\tcam.CFrame = CFrame.lookAt(pos, focus)
+end)
+";
+
+/// Built-in Server Authority `StarterPlayer.PlayerModule` fallback used when
+/// `studio_dir()` is `None` (mobile / standalone desktop without Studio content).
+/// Creates `InputContexts`, `ServerAuthorityServer`, and `ServerAuthorityClient`
+/// so `ControlState` creation, client->server input streaming, and server-side
+/// character control work cleanly without Roblox Studio installed.
+pub fn insert_server_authority_fallback(doc: &mut Document) -> Vec<&'static str> {
+    let root = doc.dom.root_ref();
+    let sp = doc.find_child(root, "StarterPlayer").unwrap_or_else(|| {
+        doc.dom.insert(root, InstanceBuilder::new("StarterPlayer").with_name("StarterPlayer"))
+    });
+    if doc.prop(sp, "CreateDefaultPlayerModule") == Some(Variant::Bool(false))
+        || child_named(doc, sp, "PlayerModule").is_some()
+    {
+        return Vec::new();
+    }
+    let enum_val = |ty: &str, name: &str| {
+        Variant::Enum(rbx_dom_weak::types::Enum::from_u32(
+            crate::doc::enum_item_value(ty, name).unwrap_or(0),
+        ))
+    };
+    let run_ctx = |v: u32| Variant::Enum(rbx_dom_weak::types::Enum::from_u32(v));
+
+    let move_action = InstanceBuilder::new("InputAction")
+        .with_name("MoveAction")
+        .with_property("Type", enum_val("InputActionType", "Direction2D"))
+        .with_property("Enabled", true)
+        .with_child(
+            InstanceBuilder::new("InputBinding")
+                .with_name("KeyboardPrimaryBinding")
+                .with_property("Up", enum_val("KeyCode", "W"))
+                .with_property("Down", enum_val("KeyCode", "S"))
+                .with_property("Left", enum_val("KeyCode", "A"))
+                .with_property("Right", enum_val("KeyCode", "D")),
+        )
+        .with_child(
+            InstanceBuilder::new("InputBinding")
+                .with_name("KeyboardSecondaryBinding")
+                .with_property("Up", enum_val("KeyCode", "Up"))
+                .with_property("Down", enum_val("KeyCode", "Down"))
+                .with_property("Left", enum_val("KeyCode", "Left"))
+                .with_property("Right", enum_val("KeyCode", "Right")),
+        )
+        .with_child(
+            InstanceBuilder::new("InputBinding")
+                .with_name("GamepadBinding")
+                .with_property("KeyCode", enum_val("KeyCode", "Thumbstick1")),
+        );
+
+    let jump_action = InstanceBuilder::new("InputAction")
+        .with_name("JumpAction")
+        .with_property("Type", enum_val("InputActionType", "Bool"))
+        .with_property("Enabled", true)
+        .with_child(
+            InstanceBuilder::new("InputBinding")
+                .with_name("KeyboardBinding")
+                .with_property("KeyCode", enum_val("KeyCode", "Space")),
+        )
+        .with_child(
+            InstanceBuilder::new("InputBinding")
+                .with_name("GamepadBinding")
+                .with_property("KeyCode", enum_val("KeyCode", "ButtonA")),
+        );
+
+    let input_contexts = InstanceBuilder::new("Folder")
+        .with_name("InputContexts")
+        .with_child(
+            InstanceBuilder::new("InputContext")
+                .with_name("CharacterContext")
+                .with_property("Enabled", true)
+                .with_property("Priority", 1000i32)
+                .with_child(move_action)
+                .with_child(jump_action),
+        );
+
+    let server_authority = InstanceBuilder::new("Folder")
+        .with_name("ServerAuthority")
+        .with_child(
+            script("Script", "ServerAuthorityServer", SA_FALLBACK_SERVER.to_string())
+                .with_property("RunContext", run_ctx(1))
+                .with_property("Enabled", true),
+        )
+        .with_child(
+            script("Script", "ServerAuthorityClient", SA_FALLBACK_CLIENT.to_string())
+                .with_property("RunContext", run_ctx(2))
+                .with_property("Enabled", true),
+        );
+
+    let pm = script("ModuleScript", "PlayerModule", SA_FALLBACK_PLAYER_MODULE.to_string())
+        .with_child(
+            script("Script", "PlayerScriptsLoader", "require(script.Parent)\n".to_string())
+                .with_property("RunContext", run_ctx(2))
+                .with_property("Enabled", true),
+        )
+        .with_child(
+            script("Script", "InputSetup", SA_FALLBACK_INPUT_SETUP.to_string())
+                .with_property("RunContext", run_ctx(1))
+                .with_property("Enabled", true),
+        )
+        .with_child(input_contexts)
+        .with_child(server_authority);
+
+    let r = doc.dom.insert(sp, pm);
+    doc.mark_tree(r);
+    vec!["PlayerModule"]
 }
 
 fn insert_player_scripts_from(doc: &mut Document, root_dir: &Path) -> Result<Vec<&'static str>, String> {
@@ -647,6 +974,195 @@ fn insert_model(doc: &mut Document, path: &Path, name: &str, parent: Ref) -> Opt
     Some(top)
 }
 
+/// Default AvatarAbilities v1.1.0 library asset (DFStringRbxAvatarAbilitiesStudioBeta2ContentUri
+/// from Roblox's live client flags, matching Studio's Character Controller Library).
+const AVATAR_ABILITIES_FALLBACK_URI: &str = "rbxassetid://90046778086349";
+
+const AVATAR_ABILITIES_SERVER_FALLBACK: &str = "require(\"@rbx/AvatarAbilities\").initializeServer()\n";
+
+const ABILITY_MANAGER_SERVER_INIT_FALLBACK: &str = "\
+local AvatarAbilities = require(\"@rbx/AvatarAbilities\")\n\
+local actor = script.Parent\n\
+local character = actor.Parent\n\
+AvatarAbilities.initializeCharacter(character)\n";
+
+const ABILITY_MANAGER_CLIENT_INIT_FALLBACK: &str = "\
+local Players = game:GetService(\"Players\")\n\
+local AvatarAbilities = require(\"@rbx/AvatarAbilities\")\n\
+local actor = script.Parent\n\
+local character = actor.Parent\n\
+while not (character and character:IsA(\"Model\")) do\n\
+\tlocal _, newParent = actor.AncestryChanged:Wait()\n\
+\tcharacter = newParent\n\
+end\n\
+local player = Players:GetPlayerFromCharacter(character)\n\
+while not player do\n\
+\ttask.wait()\n\
+\tplayer = Players:GetPlayerFromCharacter(character)\n\
+end\n\
+AvatarAbilities.initializeCharacter(character)\n";
+
+/// Whether the place opted into Roblox's Luau Character Controller Library
+/// (`AvatarAbilityRules.CharacterControllerMode == LuaCharacterController` (1)
+/// or `StarterPlayer.LuaCharacterController == LuaCharacterController` (3)).
+pub fn lua_character_controller_on(doc: &Document) -> bool {
+    let root = doc.dom.root_ref();
+    if let Some(avs) = doc.find_child(root, "AvatarSettings") {
+        for r in doc.dom.descendants_of(avs) {
+            if r.class == "AvatarAbilityRules" {
+                if crate::doc::enum_u32(doc.prop(r.referent(), "CharacterControllerMode")) == Some(1) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(sp) = doc.find_child(root, "StarterPlayer") {
+        if crate::doc::enum_u32(doc.prop(sp, "LuaCharacterController")) == Some(3) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether any script in the place requires `@rbx/AvatarAbilities` or the place
+/// enables the Luau Character Controller Library.
+pub fn uses_rbx_avatar_abilities(doc: &Document) -> bool {
+    if lua_character_controller_on(doc) {
+        return true;
+    }
+    let root = doc.dom.root_ref();
+    doc.dom.descendants_of(root).any(|inst| {
+        matches!(inst.class.as_str(), "Script" | "LocalScript" | "ModuleScript")
+            && matches!(
+                inst.properties.get(&crate::ukey!("Source")),
+                Some(Variant::String(s)) if s.contains("@rbx/AvatarAbilities")
+            )
+    })
+}
+
+/// Mounts `PlatformLibraries.rbx.AvatarAbilities` (and `AvatarAbilitiesServerScript`
+/// in `ServerScriptService` when LuaCharacterController is enabled) before Play
+/// replicates the DataModel to clients.
+pub fn insert_platform_libraries(doc: &mut Document) -> Result<Vec<&'static str>, String> {
+    let lcc = lua_character_controller_on(doc);
+    if !lcc && !uses_rbx_avatar_abilities(doc) {
+        return Ok(Vec::new());
+    }
+    let root = doc.dom.root_ref();
+    let pl = doc.find_child(root, "PlatformLibraries").unwrap_or_else(|| {
+        let r = doc.dom.insert(
+            root,
+            InstanceBuilder::new("PlatformLibraries").with_name("PlatformLibraries"),
+        );
+        doc.mark_tree(r);
+        r
+    });
+    let rbx_folder = child_named(doc, pl, "rbx").unwrap_or_else(|| {
+        let r = doc.dom.insert(pl, InstanceBuilder::new("Folder").with_name("rbx"));
+        doc.mark_tree(r);
+        r
+    });
+    let mut added = Vec::new();
+    if child_named(doc, rbx_folder, "AvatarAbilities").is_none() {
+        let place_id = match doc.prop(root, "PlaceId") {
+            Some(Variant::Int64(n)) => n,
+            _ => 0,
+        };
+        let uri = crate::client_flags::current()
+            .and_then(|f| f.string("RbxAvatarAbilitiesStudioBeta2ContentUri", place_id))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| AVATAR_ABILITIES_FALLBACK_URI.to_string());
+        let bytes = crate::assets::content_blocking(&uri)
+            .map_err(|e| format!("AvatarAbilities ({uri}): {e}"))?;
+        let mut tmp = Document::decode(&bytes)
+            .map_err(|e| format!("AvatarAbilities ({uri}): decode failed: {e}"))?;
+        let top = tmp
+            .root()
+            .children()
+            .iter()
+            .copied()
+            .find(|r| tmp.get_by_ref(*r).is_some_and(|i| i.name == "AvatarAbilities"))
+            .or_else(|| tmp.root().children().first().copied())
+            .ok_or_else(|| format!("AvatarAbilities ({uri}): empty model"))?;
+        if let Some(i) = tmp.get_by_ref_mut(top) {
+            i.name = "AvatarAbilities".to_string();
+        }
+        tmp.transfer(top, &mut doc.dom, rbx_folder);
+        doc.mark_tree(top);
+        added.push("PlatformLibraries.rbx.AvatarAbilities");
+    }
+    if lcc {
+        let sss = doc.find_child(root, "ServerScriptService").unwrap_or_else(|| {
+            let r = doc.dom.insert(
+                root,
+                InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService"),
+            );
+            doc.mark_tree(r);
+            r
+        });
+        if child_named(doc, sss, "AvatarAbilitiesServerScript").is_none() {
+            let from_studio = studio_dir().and_then(|dir| {
+                insert_model(
+                    doc,
+                    &dir.join("content/avatar/abilities/AvatarAbilitiesServerScript.rbxm"),
+                    "AvatarAbilitiesServerScript",
+                    sss,
+                )
+            });
+            if from_studio.is_none() {
+                let r = doc.dom.insert(
+                    sss,
+                    script(
+                        "Script",
+                        "AvatarAbilitiesServerScript",
+                        AVATAR_ABILITIES_SERVER_FALLBACK.to_string(),
+                    ),
+                );
+                doc.mark_tree(r);
+            }
+            added.push("AvatarAbilitiesServerScript");
+        }
+    }
+    Ok(added)
+}
+
+/// Inserts `AbilityManagerActor` into a newly spawned character when the place
+/// uses Roblox's Luau Character Controller Library (`AvatarAbilities`).
+fn insert_ability_manager_actor(doc: &mut Document, character: Ref) -> bool {
+    if child_named(doc, character, "AbilityManagerActor").is_some() {
+        return false;
+    }
+    if let Some(root_dir) = studio_dir() {
+        if insert_model(
+            doc,
+            &root_dir.join("content/avatar/abilities/AbilityManagerActor.rbxm"),
+            "AbilityManagerActor",
+            character,
+        )
+        .is_some()
+        {
+            return true;
+        }
+    }
+    let actor = doc.dom.insert(
+        character,
+        InstanceBuilder::new("Actor")
+            .with_name("AbilityManagerActor")
+            .with_child(script(
+                "Script",
+                "ServerInitialize",
+                ABILITY_MANAGER_SERVER_INIT_FALLBACK.to_string(),
+            ))
+            .with_child(script(
+                "LocalScript",
+                "ClientInitialize",
+                ABILITY_MANAGER_CLIENT_INIT_FALLBACK.to_string(),
+            )),
+    );
+    doc.mark_tree(actor);
+    true
+}
+
 /// Adds Health and Animate to a new character (after StarterCharacterScripts
 /// were copied in, so a place's own Health / Animate stays). Returns the names added.
 pub fn insert_character_scripts(
@@ -654,11 +1170,14 @@ pub fn insert_character_scripts(
     character: Ref,
     rig: RigType,
 ) -> Vec<&'static str> {
+    let mut added = Vec::new();
+    if lua_character_controller_on(doc) && insert_ability_manager_actor(doc, character) {
+        added.push("AbilityManagerActor");
+    }
     let Some(root_dir) = studio_dir() else {
-        return Vec::new();
+        return added;
     };
     let avatar = root_dir.join("content/avatar/scripts");
-    let mut added = Vec::new();
     if child_named(doc, character, "Health").is_none()
         && insert_model(
             doc,
@@ -1208,5 +1727,35 @@ mod tests {
         let (d, ch) = animate(false);
         let a = child_named(&d, ch, "Animate").unwrap();
         assert_eq!(d.class_of(a).unwrap().as_str(), "LocalScript");
+    }
+
+    #[test]
+    fn server_authority_fallback_installs_without_studio_dir() {
+        let mut d = Document::new_place();
+        crate::authority::set_server(&mut d);
+        let added = insert_server_authority_fallback(&mut d);
+        assert_eq!(added, vec!["PlayerModule"]);
+        let root = d.dom.root_ref();
+        let sp = d.find_child(root, "StarterPlayer").unwrap();
+        let pm = child_named(&d, sp, "PlayerModule").unwrap();
+        let sa = child_named(&d, pm, "ServerAuthority").unwrap();
+        let srv = child_named(&d, sa, "ServerAuthorityServer").unwrap();
+        let cli = child_named(&d, sa, "ServerAuthorityClient").unwrap();
+        assert_eq!(crate::doc::enum_u32(d.prop(srv, "RunContext")), Some(1));
+        assert_eq!(crate::doc::enum_u32(d.prop(cli, "RunContext")), Some(2));
+        assert_eq!(d.prop(srv, "Enabled"), Some(Variant::Bool(true)));
+        assert_eq!(d.prop(cli, "Enabled"), Some(Variant::Bool(true)));
+        let ctx = child_named(&d, child_named(&d, pm, "InputContexts").unwrap(), "CharacterContext").unwrap();
+        assert!(child_named(&d, ctx, "MoveAction").is_some());
+        assert!(child_named(&d, ctx, "JumpAction").is_some());
+        assert!(insert_server_authority_fallback(&mut d).is_empty());
+
+        let mut d2 = Document::new_place();
+        let sp2 = d2.find_child(d2.dom.root_ref(), "StarterPlayer").unwrap();
+        d2.dom.get_by_ref_mut(sp2).unwrap().properties.insert(
+            rbx_dom_weak::ustr("CreateDefaultPlayerModule"),
+            Variant::Bool(false),
+        );
+        assert!(insert_server_authority_fallback(&mut d2).is_empty());
     }
 }

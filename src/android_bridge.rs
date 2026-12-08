@@ -123,7 +123,11 @@ pub fn take_input_blurred() -> bool {
     }
     #[cfg(target_os = "android")]
     {
-        return rustudio_core::android_ffi::take_input_blurred();
+        let blurred = rustudio_core::android_ffi::take_input_blurred();
+        if blurred {
+            android_ime_state::note_blurred();
+        }
+        return blurred;
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -145,18 +149,315 @@ pub fn sync_keyboard(_wants_keyboard: bool) -> bool {
     false
 }
 
+#[cfg(target_os = "android")]
+mod android_ime_state {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    pub struct State {
+        pub shown: bool,
+        pub shown_at: Option<Instant>,
+        pub hide_since: Option<Instant>,
+        pub last_focused: Option<eframe::egui::Id>,
+        pub just_shown_now: bool,
+        pub pending_blur: bool,
+        pub last_ime_open: bool,
+        pub logged_focus_drop: bool,
+    }
+
+    pub static STATE: Mutex<State> = Mutex::new(State {
+        shown: false,
+        shown_at: None,
+        hide_since: None,
+        last_focused: None,
+        just_shown_now: false,
+        pending_blur: false,
+        last_ime_open: false,
+        logged_focus_drop: false,
+    });
+
+    pub fn note_shown() {
+        if let Ok(mut st) = STATE.lock() {
+            st.shown = true;
+            st.shown_at = Some(Instant::now());
+            st.hide_since = None;
+            st.just_shown_now = true;
+            st.pending_blur = false;
+            st.logged_focus_drop = false;
+        }
+    }
+
+    pub fn note_hidden() {
+        if let Ok(mut st) = STATE.lock() {
+            st.shown = false;
+            st.shown_at = None;
+            st.hide_since = None;
+            st.last_focused = None;
+            st.just_shown_now = false;
+            st.pending_blur = false;
+            st.logged_focus_drop = false;
+        }
+    }
+
+    pub fn note_blurred() {
+        if let Ok(mut st) = STATE.lock() {
+            let in_grace = st
+                .shown_at
+                .is_some_and(|t| t.elapsed() <= Duration::from_millis(450));
+            if !in_grace {
+                st.pending_blur = true;
+            }
+        }
+    }
+
+    pub fn recently_shown(within: Duration) -> bool {
+        STATE
+            .lock()
+            .ok()
+            .and_then(|st| st.shown_at)
+            .is_some_and(|t| t.elapsed() <= within)
+    }
+}
+
+pub fn keyboard_recently_shown(within: std::time::Duration) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        return android_ime_state::recently_shown(within);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = within;
+        false
+    }
+}
+
+/// Logs lightweight, zero-PII IME focus-loss / inset-crossing transitions on
+/// iOS so keyboard issues show up directly in mobile telemetry logs.
+#[cfg(target_os = "ios")]
+pub fn track_ios_ime_telemetry(ctx: &eframe::egui::Context) {
+    use std::sync::Mutex;
+    struct IosImeDiag {
+        last_focused: Option<eframe::egui::Id>,
+        last_ime_open: bool,
+        last_shown_at: Option<std::time::Instant>,
+    }
+    static IOS_DIAG: Mutex<IosImeDiag> = Mutex::new(IosImeDiag {
+        last_focused: None,
+        last_ime_open: false,
+        last_shown_at: None,
+    });
+    let ime_h = rustudio_core::ios_ffi::ime_height_dp();
+    let ime_open = ime_h > 40.0;
+    let focused = ctx.memory(|m| m.focused());
+    let o_ime = ctx.output(|o| o.ime.is_some());
+    let te_foc = ctx.text_edit_focused();
+    let Ok(mut st) = IOS_DIAG.lock() else { return };
+    if ime_open != st.last_ime_open {
+        let ms = st.last_shown_at.map(|t| t.elapsed().as_millis()).unwrap_or(0);
+        rustudio_core::android_telemetry::push(
+            "ime",
+            &format!(
+                "ime_h open={}->{ime_open} h={ime_h:.0} foc={focused:?} o_ime={o_ime} te_foc={te_foc} since_ms={ms}",
+                st.last_ime_open,
+            ),
+        );
+        st.last_ime_open = ime_open;
+    }
+    if focused != st.last_focused {
+        if let Some(prev) = st.last_focused {
+            if focused.is_none() && (ime_open || st.last_shown_at.is_some_and(|t| t.elapsed().as_secs() < 5)) {
+                let (any_click, any_press, esc, enter, touches, ptr) = ctx.input(|i| {
+                    (
+                        i.pointer.any_click(),
+                        i.pointer.any_pressed(),
+                        i.key_pressed(eframe::egui::Key::Escape),
+                        i.key_pressed(eframe::egui::Key::Enter),
+                        i.any_touches(),
+                        i.pointer.interact_pos().or(i.pointer.latest_pos()),
+                    )
+                });
+                let lift = ctx
+                    .data(|d| d.get_temp::<f32>(eframe::egui::Id::new("ios_keyboard_lift")))
+                    .unwrap_or(0.0);
+                let prev_rect = ctx.read_response(prev).map(|r| r.rect);
+                let ms = st.last_shown_at.map(|t| t.elapsed().as_millis()).unwrap_or(0);
+                rustudio_core::android_telemetry::push(
+                    "ime",
+                    &format!(
+                        "focus_drop prev={prev:?} h={ime_h:.0} since_ms={ms} o_ime={o_ime} te_foc={te_foc} clk={any_click} prs={any_press} esc={esc} ent={enter} tch={touches} lift={lift:.1} ptr={ptr:?} rect={prev_rect:?}"
+                    ),
+                );
+            }
+        }
+        if focused.is_some() && (o_ime || te_foc) {
+            st.last_shown_at = Some(std::time::Instant::now());
+        }
+        st.last_focused = focused;
+    }
+}
+
+/// Edge-triggered, debounced Android soft-keyboard controller backed by
+/// `RustudioActivity`'s `ImeBridgeView`. Shares state with `show_keyboard_now`
+/// and `hide_keyboard_now` so manual show/hide calls never desync debounce
+/// tracking, and syncs user-initiated keyboard dismissal back to egui focus.
+#[cfg(target_os = "android")]
+pub fn sync_android_keyboard(ctx: &eframe::egui::Context) {
+    let focused = ctx.memory(|m| m.focused());
+    let focused_is_readonly_select =
+        focused == Some(eframe::egui::Id::new(crate::assistant::ui::ASSISTANT_SELECT_EDIT_ID));
+    let o_ime = ctx.output(|o| o.ime.is_some());
+    let te_foc = ctx.text_edit_focused();
+    let wants_ime = !focused_is_readonly_select && (o_ime || te_foc);
+    // Poll IME inset height so external dismissals (e.g. Android back/chevron
+    // on Start Page or floating windows) always latch `inputBlurred`.
+    let ime_h = rustudio_core::android_ffi::ime_height_dp();
+    let ime_open = ime_h > 40.0;
+    let ffi_blurred = rustudio_core::android_ffi::take_input_blurred();
+
+    let Ok(mut st) = android_ime_state::STATE.lock() else { return };
+    let since_show_ms = st.shown_at.map(|t| t.elapsed().as_millis()).unwrap_or(0);
+    if ime_open != st.last_ime_open {
+        rustudio_core::android_telemetry::push(
+            "ime",
+            &format!(
+                "ime_h open={}->{ime_open} h={ime_h:.0} shown={} foc={focused:?} o_ime={o_ime} te_foc={te_foc} since_ms={since_show_ms}",
+                st.last_ime_open, st.shown,
+            ),
+        );
+        st.last_ime_open = ime_open;
+    }
+    let blurred = ffi_blurred || std::mem::take(&mut st.pending_blur);
+    if blurred {
+        let applied = st.shown
+            && st.shown_at.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(450));
+        rustudio_core::android_telemetry::push(
+            "ime",
+            &format!(
+                "blur applied={applied} h={ime_h:.0} since_ms={since_show_ms} shown={} foc={focused:?}",
+                st.shown,
+            ),
+        );
+        if applied {
+            st.shown = false;
+            st.shown_at = None;
+            st.hide_since = None;
+            st.last_focused = None;
+            st.just_shown_now = false;
+            st.logged_focus_drop = false;
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            return;
+        }
+    }
+
+    if wants_ime {
+        st.hide_since = None;
+        st.logged_focus_drop = false;
+        let just_shown = std::mem::take(&mut st.just_shown_now);
+        if !st.shown {
+            st.shown = true;
+            st.shown_at = Some(std::time::Instant::now());
+            st.last_focused = focused;
+            rustudio_core::android_telemetry::push(
+                "ime",
+                &format!("show foc={focused:?} h={ime_h:.0} o_ime={o_ime} te_foc={te_foc}"),
+            );
+            rustudio_core::android_ffi::show_keyboard();
+        } else if just_shown {
+            // `show_keyboard_now()` already opened the keyboard earlier this frame;
+            // adopt `focused` without issuing a duplicate `showKeyboard()` call.
+            st.last_focused = focused;
+        } else if focused != st.last_focused {
+            // Focus switched directly between two text inputs while the soft
+            // keyboard remained open: restart the IME session so stale
+            // composing text from the old widget cannot backspace into the new.
+            let prev = st.last_focused;
+            st.last_focused = focused;
+            rustudio_core::android_telemetry::push(
+                "ime",
+                &format!("restart prev={prev:?} next={focused:?} h={ime_h:.0} since_ms={since_show_ms}"),
+            );
+            rustudio_core::android_ffi::show_keyboard();
+        }
+        // Keep draining `ImeBridgeView` commits promptly even on static screens (e.g. Start Page).
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    } else if st.shown {
+        st.just_shown_now = false;
+        if !st.logged_focus_drop {
+            st.logged_focus_drop = true;
+            let (any_click, any_press, esc, enter, touches, ptr) = ctx.input(|i| {
+                (
+                    i.pointer.any_click(),
+                    i.pointer.any_pressed(),
+                    i.key_pressed(eframe::egui::Key::Escape),
+                    i.key_pressed(eframe::egui::Key::Enter),
+                    i.any_touches(),
+                    i.pointer.interact_pos().or(i.pointer.latest_pos()),
+                )
+            });
+            let lift = ctx
+                .data(|d| d.get_temp::<f32>(eframe::egui::Id::new("ios_keyboard_lift")))
+                .unwrap_or(0.0);
+            let prev = st.last_focused;
+            let prev_rect = prev.and_then(|id| ctx.read_response(id)).map(|r| r.rect);
+            rustudio_core::android_telemetry::push(
+                "ime",
+                &format!(
+                    "focus_drop prev={prev:?} cur={focused:?} h={ime_h:.0} since_ms={since_show_ms} o_ime={o_ime} te_foc={te_foc} clk={any_click} prs={any_press} esc={esc} ent={enter} tch={touches} lift={lift:.1} ptr={ptr:?} rect={prev_rect:?}"
+                ),
+            );
+        }
+        let now = std::time::Instant::now();
+        let since = *st.hide_since.get_or_insert(now);
+        if now.duration_since(since) >= std::time::Duration::from_millis(180) {
+            rustudio_core::android_telemetry::push(
+                "ime",
+                &format!(
+                    "hide reason=debounce prev={:?} h={ime_h:.0} since_ms={since_show_ms}",
+                    st.last_focused,
+                ),
+            );
+            st.shown = false;
+            st.shown_at = None;
+            st.hide_since = None;
+            st.last_focused = None;
+            st.logged_focus_drop = false;
+            rustudio_core::android_ffi::hide_keyboard();
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+    }
+}
+
 pub fn keep_keyboard_alive() {}
 pub fn show_keyboard_now() {
     #[cfg(target_os = "ios")]
-    rustudio_core::ios_ffi::show_keyboard();
+    {
+        rustudio_core::android_telemetry::push("ime", "show_now ios");
+        rustudio_core::ios_ffi::show_keyboard();
+    }
     #[cfg(target_os = "android")]
-    rustudio_core::android_ffi::show_keyboard();
+    {
+        android_ime_state::note_shown();
+        rustudio_core::android_telemetry::push("ime", "show_now android");
+        rustudio_core::android_ffi::show_keyboard();
+    }
 }
 pub fn hide_keyboard_now() {
     #[cfg(target_os = "ios")]
-    rustudio_core::ios_ffi::hide_keyboard();
+    {
+        rustudio_core::android_telemetry::push("ime", "hide_now ios");
+        rustudio_core::ios_ffi::hide_keyboard();
+    }
     #[cfg(target_os = "android")]
-    rustudio_core::android_ffi::hide_keyboard();
+    {
+        android_ime_state::note_hidden();
+        rustudio_core::android_telemetry::push("ime", "hide_now android");
+        rustudio_core::android_ffi::hide_keyboard();
+    }
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(win) = web_sys::window() {

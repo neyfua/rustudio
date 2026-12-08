@@ -121,6 +121,13 @@ impl Editor {
             .map(|c| c.place_id)
             .filter(|p| *p > 0)
             .or_else(|| self.live_team_create_ids().map(|(_, p)| p));
+        let root_place_id = self
+            .game
+            .doc
+            .cloud
+            .as_ref()
+            .map(|c| c.root_place_id)
+            .filter(|p| *p > 0);
 
         // Register visible entries into toolbox's asset map so ToolboxDrag works
         // seamlessly with the 3D Viewport and Explorer drop targets!
@@ -144,6 +151,7 @@ impl Editor {
             project_name: &project_name,
             universe_id,
             place_id,
+            root_place_id,
             instance_name: &name_fn,
         };
         self.asset_manager.show(ui, &dctx);
@@ -169,6 +177,16 @@ impl Editor {
                 }
                 Action::OpenPlace(pid) => {
                     self.asset_manager_open_place_window(pid);
+                }
+                Action::PlaceRenamed { place_id, name } => {
+                    if let Some(cloud) = self.game.doc.cloud.as_mut() {
+                        if cloud.place_id == place_id {
+                            if self.game.doc.title == cloud.name {
+                                self.game.doc.title = name.clone();
+                            }
+                            cloud.name = name;
+                        }
+                    }
                 }
                 Action::SelectInstances(refs) => {
                     let valid: Vec<_> = refs

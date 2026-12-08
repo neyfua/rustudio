@@ -195,7 +195,7 @@ impl Camera {
     /// Half the orthographic view's width and height (studs): Studio sizes
     /// the height (Vertical), width (Horizontal), diagonal or larger side
     /// (MaxAxis) by OrthographicSize; ViewStretch widens it.
-    fn ortho_half(&self, aspect: f32) -> Option<(f32, f32)> {
+    pub(crate) fn ortho_half(&self, aspect: f32) -> Option<(f32, f32)> {
         let (size, mode) = self.ortho?;
         let a = aspect.max(0.01);
         let s = size * 0.5;

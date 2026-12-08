@@ -51,6 +51,7 @@ targets:
       - sdk: CoreHaptics.framework
       - sdk: CoreText.framework
       - sdk: Foundation.framework
+      - sdk: GameController.framework
       - sdk: IOSurface.framework
       - sdk: Metal.framework
       - sdk: QuartzCore.framework

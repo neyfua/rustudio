@@ -136,6 +136,7 @@ impl Previews {
             let mut dom = *dom;
             let vf = doc.dom.insert(Ref::none(), InstanceBuilder::new("ViewportFrame").with_name("ToolboxPreview"));
             let roots = dom.root().children().to_vec();
+            super::insert::pose_rigs(&mut dom, &roots);
             for r in roots {
                 dom.transfer(r, &mut doc.dom, vf);
             }

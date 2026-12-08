@@ -73,7 +73,21 @@ fn copy_text(ctx: &egui::Context, text: String) {
             return;
         }
     }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    crate::android_bridge::clipboard_set(&text);
     ctx.copy_text(text);
+}
+
+fn mark_copied(ctx: &egui::Context, key: &str) {
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(("mcp_copied_at", key)), now));
+    ctx.request_repaint_after(std::time::Duration::from_millis(1600));
+}
+
+fn is_recently_copied(ctx: &egui::Context, key: &str) -> bool {
+    let now = ctx.input(|i| i.time);
+    ctx.data(|d| d.get_temp::<f64>(egui::Id::new(("mcp_copied_at", key))))
+        .is_some_and(|t| now >= t && (now - t) < 1.5)
 }
 
 /// Where this rustudio binary is (for the desktop stdio command).
@@ -136,19 +150,34 @@ impl Editor {
                 let n = self.mcp.confirm.len();
                 return (theme::warn(), "Waiting for OK", format!("{n} call(s) waiting for your OK"));
             }
+            let local_port = self.mcp.port();
             let Some(web) = &self.mcp.web else {
+                if let Some(p) = local_port {
+                    return (STUDIO_GREEN, "Listening", format!("Listening on 127.0.0.1:{p}"));
+                }
                 return (theme::text_dim(), "Off", "Server is turned off".into());
             };
+            let local_suffix = local_port.map(|p| format!(" · 127.0.0.1:{p}")).unwrap_or_default();
             match web.state() {
-                super::web_transport::WebState::Connecting => (theme::warn(), "Connecting", "Connecting to MCP relay…".into()),
+                super::web_transport::WebState::Connecting => {
+                    if let Some(p) = local_port {
+                        (STUDIO_GREEN, "Listening", format!("127.0.0.1:{p} · connecting to relay…"))
+                    } else {
+                        (theme::warn(), "Connecting", "Connecting to MCP relay…".into())
+                    }
+                }
                 super::web_transport::WebState::Reconnecting { attempt, reason } => {
-                    (theme::warn(), "Reconnecting", format!("Reconnecting (#{attempt}): {reason}"))
+                    if let Some(p) = local_port {
+                        (STUDIO_GREEN, "Listening", format!("127.0.0.1:{p} · relay reconnecting (#{attempt})"))
+                    } else {
+                        (theme::warn(), "Reconnecting", format!("Reconnecting (#{attempt}): {reason}"))
+                    }
                 }
                 super::web_transport::WebState::Error(e) => (theme::error(), "Relay Error", format!("Relay error: {e}")),
                 super::web_transport::WebState::Connected => {
                     let clients = self.mcp.clients();
                     if clients.is_empty() {
-                        (STUDIO_GREEN, "Connected", "Connected to relay · no clients yet".into())
+                        (STUDIO_GREEN, "Connected", format!("Connected to relay{local_suffix} · no clients yet"))
                     } else {
                         let names: Vec<String> = clients.iter().map(|c| c.name.clone()).collect();
                         (STUDIO_BLUE, "Active", format!("{} client(s): {}", clients.len(), names.join(", ")))
@@ -279,167 +308,189 @@ impl Editor {
         }
     }
 
+    /// Ensures the MCP server/session settings are initialized before UI reads
+    /// `session_id`, URL, or status (avoids an empty session URL on frame 1).
+    pub fn mcp_ensure_init(&mut self) {
+        self.mcp.init(crate::layout_store::enabled(&self.harness));
+    }
+
     /// The Experience-Settings-style MCP dialog plus confirmation modals.
     pub fn mcp_windows(&mut self, ctx: &egui::Context) {
+        self.mcp_ensure_init();
+        if self.mcp.panel_open {
+            let screen = ctx.content_rect();
+            let [ins_l, ins_t, ins_r, ins_b] = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+            let safe = Rect::from_min_max(
+                Pos2::new(screen.min.x + ins_l, screen.min.y + ins_t),
+                Pos2::new(
+                    (screen.max.x - ins_r).max(screen.min.x + ins_l + 260.0),
+                    (screen.max.y - ins_b).max(screen.min.y + ins_t + 240.0),
+                ),
+            );
+            let narrow = safe.width() < 640.0 || safe.height() < 500.0 || rustudio_core::rustudio_settings::mobile_ui();
+            let pad = if narrow { Vec2::new(12.0, 12.0) } else { Vec2::splat(40.0) };
+            let max_size = (safe.size() - pad).max(Vec2::new(260.0, 220.0));
+            let def_size = if narrow {
+                max_size
+            } else {
+                Vec2::new(820.0, 580.0).min(max_size)
+            };
+            let def_pos = safe.center() - def_size * 0.5;
+
+            let mut open = true;
+            let mut want_close = false;
+            let mut win = egui::Window::new("MCP Server")
+                .id(egui::Id::new("mcp_panel"))
+                .order(egui::Order::Foreground)
+                .open(&mut open)
+                .constrain_to(safe)
+                .max_size(max_size)
+                .resizable(!narrow)
+                .movable(!narrow)
+                .collapsible(false)
+                .frame(
+                    egui::Frame::window(&ctx.global_style())
+                        .fill(theme::panel())
+                        .inner_margin(egui::Margin::ZERO)
+                        .stroke(Stroke::new(1.0, theme::divider())),
+                );
+            win = if narrow {
+                win.fixed_pos(def_pos).fixed_size(def_size)
+            } else {
+                win.default_pos(def_pos)
+                    .default_size(def_size)
+                    .min_size(Vec2::new(640.0, 420.0).min(max_size))
+            };
+
+            win.show(ctx, |ui| {
+                let full = ui.available_rect_before_wrap();
+                let min_w = if narrow { full.width().max(240.0) } else { full.width().max(640.0) };
+                let min_h = if narrow { full.height().max(180.0) } else { full.height().max(390.0) };
+                let full = Rect::from_min_size(full.min, Vec2::new(min_w, min_h));
+                ui.allocate_rect(full, Sense::hover());
+
+                let footer_h = if narrow { 48.0 } else { FOOTER_HEIGHT };
+                let body_h = (full.height() - footer_h - 1.0).max(120.0);
+                let hsep_rect = Rect::from_min_size(Pos2::new(full.min.x, full.min.y + body_h), Vec2::new(full.width(), 1.0));
+                let footer_rect = Rect::from_min_max(Pos2::new(full.min.x, hsep_rect.max.y), full.max);
+
+                let p = ui.painter();
+                p.rect_filled(footer_rect, 0.0, theme::panel_dark());
+                p.rect_filled(hsep_rect, 0.0, theme::divider());
+
+                if narrow {
+                    // Compact top tab strip for narrow / mobile screens (portrait & landscape)
+                    let tab_bar_h = 42.0;
+                    let tab_rect = Rect::from_min_size(full.min, Vec2::new(full.width(), tab_bar_h));
+                    let tab_sep = Rect::from_min_size(Pos2::new(full.min.x, tab_rect.max.y), Vec2::new(full.width(), 1.0));
+                    let content_outer = Rect::from_min_max(Pos2::new(full.min.x, tab_sep.max.y), Pos2::new(full.max.x, hsep_rect.min.y));
+
+                    let p = ui.painter();
+                    p.rect_filled(tab_rect, 0.0, theme::panel_dark());
+                    p.rect_filled(tab_sep, 0.0, theme::divider());
+                    p.rect_filled(content_outer, 0.0, theme::panel());
+
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(tab_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        |ui| {
+                            ui.set_clip_rect(tab_rect);
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            self.mcp_draw_top_tabs(ui, tab_rect.width());
+                        },
+                    );
+
+                    let content_inner = Rect::from_min_max(
+                        Pos2::new(content_outer.min.x + 14.0, content_outer.min.y + 10.0),
+                        Pos2::new(content_outer.max.x - 10.0, content_outer.max.y - 8.0),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(content_inner)
+                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        |ui| {
+                            ui.set_clip_rect(content_outer);
+                            egui::ScrollArea::vertical()
+                                .id_salt(("mcp_scroll", self.mcp.tab))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_width((content_inner.width() - 10.0).max(200.0));
+                                    self.mcp_draw_page(ui, true);
+                                });
+                        },
+                    );
+                } else {
+                    // Full Experience Settings split: left sidebar + right scrollable content
+                    let sidebar_rect = Rect::from_min_size(full.min, Vec2::new(SIDEBAR_WIDTH, body_h));
+                    let vsep_rect = Rect::from_min_size(Pos2::new(sidebar_rect.max.x, full.min.y), Vec2::new(1.0, body_h));
+                    let content_outer = Rect::from_min_max(Pos2::new(vsep_rect.max.x, full.min.y), Pos2::new(full.max.x, full.min.y + body_h));
+
+                    let p = ui.painter();
+                    p.rect_filled(sidebar_rect, 0.0, theme::panel_dark());
+                    p.rect_filled(content_outer, 0.0, theme::panel());
+                    p.rect_filled(vsep_rect, 0.0, theme::divider());
+
+                    let sidebar_inner = Rect::from_min_max(
+                        Pos2::new(sidebar_rect.min.x, sidebar_rect.min.y + 8.0),
+                        Pos2::new(sidebar_rect.max.x, sidebar_rect.max.y - 8.0),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(sidebar_inner)
+                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        |ui| {
+                            ui.set_clip_rect(sidebar_rect);
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            self.mcp_draw_sidebar(ui);
+                        },
+                    );
+
+                    let content_inner = Rect::from_min_max(
+                        Pos2::new(content_outer.min.x + 26.0, content_outer.min.y + 18.0),
+                        Pos2::new(content_outer.max.x - 18.0, content_outer.max.y - 14.0),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(content_inner)
+                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        |ui| {
+                            ui.set_clip_rect(content_outer);
+                            egui::ScrollArea::vertical()
+                                .id_salt(("mcp_scroll", self.mcp.tab))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_width((content_inner.width() - 16.0).max(240.0));
+                                    self.mcp_draw_page(ui, false);
+                                });
+                        },
+                    );
+                }
+
+                // Sticky footer
+                let footer_inner = footer_rect.shrink2(Vec2::new(if narrow { 10.0 } else { 18.0 }, 6.0));
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(footer_inner)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        ui.set_clip_rect(footer_rect);
+                        self.mcp_draw_footer(ui, narrow, &mut want_close);
+                    },
+                );
+            });
+
+            self.mcp.panel_open = open && !want_close;
+            if let Some(r) = ctx.memory(|m| m.area_rect(egui::Id::new("mcp_panel"))) {
+                self.ui_rects.insert("mcp.panel", r);
+            }
+        }
+
+        // Draw approval modals after mcp_panel so they always sit on top of it
+        // and above mobile chrome.
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         self.mcp_auth_ui(ctx);
         self.mcp_confirm_ui(ctx);
-        if !self.mcp.panel_open {
-            return;
-        }
-
-        let screen = ctx.content_rect();
-        let narrow = screen.width() < 640.0;
-        let def_size = if narrow {
-            Vec2::new((screen.width() - 16.0).max(280.0), (screen.height() - 28.0).max(360.0))
-        } else {
-            Vec2::new(820.0, 580.0).min(screen.size() - Vec2::splat(40.0))
-        };
-        let def_pos = screen.center() - def_size * 0.5;
-
-        let mut open = true;
-        let mut want_close = false;
-        let mut win = egui::Window::new("MCP Server")
-            .id(egui::Id::new("mcp_panel"))
-            .open(&mut open)
-            .default_size(def_size)
-            .max_size(screen.size() - Vec2::splat(12.0))
-            .resizable(!narrow)
-            .collapsible(false)
-            .frame(
-                egui::Frame::window(&ctx.global_style())
-                    .fill(theme::panel())
-                    .inner_margin(egui::Margin::ZERO)
-                    .stroke(Stroke::new(1.0, theme::divider())),
-            );
-        win = if narrow {
-            win.anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        } else {
-            win.default_pos(def_pos).min_size([640.0, 420.0])
-        };
-
-        win.show(ctx, |ui| {
-            let full = ui.available_rect_before_wrap();
-            let min_w = if narrow { full.width().max(260.0) } else { full.width().max(640.0) };
-            let min_h = if narrow { full.height().max(320.0) } else { full.height().max(390.0) };
-            let full = Rect::from_min_size(full.min, Vec2::new(min_w, min_h));
-            ui.allocate_rect(full, Sense::hover());
-
-            let footer_h = if narrow { 46.0 } else { FOOTER_HEIGHT };
-            let body_h = (full.height() - footer_h - 1.0).max(180.0);
-            let hsep_rect = Rect::from_min_size(Pos2::new(full.min.x, full.min.y + body_h), Vec2::new(full.width(), 1.0));
-            let footer_rect = Rect::from_min_max(Pos2::new(full.min.x, hsep_rect.max.y), full.max);
-
-            let p = ui.painter();
-            p.rect_filled(footer_rect, 0.0, theme::panel_dark());
-            p.rect_filled(hsep_rect, 0.0, theme::divider());
-
-            if narrow {
-                // Compact top tab strip for narrow / mobile Safari screens
-                let tab_bar_h = 40.0;
-                let tab_rect = Rect::from_min_size(full.min, Vec2::new(full.width(), tab_bar_h));
-                let tab_sep = Rect::from_min_size(Pos2::new(full.min.x, tab_rect.max.y), Vec2::new(full.width(), 1.0));
-                let content_outer = Rect::from_min_max(Pos2::new(full.min.x, tab_sep.max.y), Pos2::new(full.max.x, hsep_rect.min.y));
-
-                let p = ui.painter();
-                p.rect_filled(tab_rect, 0.0, theme::panel_dark());
-                p.rect_filled(tab_sep, 0.0, theme::divider());
-                p.rect_filled(content_outer, 0.0, theme::panel());
-
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(tab_rect)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                    |ui| {
-                        ui.set_clip_rect(tab_rect);
-                        ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        self.mcp_draw_top_tabs(ui, tab_rect.width());
-                    },
-                );
-
-                let content_inner = Rect::from_min_max(
-                    Pos2::new(content_outer.min.x + 14.0, content_outer.min.y + 12.0),
-                    Pos2::new(content_outer.max.x - 10.0, content_outer.max.y - 10.0),
-                );
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(content_inner)
-                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
-                    |ui| {
-                        ui.set_clip_rect(content_outer);
-                        egui::ScrollArea::vertical()
-                            .id_salt(("mcp_scroll", self.mcp.tab))
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.set_width((content_inner.width() - 10.0).max(200.0));
-                                self.mcp_draw_page(ui, true);
-                            });
-                    },
-                );
-            } else {
-                // Full Experience Settings split: left sidebar + right scrollable content
-                let sidebar_rect = Rect::from_min_size(full.min, Vec2::new(SIDEBAR_WIDTH, body_h));
-                let vsep_rect = Rect::from_min_size(Pos2::new(sidebar_rect.max.x, full.min.y), Vec2::new(1.0, body_h));
-                let content_outer = Rect::from_min_max(Pos2::new(vsep_rect.max.x, full.min.y), Pos2::new(full.max.x, full.min.y + body_h));
-
-                let p = ui.painter();
-                p.rect_filled(sidebar_rect, 0.0, theme::panel_dark());
-                p.rect_filled(content_outer, 0.0, theme::panel());
-                p.rect_filled(vsep_rect, 0.0, theme::divider());
-
-                let sidebar_inner = Rect::from_min_max(
-                    Pos2::new(sidebar_rect.min.x, sidebar_rect.min.y + 8.0),
-                    Pos2::new(sidebar_rect.max.x, sidebar_rect.max.y - 8.0),
-                );
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(sidebar_inner)
-                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
-                    |ui| {
-                        ui.set_clip_rect(sidebar_rect);
-                        ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        self.mcp_draw_sidebar(ui);
-                    },
-                );
-
-                let content_inner = Rect::from_min_max(
-                    Pos2::new(content_outer.min.x + 26.0, content_outer.min.y + 18.0),
-                    Pos2::new(content_outer.max.x - 18.0, content_outer.max.y - 14.0),
-                );
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(content_inner)
-                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
-                    |ui| {
-                        ui.set_clip_rect(content_outer);
-                        egui::ScrollArea::vertical()
-                            .id_salt(("mcp_scroll", self.mcp.tab))
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.set_width((content_inner.width() - 16.0).max(240.0));
-                                self.mcp_draw_page(ui, false);
-                            });
-                    },
-                );
-            }
-
-            // Sticky footer
-            let footer_inner = footer_rect.shrink2(Vec2::new(if narrow { 12.0 } else { 18.0 }, 8.0));
-            ui.scope_builder(
-                egui::UiBuilder::new()
-                    .max_rect(footer_inner)
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                |ui| {
-                    ui.set_clip_rect(footer_rect);
-                    self.mcp_draw_footer(ui, narrow, &mut want_close);
-                },
-            );
-        });
-
-        self.mcp.panel_open = open && !want_close;
-        if let Some(r) = ctx.memory(|m| m.area_rect(egui::Id::new("mcp_panel"))) {
-            self.ui_rects.insert("mcp.panel", r);
-        }
     }
 
     fn mcp_draw_sidebar(&mut self, ui: &mut egui::Ui) {
@@ -529,7 +580,7 @@ impl Editor {
         let tab_w = (total_w / Tab::ALL.len() as f32).max(60.0);
         for tab in Tab::ALL {
             let selected = self.mcp.tab == tab;
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(tab_w, 40.0), Sense::click());
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(tab_w, 42.0), Sense::click());
             let p = ui.painter();
             if selected {
                 p.rect_filled(r, 0.0, theme::active_tab());
@@ -553,34 +604,43 @@ impl Editor {
 
     fn mcp_draw_footer(&mut self, ui: &mut egui::Ui, narrow: bool, want_close: &mut bool) {
         let (col, _, text) = self.mcp_status_badge();
-        ui.horizontal_centered(|ui| {
-            let (dr, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
-            ui.painter().circle_filled(dr.center(), 4.0, col);
-            ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(text).size(12.0).color(theme::text_dim())).truncate());
-
+        // Lay out action buttons right-to-left first so long status text on
+        // narrow mobile screens never pushes Copy URL / Done off-screen.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if primary_btn(ui, "Done", if narrow { 64.0 } else { 84.0 }).clicked() {
+                *want_close = true;
+            }
+            ui.add_space(6.0);
+            let copy_key = if self.mcp.tab == Tab::Connect { "footer_json" } else { "footer_url" };
+            let copy_label = if is_recently_copied(ui.ctx(), copy_key) {
+                "Copied!"
+            } else if self.mcp.tab == Tab::Connect {
+                "Copy JSON"
+            } else {
+                "Copy URL"
+            };
+            if secondary_btn(ui, copy_label, if narrow { 82.0 } else { 94.0 }).clicked() {
+                let url = self.mcp_current_url();
+                if self.mcp.tab == Tab::Connect {
+                    let token = self.mcp.settings.require_token.then_some(self.mcp.settings.token.as_str());
+                    copy_text(ui.ctx(), snippets(&url, token).json_http);
+                } else {
+                    copy_text(ui.ctx(), url);
+                }
+                mark_copied(ui.ctx(), copy_key);
+            }
             if self.mcp.error.is_some() {
-                ui.add_space(8.0);
-                if secondary_btn(ui, "Retry", 62.0).clicked() {
+                ui.add_space(6.0);
+                if secondary_btn(ui, "Retry", 58.0).clicked() {
                     self.mcp.retry();
                 }
             }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if primary_btn(ui, "Done", if narrow { 68.0 } else { 84.0 }).clicked() {
-                    *want_close = true;
-                }
-                ui.add_space(8.0);
-                let copy_label = if self.mcp.tab == Tab::Connect { "Copy JSON" } else { "Copy URL" };
-                if secondary_btn(ui, copy_label, if narrow { 82.0 } else { 94.0 }).clicked() {
-                    let url = self.mcp_current_url();
-                    if self.mcp.tab == Tab::Connect {
-                        let token = self.mcp.settings.require_token.then_some(self.mcp.settings.token.as_str());
-                        copy_text(ui.ctx(), snippets(&url, token).json_http);
-                    } else {
-                        copy_text(ui.ctx(), url);
-                    }
-                }
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let (dr, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+                ui.painter().circle_filled(dr.center(), 4.0, col);
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(text).size(12.0).color(theme::text_dim())).truncate());
             });
         });
     }
@@ -625,16 +685,19 @@ impl Editor {
         section_heading(ui, "Transport");
         ui.add_space(8.0);
         setting_row(ui, narrow, "Protocol", |ui| {
-            #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+            #[cfg(target_arch = "wasm32")]
             ui.label(RichText::new("Streamable HTTP (WebSocket relay + OAuth 2.1)").size(12.5).color(theme::text()));
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            ui.label(RichText::new("Streamable HTTP (Local 127.0.0.1 + Cloud Relay)").size(12.5).color(theme::text()));
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             ui.label(RichText::new("Streamable HTTP (127.0.0.1)").size(12.5).color(theme::text()));
         });
         ui.add_space(8.0);
 
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(target_arch = "wasm32"))]
         {
-            setting_row(ui, narrow, "Port", |ui| {
+            let port_label = if cfg!(any(target_os = "ios", target_os = "android")) { "Local Port" } else { "Port" };
+            setting_row(ui, narrow, port_label, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let mut port = self.mcp.settings.port;
                     if ui.add(egui::DragValue::new(&mut port).range(1024..=65535)).changed() {
@@ -656,6 +719,8 @@ impl Editor {
                     }
                 });
             });
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            ui.add_space(8.0);
         }
 
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -665,8 +730,10 @@ impl Editor {
                 mono_pill_box(ui, &url);
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    if secondary_small_btn(ui, "Copy URL").clicked() {
+                    let url_copy_lbl = if is_recently_copied(ui.ctx(), "settings_url") { "Copied!" } else { "Copy URL" };
+                    if secondary_small_btn(ui, url_copy_lbl).clicked() {
                         copy_text(ui.ctx(), url.clone());
+                        mark_copied(ui.ctx(), "settings_url");
                     }
                     if secondary_small_btn(ui, "New URL")
                         .on_hover_text("Rotates your session URL; existing clients will need the new URL")
@@ -704,8 +771,10 @@ impl Editor {
                 if secondary_small_btn(ui, if shown { "Hide" } else { "Show" }).clicked() {
                     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("mcp_show_token"), !shown));
                 }
-                if secondary_small_btn(ui, "Copy Token").clicked() {
+                let tok_copy_lbl = if is_recently_copied(ui.ctx(), "settings_token") { "Copied!" } else { "Copy Token" };
+                if secondary_small_btn(ui, tok_copy_lbl).clicked() {
                     copy_text(ui.ctx(), t);
+                    mark_copied(ui.ctx(), "settings_token");
                 }
                 if secondary_small_btn(ui, "Rotate Token")
                     .on_hover_text("Generates a new secret token")
@@ -842,7 +911,25 @@ impl Editor {
         let token = self.mcp.settings.require_token.then_some(self.mcp.settings.token.as_str());
         let sn = snippets(&url, token);
 
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let local_url = self.mcp.local_url();
+            let local_sn = snippets(&local_url, token);
+            snippet_card(ui, "Local Streamable HTTP Endpoint (Termux / On-Device / adb forward)", &local_url, 1);
+            ui.add_space(10.0);
+            snippet_card(ui, "Local Streamable HTTP JSON", &local_sn.json_http, 7);
+            ui.add_space(10.0);
+            snippet_card(ui, "Remote Relay Endpoint URL", &url, 1);
+            ui.add_space(10.0);
+            snippet_card(ui, "Remote Streamable HTTP JSON", &sn.json_http, 7);
+            if let Some(t) = token {
+                ui.add_space(10.0);
+                let hdr = format!("Authorization: Bearer {t}");
+                snippet_card(ui, "Authorization Header", &hdr, 1);
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
         {
             snippet_card(ui, "MCP Endpoint URL", &url, 1);
             ui.add_space(10.0);
@@ -945,8 +1032,10 @@ impl Editor {
         let max_w = (ctx.content_rect().width() - 24.0).clamp(260.0, 440.0);
         egui::Window::new("Authorize MCP Client")
             .id(egui::Id::new("mcp_oauth_confirm"))
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
+            .movable(false)
             .default_width(max_w)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .frame(
@@ -1001,8 +1090,10 @@ impl Editor {
         let max_w = (ctx.content_rect().width() - 24.0).clamp(260.0, 480.0);
         egui::Window::new("Allow MCP Tool Call?")
             .id(egui::Id::new("mcp_confirm"))
+            .order(egui::Order::Foreground)
             .collapsible(false)
-            .resizable(true)
+            .resizable(!rustudio_core::rustudio_settings::touch_device())
+            .movable(!rustudio_core::rustudio_settings::touch_device())
             .default_width(max_w)
             .max_width(ctx.content_rect().width() - 16.0)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -1100,12 +1191,19 @@ fn toggle_row(ui: &mut egui::Ui, value: &mut bool, tooltip: Option<&str>) -> boo
         let mut r = studio_toggle(ui, value);
         changed = r.changed();
         ui.add_space(6.0);
-        let mut lbl = ui.label(
-            RichText::new(if *value { "On" } else { "Off" })
-                .size(12.0)
-                .strong()
-                .color(if *value { STUDIO_BLUE } else { theme::text_dim() }),
+        let mut lbl = ui.add(
+            egui::Label::new(
+                RichText::new(if *value { "On" } else { "Off" })
+                    .size(12.5)
+                    .strong()
+                    .color(if *value { STUDIO_BLUE } else { theme::text_dim() }),
+            )
+            .sense(Sense::click()),
         );
+        if lbl.clicked() {
+            *value = !*value;
+            changed = true;
+        }
         if let Some(tip) = tooltip {
             r = r.on_hover_text(tip);
             lbl = lbl.on_hover_text(tip);
@@ -1117,7 +1215,8 @@ fn toggle_row(ui: &mut egui::Ui, value: &mut bool, tooltip: Option<&str>) -> boo
 
 /// Studio-style pill toggle switch (exact match of Experience Settings' `studio_toggle`).
 fn studio_toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
-    let desired = Vec2::new(36.0, 20.0);
+    let touch = rustudio_core::rustudio_settings::touch_device();
+    let desired = if touch { Vec2::new(44.0, 26.0) } else { Vec2::new(36.0, 20.0) };
     let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
     if resp.clicked() {
         *on = !*on;
@@ -1166,19 +1265,42 @@ fn snippet_card(ui: &mut egui::Ui, title: &str, text: &str, rows: usize) {
         ui.horizontal(|ui| {
             ui.label(RichText::new(title).size(13.0).strong().color(Color32::WHITE));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if secondary_small_btn(ui, "Copy").clicked() {
+                let lbl = if is_recently_copied(ui.ctx(), title) { "Copied!" } else { "Copy" };
+                if secondary_small_btn(ui, lbl).clicked() {
                     copy_text(ui.ctx(), text.to_string());
+                    mark_copied(ui.ctx(), title);
                 }
             });
         });
         ui.add_space(6.0);
-        let mut t = text.to_string();
-        ui.add(
-            egui::TextEdit::multiline(&mut t)
-                .font(egui::TextStyle::Monospace)
-                .desired_rows(rows)
-                .desired_width(f32::INFINITY),
-        );
+        if rustudio_core::rustudio_settings::touch_device() {
+            egui::Frame::NONE
+                .fill(theme::bg())
+                .stroke(Stroke::new(1.0, theme::divider()))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::horizontal()
+                        .id_salt(("mcp_snippet_hscroll", title))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(text).monospace().size(11.5).color(theme::text()),
+                                )
+                                .extend(),
+                            );
+                        });
+                });
+        } else {
+            let mut t = text.to_string();
+            ui.add(
+                egui::TextEdit::multiline(&mut t)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_rows(rows)
+                    .desired_width(f32::INFINITY),
+            );
+        }
     });
 }
 
@@ -1206,31 +1328,34 @@ fn info_banner(ui: &mut egui::Ui, text: &str) {
 }
 
 fn primary_btn(ui: &mut egui::Ui, label: &str, min_w: f32) -> egui::Response {
+    let min_h = if rustudio_core::rustudio_settings::touch_device() { 34.0 } else { 30.0 };
     ui.add(
         egui::Button::new(RichText::new(label).strong().size(13.0).color(Color32::WHITE))
             .fill(STUDIO_BLUE)
             .corner_radius(CornerRadius::same(4))
-            .min_size(Vec2::new(min_w, 30.0)),
+            .min_size(Vec2::new(min_w, min_h)),
     )
 }
 
 fn secondary_btn(ui: &mut egui::Ui, label: &str, min_w: f32) -> egui::Response {
+    let min_h = if rustudio_core::rustudio_settings::touch_device() { 34.0 } else { 30.0 };
     ui.add(
         egui::Button::new(RichText::new(label).size(13.0).color(theme::text()))
             .fill(theme::panel_alt())
             .stroke(Stroke::new(1.0, theme::divider()))
             .corner_radius(CornerRadius::same(4))
-            .min_size(Vec2::new(min_w, 30.0)),
+            .min_size(Vec2::new(min_w, min_h)),
     )
 }
 
 fn secondary_small_btn(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let min_h = if rustudio_core::rustudio_settings::touch_device() { 32.0 } else { 24.0 };
     ui.add(
-        egui::Button::new(RichText::new(label).size(11.5).color(theme::text()))
+        egui::Button::new(RichText::new(label).size(12.0).color(theme::text()))
             .fill(theme::panel_alt())
             .stroke(Stroke::new(1.0, theme::divider()))
             .corner_radius(CornerRadius::same(4))
-            .min_size(Vec2::new(0.0, 24.0)),
+            .min_size(Vec2::new(0.0, min_h)),
     )
 }
 
@@ -1246,5 +1371,66 @@ mod tests {
         let n = super::snippets("http://x/mcp", None);
         assert!(!n.claude_http.contains("--header"));
         assert_eq!(super::shell_quote("/a b/c"), "'/a b/c'");
+    }
+
+    #[test]
+    fn mcp_panel_fits_and_clicks_copy_url_on_iphone_portrait_and_landscape() {
+        for (w, h) in [(390.0_f32, 844.0_f32), (852.0_f32, 393.0_f32)] {
+            let ctx = egui::Context::default();
+            let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+            let ed = &mut app.ed;
+            ed.mcp.panel_open = true;
+            ed.mcp.error = Some("A very long connection error message that must never push footer buttons off-screen".into());
+
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(w, h));
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            // Render two frames so egui settles layout.
+            for _ in 0..2 {
+                let mut o = ctx.run_ui(raw.clone(), |ui| {
+                    ed.mcp_windows(ui.ctx());
+                });
+                o.textures_delta.clear();
+            }
+            let panel = ed.ui_rects.get("mcp.panel").copied().expect("mcp.panel rect");
+            assert!(
+                panel.min.x >= -0.5 && panel.min.y >= -0.5 && panel.max.x <= w + 0.5 && panel.max.y <= h + 0.5,
+                "panel {panel:?} overflowed {w}x{h}"
+            );
+
+            // Click the "Copy URL" button in the right-aligned footer (left of "Done").
+            let copy_pos = egui::Pos2::new(panel.max.x - 115.0, panel.max.y - 24.0);
+            raw.events = vec![
+                egui::Event::PointerMoved(copy_pos),
+                egui::Event::PointerButton {
+                    pos: copy_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ];
+            let mut o = ctx.run_ui(raw.clone(), |ui| {
+                ed.mcp_windows(ui.ctx());
+            });
+            o.textures_delta.clear();
+            raw.events = vec![
+                egui::Event::PointerMoved(copy_pos),
+                egui::Event::PointerButton {
+                    pos: copy_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ];
+            let mut out = ctx.run_ui(raw, |ui| {
+                ed.mcp_windows(ui.ctx());
+            });
+            out.textures_delta.clear();
+            let copied = out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_)));
+            assert!(copied, "Copy URL tap at {copy_pos:?} in {panel:?} ({w}x{h}) did not trigger CopyText");
+            assert!(super::is_recently_copied(&ctx, "footer_url"), "footer_url not marked copied on {w}x{h}");
+        }
     }
 }

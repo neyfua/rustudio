@@ -1137,7 +1137,8 @@ impl Editor {
             return false;
         }
         let mapper = CanvasMapper::from_editor(self, rect);
-        let touch = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let touch = cfg!(any(target_os = "android", target_os = "ios"))
+            || rustudio_core::rustudio_settings::mobile_ui();
         let hit_px = if touch { HANDLE_HIT_TOUCH } else { HANDLE_HIT_DESKTOP };
         let anchor_hit_px = if touch { ANCHOR_HIT_TOUCH } else { ANCHOR_HIT_DESKTOP };
         let selected = selected_screen_guis(self);
@@ -1376,6 +1377,7 @@ impl Editor {
             || self.gui_gizmo.drag.is_some()
             || self.gui_gizmo.inline_text.is_some()
             || ctx.egui_wants_keyboard_input()
+            || self.plugin_ui.has_text_focus()
             || ctx.input(|i| i.pointer.secondary_down())
         {
             return false;
@@ -1446,7 +1448,8 @@ impl Editor {
         }
 
         let mapper = CanvasMapper::from_editor(self, rect);
-        let touch = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let touch = cfg!(any(target_os = "android", target_os = "ios"))
+            || rustudio_core::rustudio_settings::mobile_ui();
         let hit_px = if touch { HANDLE_HIT_TOUCH } else { HANDLE_HIT_DESKTOP };
         let anchor_hit_px = if touch { ANCHOR_HIT_TOUCH } else { ANCHOR_HIT_DESKTOP };
         let (shift, ctrl, alt, esc, primary_down, primary_pressed) = ctx.input(|i| {
@@ -2229,7 +2232,8 @@ impl Editor {
 
         let mapper = CanvasMapper::from_editor(self, rect);
         let clip_painter = painter.with_clip_rect(rect);
-        let touch = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let touch = cfg!(any(target_os = "android", target_os = "ios"))
+            || rustudio_core::rustudio_settings::mobile_ui();
         let handle_r = if touch { HANDLE_RADIUS_TOUCH } else { HANDLE_RADIUS_DESKTOP };
         let hit_px = if touch { HANDLE_HIT_TOUCH } else { HANDLE_HIT_DESKTOP };
         let anchor_hit_px = if touch { ANCHOR_HIT_TOUCH } else { ANCHOR_HIT_DESKTOP };

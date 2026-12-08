@@ -455,6 +455,7 @@ impl Editor {
         };
         if self.cloud_upload_result().is_some_and(Result::is_ok) {
             self.account_destination = None;
+            self.asset_manager.places.loaded = false;
             self.close_cloud_upload();
             return;
         }

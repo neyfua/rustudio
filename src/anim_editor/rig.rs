@@ -13,13 +13,16 @@ use rustudio_core::body::{is_rigid_joint, joint_enabled, joint_frames, joint_par
 use rustudio_core::doc::{self, Document};
 use rustudio_core::math::{cf_inv, cf_mul, Xform};
 
-use crate::anim_editor::constants::{ANIMSAVES_NAME, FACS_CONTROLS, RBX_ANIMSAVES_NAME};
+use crate::anim_editor::constants::{
+    ANIMSAVES_NAME, AUTOMATIC_SAVE_NAME, FACE_CONTROLS_FOLDER, FACS_CONTROLS, PROP_POSITION,
+    PROP_ROTATION, RBX_ANIMSAVES_NAME,
+};
 use crate::anim_editor::curves::evaluate_track_value;
 use crate::anim_editor::model::{AnimationData, Tick, TrackType};
 use crate::anim_editor::serialization;
 use crate::anim_editor::state::{
-    MigrationChoice, RigAnimSaveEntry, RigCache, RigJointInfo, RigJointKind, RigTypeKind,
-    RigValidationIssue, ValidationSeverity,
+    MigrationChoice, PlaceAnimEntry, RigAnimSaveEntry, RigCache, RigJointInfo, RigJointKind,
+    RigTypeKind, RigValidationIssue, ValidationSeverity,
 };
 
 const IDENTITY_XFORM: Xform = Xform {
@@ -1117,6 +1120,7 @@ pub fn build_rig_cache(doc: &Document, root_model: Ref) -> RigCache {
     }
     sort_anim_saves_latest(&mut cache.anim_saves);
     sort_anim_saves_latest(&mut cache.legacy_anim_saves);
+    cache.compatible_place_anims = list_compatible_place_anims(doc, &cache);
 
     cache.validation_issues = validate_rig(doc, root_model);
     cache
@@ -1648,6 +1652,231 @@ fn refresh_rig_anim_saves(doc: &Document, rig: &mut RigCache) {
     }
     sort_anim_saves_latest(&mut rig.anim_saves);
     sort_anim_saves_latest(&mut rig.legacy_anim_saves);
+}
+
+/// Refreshes both this rig's saved animations (`anim_saves` / `legacy_anim_saves`)
+/// and compatible clips found elsewhere in the place (`compatible_place_anims`).
+pub fn refresh_rig_clip_lists(doc: &Document, rig: &mut RigCache) {
+    refresh_rig_anim_saves(doc, rig);
+    rig.compatible_place_anims = list_compatible_place_anims(doc, rig);
+}
+
+fn read_pose_weight(doc: &Document, r: Ref) -> f32 {
+    match doc.prop(r, "Weight") {
+        Some(Variant::Float32(v)) => v,
+        Some(Variant::Float64(v)) => v as f32,
+        _ => 1.0,
+    }
+}
+
+fn collect_keyframe_pose_tracks<'a>(
+    doc: &'a Document,
+    node: Ref,
+    joint_tracks: &mut HashSet<&'a str>,
+    has_facs: &mut bool,
+) {
+    let Some(inst) = doc.dom.get_by_ref(node) else {
+        return;
+    };
+    let class = inst.class.as_str();
+    let is_pose = class == "Pose";
+    let is_number_pose = class == "NumberPose";
+    let is_face_folder = class == "Folder" && inst.name == FACE_CONTROLS_FOLDER;
+
+    if is_pose {
+        if read_pose_weight(doc, node) != 0.0 {
+            joint_tracks.insert(inst.name.as_str());
+        }
+    } else if is_number_pose {
+        if read_pose_weight(doc, node) != 0.0 {
+            *has_facs = true;
+        }
+    }
+
+    if is_pose || is_number_pose || is_face_folder {
+        for &child in inst.children() {
+            collect_keyframe_pose_tracks(doc, child, joint_tracks, has_facs);
+        }
+    }
+}
+
+fn collect_curve_folder_tracks<'a>(
+    doc: &'a Document,
+    folder_ref: Ref,
+    joint_tracks: &mut HashSet<&'a str>,
+    has_facs: &mut bool,
+) {
+    let Some(folder_inst) = doc.dom.get_by_ref(folder_ref) else {
+        return;
+    };
+    if folder_inst.name == FACE_CONTROLS_FOLDER {
+        for &child in folder_inst.children() {
+            if doc
+                .class_of(child)
+                .is_some_and(|c| c.as_str() == "FloatCurve")
+            {
+                *has_facs = true;
+                break;
+            }
+        }
+        return;
+    }
+    if folder_inst.name == "IkTargets" {
+        return;
+    }
+
+    let mut has_pos_or_rot = false;
+    for &child in folder_inst.children() {
+        let Some(ci) = doc.dom.get_by_ref(child) else {
+            continue;
+        };
+        let cls = ci.class.as_str();
+        if (ci.name == PROP_POSITION && cls == "Vector3Curve")
+            || (ci.name == PROP_ROTATION
+                && matches!(cls, "RotationCurve" | "EulerRotationCurve"))
+        {
+            has_pos_or_rot = true;
+        } else if cls == "Folder" {
+            collect_curve_folder_tracks(doc, child, joint_tracks, has_facs);
+        }
+    }
+    if has_pos_or_rot {
+        joint_tracks.insert(folder_inst.name.as_str());
+    }
+}
+
+/// Returns `true` when a `KeyframeSequence` or `CurveAnimation` instance in the
+/// place has tracks compatible with `rig` (ignoring shared `HumanoidRootPart`
+/// wrappers so R6 and R15 clips do not cross-match).
+pub fn is_clip_compatible_with_rig(doc: &Document, clip_ref: Ref, rig: &RigCache) -> bool {
+    let Some(clip_inst) = doc.dom.get_by_ref(clip_ref) else {
+        return false;
+    };
+    let mut joint_tracks: HashSet<&str> = HashSet::new();
+    let mut has_facs = false;
+
+    match clip_inst.class.as_str() {
+        "KeyframeSequence" => {
+            for &kf in clip_inst.children() {
+                let Some(kf_inst) = doc.dom.get_by_ref(kf) else {
+                    continue;
+                };
+                if kf_inst.class.as_str() != "Keyframe" {
+                    continue;
+                }
+                for &child in kf_inst.children() {
+                    collect_keyframe_pose_tracks(doc, child, &mut joint_tracks, &mut has_facs);
+                }
+            }
+        }
+        "CurveAnimation" => {
+            for &child in clip_inst.children() {
+                if doc.class_of(child).is_some_and(|c| c.as_str() == "Folder") {
+                    collect_curve_folder_tracks(doc, child, &mut joint_tracks, &mut has_facs);
+                }
+            }
+        }
+        _ => return false,
+    }
+
+    let root_name = rig.root_part_name.as_deref();
+    let mut non_root_total = 0usize;
+    let mut non_root_matched = 0usize;
+    let mut has_root_track = false;
+
+    for track_name in &joint_tracks {
+        if root_name == Some(*track_name) {
+            has_root_track = true;
+            continue;
+        }
+        non_root_total += 1;
+        if rig.joints_by_part.contains_key(*track_name) {
+            non_root_matched += 1;
+        }
+    }
+
+    if non_root_total == 0 {
+        return (has_facs && rig.has_face_controls())
+            || (has_root_track && rig.root_part_name.is_some());
+    }
+
+    if non_root_total <= 2 {
+        non_root_matched == non_root_total
+    } else {
+        non_root_matched * 2 >= non_root_total
+    }
+}
+
+fn build_parent_location(doc: &Document, clip_ref: Ref) -> String {
+    let root = doc.dom.root_ref();
+    let mut parts = Vec::new();
+    let mut cur = doc
+        .dom
+        .get_by_ref(clip_ref)
+        .map(|i| i.parent())
+        .unwrap_or(Ref::none());
+    while cur.is_some() && cur != root {
+        let Some(inst) = doc.dom.get_by_ref(cur) else {
+            break;
+        };
+        parts.push(inst.name.clone());
+        cur = inst.parent();
+    }
+    parts.reverse();
+    parts.join(".")
+}
+
+/// Lists all `KeyframeSequence` / `CurveAnimation` instances anywhere in the
+/// place (excluding this rig's own `anim_saves` / `legacy_anim_saves` and other
+/// rigs' `"Automatic Save"` entries) whose animated tracks are compatible with `rig`.
+pub fn list_compatible_place_anims(doc: &Document, rig: &RigCache) -> Vec<PlaceAnimEntry> {
+    if rig.root_ref.is_none() {
+        return Vec::new();
+    }
+    let mut exclude: HashSet<Ref> = HashSet::with_capacity(
+        rig.anim_saves.len() + rig.legacy_anim_saves.len(),
+    );
+    for e in &rig.anim_saves {
+        exclude.insert(e.anim_ref);
+    }
+    for e in &rig.legacy_anim_saves {
+        exclude.insert(e.anim_ref);
+    }
+
+    let mut out = Vec::new();
+    let mut stack = vec![doc.dom.root_ref()];
+    while let Some(r) = stack.pop() {
+        let Some(inst) = doc.dom.get_by_ref(r) else {
+            continue;
+        };
+        let cls = inst.class.as_str();
+        if matches!(cls, "KeyframeSequence" | "CurveAnimation") {
+            if !exclude.contains(&r)
+                && inst.name != AUTOMATIC_SAVE_NAME
+                && is_clip_compatible_with_rig(doc, r, rig)
+            {
+                out.push(PlaceAnimEntry {
+                    anim_ref: r,
+                    name: inst.name.clone(),
+                    location: build_parent_location(doc, r),
+                    is_curve: cls == "CurveAnimation",
+                });
+            }
+            // Don't descend into a KeyframeSequence/CurveAnimation's poses/curves.
+            continue;
+        }
+        for &child in inst.children().iter().rev() {
+            stack.push(child);
+        }
+    }
+
+    out.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.location.to_lowercase().cmp(&b.location.to_lowercase()))
+    });
+    out
 }
 
 /// Serializes `data` as a `CurveAnimation` (if channel animation) or
