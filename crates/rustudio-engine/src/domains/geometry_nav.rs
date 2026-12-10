@@ -239,6 +239,9 @@ fn mesh_spans(o: &Obstacle, tris: &[[Vec3; 3]], lo: Vec2, cs: f32, nx: usize, nz
             }
         }
     }
+    // The part's world-space bottom (an open mesh's solid reaches down to it).
+    let r = &o.xf.rot;
+    let bottom = o.xf.pos.y - (r.x_axis.y.abs() * o.half.x + r.y_axis.y.abs() * o.half.y + r.z_axis.y.abs() * o.half.z);
     for (i, mut c) in crossings {
         c.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut depth = 0i32;
@@ -259,8 +262,18 @@ fn mesh_spans(o: &Obstacle, tris: &[[Vec3; 3]], lo: Vec2, cs: f32, nx: usize, nz
                 }
             }
         } else {
-            // An open mesh: pair the crossings bottom-up.
-            for pair in c.chunks_exact(2) {
+            // An open mesh (e.g. a single-sided heightfield ground tile).
+            // Studio's collision decomposes open meshes into solids, so the
+            // surface is walkable on top: with an odd count the topmost
+            // crossing tops a solid reaching down to the part's bottom, and
+            // the rest pair bottom-up.
+            let mut rest = &c[..];
+            if c.len() % 2 == 1 {
+                let (top, below) = c.split_last().expect("odd count");
+                out[i].push(Span { lo: bottom.min(top.0), hi: top.0, label: o.label, pass: o.pass });
+                rest = below;
+            }
+            for pair in rest.chunks_exact(2) {
                 out[i].push(Span { lo: pair[0].0, hi: pair[1].0, label: o.label, pass: o.pass });
             }
         }
@@ -1757,4 +1770,52 @@ pub fn step(lua: &Lua, _dt: f64) -> mlua::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod open_mesh_tests {
+    use super::*;
+
+    /// A 40×1×40 MeshPart at the origin whose mesh is one up-facing quad
+    /// (an open heightfield ground tile).
+    fn open_quad() -> Obstacle {
+        let (a, b, c, d) = (Vec3::new(-0.5, 0.0, -0.5), Vec3::new(0.5, 0.0, -0.5), Vec3::new(0.5, 0.0, 0.5), Vec3::new(-0.5, 0.0, 0.5));
+        Obstacle {
+            xf: Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY },
+            half: Vec3::new(20.0, 0.5, 20.0),
+            shape: 0,
+            label: 0,
+            pass: false,
+            mesh: Some(std::sync::Arc::new(vec![[a, c, b], [a, d, c]])),
+        }
+    }
+
+    #[test]
+    fn open_mesh_column_is_solid_down_to_part_bottom() {
+        let o = open_quad();
+        let (nx, nz) = (8, 8);
+        let mut spans = vec![Vec::new(); nx * nz];
+        mesh_spans(&o, o.mesh.as_deref().unwrap(), Vec2::splat(-4.0), 1.0, nx, nz, &mut spans);
+        for s in &spans {
+            assert_eq!(s.len(), 1, "{s:?}");
+            assert!(s[0].hi.abs() < 1e-4 && (s[0].lo + 0.5).abs() < 1e-4, "{s:?}");
+        }
+    }
+
+    /// Studio: agents path over open heightfield MeshParts.
+    #[test]
+    fn path_across_open_heightfield_mesh() {
+        let input = NavInput {
+            agent: Agent::default(),
+            start: Vec3::new(3.0, 3.0, -5.0),
+            finish: Vec3::new(3.0, 3.0, 5.0),
+            field: FieldInput { obs: vec![open_quad()], modifiers: Vec::new(), labels: vec!["Plastic".into()], voxels: None },
+            links: Vec::new(),
+            trusses: Vec::new(),
+        };
+        let s = input.solve();
+        assert_eq!(s.status, S_SUCCESS);
+        let (first, last) = (s.waypoints.first().unwrap().pos, s.waypoints.last().unwrap().pos);
+        assert!(first.y.abs() < 0.1 && last.y.abs() < 0.1, "{first} {last}");
+    }
 }
