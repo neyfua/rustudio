@@ -2879,6 +2879,44 @@ fn box_distance(p: Vec3, lo: Vec3, hi: Vec3) -> f32 {
     (p.clamp(lo, hi) - p).length()
 }
 
+/// Studs past which shader.wgsl `fog_amount` leaves under 1/512 of a surface
+/// visible (under half an 8-bit step), so drawing it changes no pixel.
+/// Atmosphere (fog.z 3): 2^(x − y·d); Lighting fog (fog.z 1): none past FogEnd.
+/// Under water (fog.z 2) and no fog: no limit.
+fn fog_opaque_distance(fog: [f32; 4]) -> f32 {
+    if fog[2] > 2.5 && fog[1] > 0.0 {
+        (fog[0] + 9.0) / fog[1]
+    } else if fog[2] > 0.5 && fog[2] < 1.5 && fog[1] > fog[0] {
+        fog[1]
+    } else {
+        f32::INFINITY
+    }
+}
+
+#[cfg(test)]
+mod fog_cull_tests {
+    use super::fog_opaque_distance;
+
+    #[test]
+    fn atmosphere_fog_hides_past_its_opaque_distance() {
+        // Horror Map: Atmosphere.Density 0.76 → k = 0.1 · 0.76⁴ per stud.
+        let k = 0.1 * 0.76f32.powi(4);
+        let fog = [0.0, k / std::f32::consts::LN_2, 3.0, 1.0];
+        let d = fog_opaque_distance(fog);
+        assert!((180.0..195.0).contains(&d), "{d}");
+        let visible = |d: f32| (fog[0] - fog[1] * d).exp2();
+        assert!(visible(d) <= 1.0 / 511.0);
+        assert!(visible(d * 0.8) > 1.0 / 511.0);
+    }
+
+    #[test]
+    fn lighting_fog_hides_past_fog_end_and_water_never_culls() {
+        assert_eq!(fog_opaque_distance([20.0, 300.0, 1.0, 1.0]), 300.0);
+        assert_eq!(fog_opaque_distance([0.0, 0.05, 2.0, 1.0]), f32::INFINITY);
+        assert_eq!(fog_opaque_distance([0.0, 1e9, 0.0, 1.0]), f32::INFINITY);
+    }
+}
+
 const HIDDEN: InstanceRaw = InstanceRaw {
     r0: [0.0; 4],
     r1: [0.0; 4],
@@ -9574,7 +9612,11 @@ impl Renderer {
         let draw_distance = if off.distance {
             f32::INFINITY
         } else {
-            frame.quality.unwrap_or_else(|| crate::quality::Profile::at(21)).distance()
+            frame
+                .quality
+                .unwrap_or_else(|| crate::quality::Profile::at(21))
+                .distance()
+                .min(fog_opaque_distance(globals.fog))
         };
 
         if !off.occlusion && !frame.wireframe {

@@ -384,7 +384,9 @@ impl Automatic {
             self.step(false, false);
         } else if self.up_delay == 0
             && self.level < max_level
-            && render_average < (next_target_ms * 0.8 - self.step_hill[row + 1]).max(if cfg!(any(target_os = "ios", target_os = "android")) { 14.5 } else { 17.5 })
+            // Floor under a 60 Hz refresh (17.5 ms already misses vsync), and the hill is
+            // taken after it: flooring after the hill undid it and a level bounced forever.
+            && render_average < (next_target_ms * 0.8).max(14.5) - self.step_hill[row + 1]
         {
             self.step(true, false);
         }
@@ -464,6 +466,38 @@ mod tests {
             automatic.observe(90.0, Some(14.0));
         }
         assert_eq!(automatic.level, START_LEVEL);
+    }
+
+    #[test]
+    fn top_levels_do_not_climb_past_a_60hz_frame() {
+        // Measured on a Radeon 780M at 2240x1400: L20 renders in 17.47 ms.
+        let mut automatic = Automatic { level: 20, up_delay: 0, down_delay: 100, ..Automatic::default() };
+        for _ in 0..HISTORY * 4 {
+            automatic.observe(19.8, Some(17.47));
+        }
+        assert_eq!(automatic.level, 20);
+        for _ in 0..HISTORY {
+            automatic.observe(16.7, Some(12.0));
+        }
+        assert_eq!(automatic.level, 21);
+    }
+
+    #[test]
+    fn a_bouncing_level_settles() {
+        // Measured: L14 renders in 14.3 ms, L15 in 22 ms; it bounced 14 <-> 15 for minutes.
+        let mut automatic = Automatic { level: 14, up_delay: 0, ..Automatic::default() };
+        let mut ups = 0;
+        for _ in 0..20_000 {
+            let before = automatic.level;
+            if automatic.level >= 15 {
+                automatic.observe(26.5, Some(22.0));
+            } else {
+                automatic.observe(20.5, Some(14.3));
+            }
+            ups += usize::from(automatic.level > before);
+        }
+        assert_eq!(automatic.level, 14);
+        assert!(ups <= 8, "climbed {ups} times");
     }
 
     #[test]
