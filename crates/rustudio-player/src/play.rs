@@ -7249,8 +7249,11 @@ impl Game {
     }
 
     /// Each joint's Motor6D.Transform as its owner has it: the server under
-    /// Server Authority, the client otherwise. Keyed by the server's motor;
-    /// unset ones are left out.
+    /// Server Authority, explicit server network ownership, or when this slot
+    /// is a remote/parallel-worker proxy (where the Guest replicates tracks to
+    /// the Server Animator via `ToHost::Tracks` and the Host's proxy
+    /// `other_doc` has no Transforms for the character); the in-process client
+    /// otherwise. Keyed by the server's motor; unset ones are left out.
     fn joint_transforms(&self) -> HashMap<Ref, Xform> {
         let mut out = HashMap::new();
         let Some(s) = self.play.as_ref() else {
@@ -7259,9 +7262,9 @@ impl Game {
         let Some(ch) = s.character.as_ref() else {
             return out;
         };
-        let server_owned = s.character_server_owned(&self.doc);
+        let use_server_doc = s.character_server_owned(&self.doc) || s.network_proxy();
         for j in &ch.rig.joints {
-            let client = (!server_owned)
+            let client = (!use_server_doc)
                 .then(|| s.other_doc.as_ref().zip(s.map.s2c.get(&j.motor).copied()))
                 .flatten();
             let v = match client {
@@ -7280,6 +7283,128 @@ impl Game {
             }
         }
         out
+    }
+
+    /// Mirrors active tracks from the active client's character Animator onto
+    /// the Server Animator (`anim_replicate::sync_from_client`).
+    ///
+    /// When `peer_only` is true, only inbound `ToHost::Tracks` packets queued
+    /// on a `network_proxy()` slot are drained (called before the Server
+    /// Animator steps so tracks pose the server character on the same frame
+    /// and are never delayed by background client pacing). When `peer_only` is
+    /// false, in-process single-worker clients also collect their client VM's
+    /// tracks directly.
+    pub(super) fn sync_client_animator_tracks(&mut self, peer_only: bool) {
+        let Some(s) = self.play.as_ref() else { return };
+        if s.authority.server {
+            return;
+        }
+        let is_peer = s.network_proxy();
+        if peer_only && !is_peer {
+            return;
+        }
+        if is_peer {
+            let Some((player, hum, c_hum)) = s.character.as_ref().and_then(|c| {
+                Some((s.player, c.humanoid, s.map.s2c.get(&c.humanoid).copied()))
+            }) else {
+                return;
+            };
+            let sa = self
+                .doc
+                .dom
+                .get_by_ref(hum)
+                .and_then(|i| {
+                    i.children()
+                        .iter()
+                        .copied()
+                        .find(|r| self.doc.class_of(*r).is_some_and(|c| c == "Animator"))
+                });
+            let c_anim = sa.and_then(|r| s.map.s2c.get(&r).copied());
+            let pending = self
+                .play
+                .as_mut()
+                .and_then(|s| s.client.as_mut()?.world.as_mut()?.play_peer.as_deref_mut())
+                .and_then(|peer| peer.tracks.take());
+            let Some((target, snaps)) = pending else {
+                return;
+            };
+            // The host selects the owning character. Reject stale packets
+            // after respawn and never use a guest-supplied target directly.
+            let valid_target = c_anim.is_some_and(|ca| target == ca)
+                || c_hum.is_some_and(|ch| target == ch);
+            if !valid_target {
+                return;
+            }
+            let s_anim = match sa {
+                Some(sa) => sa,
+                None => {
+                    let sa = self
+                        .doc
+                        .dom
+                        .insert(hum, InstanceBuilder::new("Animator").with_name("Animator"));
+                    self.doc.mark_tree(sa);
+                    self.record(RepOp::Parent(sa));
+                    sa
+                }
+            };
+            self.with_side(Side::Server, |rt, _, _| {
+                rustudio_engine::anim_replicate::sync_from_client(&rt.lua, s_anim, player, &snaps);
+            });
+            return;
+        }
+        // In-process client -> Server Animator replication for this player's
+        // character. If a classic R6 rig or gear lazily created a client-only
+        // Animator under the character's Humanoid without a server Animator,
+        // create & map the server Animator automatically so client animations
+        // replicate to server.
+        let ensure_pair = s.character.as_ref().and_then(|c| {
+            let hum = c.humanoid;
+            let sa = self
+                .doc
+                .dom
+                .get_by_ref(hum)?
+                .children()
+                .iter()
+                .copied()
+                .find(|r| self.doc.class_of(*r).is_some_and(|cl| cl == "Animator"));
+            if let Some(sa) = sa {
+                let ca = s.map.s2c.get(&sa).copied()?;
+                return Some((s.player, sa, ca, None));
+            }
+            let chum = s.map.s2c.get(&hum).copied()?;
+            let cd = s.other_doc.as_ref()?;
+            let ca = cd
+                .dom
+                .get_by_ref(chum)?
+                .children()
+                .iter()
+                .copied()
+                .find(|r| cd.class_of(*r).is_some_and(|cl| cl == "Animator"))?;
+            Some((s.player, Ref::none(), ca, Some(hum)))
+        });
+        let anim_pair = match ensure_pair {
+            Some((player, _, ca, Some(hum))) => {
+                let sa = self.doc.dom.insert(hum, InstanceBuilder::new("Animator").with_name("Animator"));
+                self.doc.mark_tree(sa);
+                if let Some(s) = self.play.as_mut() {
+                    s.map.s2c.insert(sa, ca);
+                    s.map.c2s.insert(ca, sa);
+                }
+                Some((player, sa, ca))
+            }
+            Some((player, sa, ca, None)) => Some((player, sa, ca)),
+            None => None,
+        };
+        if let Some((player, s_anim, c_anim)) = anim_pair {
+            let snaps = self.with_side(Side::Client, |rt, _, _| {
+                rustudio_engine::anim_replicate::collect_client_tracks(&rt.lua, c_anim)
+            });
+            if let Some(snaps) = snaps {
+                self.with_side(Side::Server, |rt, _, _| {
+                    rustudio_engine::anim_replicate::sync_from_client(&rt.lua, s_anim, player, &snaps);
+                });
+            }
+        }
     }
 
     /// The client Humanoid's MoveDirection (at most length 1; it only has a
@@ -8392,6 +8517,7 @@ impl Game {
                 if !self.server_authority() {
                     self.apply_peer_vehicle_input();
                     self.replicate_owner_props(true);
+                    self.sync_client_animator_tracks(true);
                     if studio_path()
                         && self.play.as_ref().is_some_and(|s| {
                             s.client
@@ -8517,6 +8643,9 @@ impl Game {
             let active = self.play.as_ref().map_or(0, |s| s.active_client);
             for idx in 0..client_count {
                 self.swap_client(idx);
+                if self.play.as_ref().is_some_and(|s| s.network_proxy()) {
+                    continue;
+                }
                 if let Some(s) = self.play.as_mut() {
                     if let Some(cd) = s.other_doc.as_mut() {
                         s.client_joints.solve(cd, &s.map.c2s);
@@ -9493,7 +9622,7 @@ impl Game {
                 (seat, cseat, tf, sf)
             });
         let vehicle_seat = vehicle_input.map(|(seat, cseat, _, _)| (seat, cseat));
-        {
+        if !peer_proxy {
             let _cj = rustudio_core::bench::scope("p6a_client_joints");
             let view = self.lod_view();
             let cam_pos = view.map_or(self.cam.pos, |v| v.pos);
@@ -9973,75 +10102,17 @@ impl Game {
         if mode == RunMode::Play && studio_path() {
             self.hum_face_camera();
         }
-        // Client -> Server Animator replication for this player's character.
-        // If a classic R6 rig or gear lazily created a client-only Animator under
-        // the character's Humanoid without a server Animator, create & map the
-        // server Animator automatically so client animations replicate to server.
-        let ensure_pair = self.play.as_ref().filter(|s| !s.authority.server).and_then(|s| {
-            let hum = s.character.as_ref()?.humanoid;
-            let sa = self
-                .doc
-                .dom
-                .get_by_ref(hum)?
-                .children()
-                .iter()
-                .copied()
-                .find(|r| self.doc.class_of(*r).is_some_and(|c| c == "Animator"));
-            if let Some(sa) = sa {
-                let ca = s.map.s2c.get(&sa).copied()?;
-                return Some((s.player, sa, ca, None));
-            }
-            let chum = s.map.s2c.get(&hum).copied()?;
-            let cd = s.other_doc.as_ref()?;
-            let ca = cd
-                .dom
-                .get_by_ref(chum)?
-                .children()
-                .iter()
-                .copied()
-                .find(|r| cd.class_of(*r).is_some_and(|c| c == "Animator"))?;
-            Some((s.player, Ref::none(), ca, Some(hum)))
-        });
-        let anim_pair = match ensure_pair {
-            Some((player, _, ca, Some(hum))) => {
-                let sa = self.doc.dom.insert(hum, InstanceBuilder::new("Animator").with_name("Animator"));
-                self.doc.mark_tree(sa);
-                if let Some(s) = self.play.as_mut() {
-                    s.map.s2c.insert(sa, ca);
-                    s.map.c2s.insert(ca, sa);
-                }
-                Some((player, sa, ca))
-            }
-            Some((player, sa, ca, None)) => Some((player, sa, ca)),
-            None => None,
-        };
-        if let Some((player, s_anim, c_anim)) = anim_pair {
-            let peer = self.play.as_mut()
-                .and_then(|s| s.client.as_mut()?.world.as_mut()?.play_peer.as_deref_mut());
-            let snaps = if let Some(peer) = peer {
-                // The host selects the owning character. Reject stale packets
-                // after respawn and never use a guest-supplied target directly.
-                peer.tracks.take().filter(|(anim, _)| *anim == c_anim).map(|(_, tracks)| tracks)
-            } else {
-                self.with_side(Side::Client, |rt, _, _| {
-                    rustudio_engine::anim_replicate::collect_client_tracks(&rt.lua, c_anim)
-                })
-            };
-            if let Some(snaps) = snaps {
-                self.with_side(Side::Server, |rt, _, _| {
-                    rustudio_engine::anim_replicate::sync_from_client(&rt.lua, s_anim, player, &snaps);
-                });
-            }
-        }
+        self.sync_client_animator_tracks(false);
         drop(req);
-        let _cj = rustudio_core::bench::scope("p6d_client_joints");
-        if let Some(s) = self.play.as_mut() {
-            if let Some(cd) = s.other_doc.as_mut() {
-                s.client_joints.solve(cd, &s.map.c2s);
+        if !peer_proxy {
+            let _cj = rustudio_core::bench::scope("p6d_client_joints");
+            if let Some(s) = self.play.as_mut() {
+                if let Some(cd) = s.other_doc.as_mut() {
+                    s.client_joints.solve(cd, &s.map.c2s);
+                }
             }
+            self.pose_client_rejoined();
         }
-        self.pose_client_rejoined();
-        drop(_cj);
         let _cp = rustudio_core::bench::scope("p6e_client_physics");
         let mut client_fallen_signals: Vec<(Ref, Ref, Vec<Ref>)> = Vec::new();
         if let Some(s) = self.play.as_mut() {

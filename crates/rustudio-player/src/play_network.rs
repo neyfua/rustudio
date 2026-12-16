@@ -1119,7 +1119,8 @@ impl Guest {
             let Variant::Ref(model) = doc.prop(local, "Character")? else { return None };
             let hum = doc.find_child(model, "Humanoid")?;
             let animator = doc.find_child(hum, "Animator")?;
-            Some((animator, *s.map.c2s.get(&animator)?))
+            let wire = s.map.c2s.get(&animator).or_else(|| s.map.c2s.get(&hum)).copied()?;
+            Some((animator, wire))
         });
         let Some((animator, wire)) = pair else {
             self.tracks = None;
@@ -1133,7 +1134,7 @@ impl Guest {
         let same = self.tracks.as_ref().is_some_and(|(prev, old)| {
             *prev == wire && old.len() == tracks.len() && old.iter().zip(&tracks).all(|(a, b)| {
                 a.track == b.track && a.id == b.id && a.play_gen == b.play_gen
-                    && a.graph == b.graph
+                    && a.plays == b.plays && a.graph == b.graph
                     && a.speed == b.speed && a.target == b.target && a.fade == b.fade
                     && a.playing == b.playing && a.looped == b.looped && a.priority == b.priority
             })
@@ -3097,6 +3098,386 @@ mod parallel_solo_parity_tests {
                 "#,
             ),
             None
+        );
+    }
+
+    const REGISTER_TEST_CLIP_LUA: &str = r#"(function()
+        local kfs = Instance.new("KeyframeSequence")
+        kfs.Loop = true
+        for _, t in ipairs({0, 1}) do
+            local kf = Instance.new("Keyframe")
+            kf.Time = t
+            local root = Instance.new("Pose")
+            root.Name = "HumanoidRootPart"
+            root.Weight = 1
+            local lt = Instance.new("Pose")
+            lt.Name = "LowerTorso"
+            lt.Weight = 1
+            lt.CFrame = CFrame.Angles(0, 0, math.rad(60))
+            lt.Parent = root
+            local ut = Instance.new("Pose")
+            ut.Name = "UpperTorso"
+            ut.Weight = 1
+            ut.CFrame = CFrame.Angles(0, 0, math.rad(60))
+            ut.Parent = lt
+            local rua = Instance.new("Pose")
+            rua.Name = "RightUpperArm"
+            rua.Weight = 1
+            rua.CFrame = CFrame.Angles(0, 0, math.rad(60))
+            rua.Parent = ut
+            local torso = Instance.new("Pose")
+            torso.Name = "Torso"
+            torso.Weight = 1
+            torso.CFrame = CFrame.Angles(0, 0, math.rad(60))
+            torso.Parent = root
+            local rarm = Instance.new("Pose")
+            rarm.Name = "Right Arm"
+            rarm.Weight = 1
+            rarm.CFrame = CFrame.Angles(0, 0, math.rad(60))
+            rarm.Parent = torso
+            root.Parent = kf
+            kf.Parent = kfs
+        end
+        return game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(kfs)
+    end)()"#;
+
+    fn max_motor_angle(game: &mut Game, side: Side, char_expr: &str) -> f32 {
+        LocalSoloPair::eval(
+            game,
+            side,
+            &format!(
+                r#"(function()
+                    local best = 0
+                    for _, d in ipairs(({char_expr}):GetDescendants()) do
+                        if d:IsA("Motor6D") or d:IsA("AnimationConstraint") then
+                            local _, angle = d.Transform:ToAxisAngle()
+                            if angle > best then best = angle end
+                        end
+                    end
+                    return best
+                end)()"#
+            ),
+        )
+        .parse()
+        .expect("numeric max motor angle")
+    }
+
+    fn limb_local_pos(game: &mut Game, side: Side, char_expr: &str) -> Vec3 {
+        let out = LocalSoloPair::eval(
+            game,
+            side,
+            &format!(
+                r#"(function()
+                    local ch = {char_expr}
+                    local root = ch:FindFirstChild("HumanoidRootPart")
+                    local limb = ch:FindFirstChild("RightUpperArm") or ch:FindFirstChild("Right Arm")
+                    local p = root.CFrame:PointToObjectSpace(limb.Position)
+                    return string.format("%f,%f,%f", p.X, p.Y, p.Z)
+                end)()"#
+            ),
+        );
+        let v: Vec<f32> = out.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+        assert_eq!(v.len(), 3, "limb local pos ({char_expr}): {out}");
+        Vec3::new(v[0], v[1], v[2])
+    }
+
+    fn playing_track_count(game: &mut Game, side: Side, char_expr: &str, anim_id: &str) -> usize {
+        LocalSoloPair::eval(
+            game,
+            side,
+            &format!(
+                r#"(function()
+                    local animator = ({char_expr}).Humanoid:FindFirstChildOfClass("Animator")
+                    local n = 0
+                    for _, t in ipairs(animator:GetPlayingAnimationTracks()) do
+                        if t.Animation and t.Animation.AnimationId == {anim_id:?} then
+                            n += 1
+                        end
+                    end
+                    return n
+                end)()"#
+            ),
+        )
+        .parse()
+        .expect("numeric playing track count")
+    }
+
+    #[test]
+    fn parallel_solo_client_animation_poses_server_character() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+
+        // Register identical clips on Host Server and Guest Client (local temp ids).
+        let id_srv = LocalSoloPair::eval(&mut pair.host, Side::Server, REGISTER_TEST_CLIP_LUA);
+        let id_cli = LocalSoloPair::eval(&mut pair.guest_game, Side::Client, REGISTER_TEST_CLIP_LUA);
+        assert_eq!(id_srv, id_cli);
+        assert!(!id_srv.is_empty());
+
+        let srv_char = "game.Players:GetPlayers()[1].Character";
+        let rest_limb = limb_local_pos(&mut pair.host, Side::Server, srv_char);
+
+        // Guest plays the animation on its own character Animator.
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                &format!(
+                    r#"
+                    local lp = game.Players.LocalPlayer
+                    local anim = Instance.new("Animation")
+                    anim.AnimationId = {id_cli:?}
+                    local animator = lp.Character.Humanoid:FindFirstChildOfClass("Animator")
+                    local track = animator:LoadAnimation(anim)
+                    track.Priority = Enum.AnimationPriority.Action4
+                    track:Play(0, 1, 1)
+                    _G.testTrack = track
+                    "#
+                ),
+            ),
+            None
+        );
+
+        for _ in 0..8 {
+            pair.step(&kb);
+        }
+
+        assert_eq!(
+            playing_track_count(&mut pair.host, Side::Server, srv_char, &id_srv),
+            1,
+            "server Animator should mirror client-played track"
+        );
+        let srv_angle = max_motor_angle(&mut pair.host, Side::Server, srv_char);
+        assert!(
+            srv_angle > 0.5,
+            "server Motor6D.Transform should be rotated by client track, got {srv_angle}"
+        );
+        let posed_limb = limb_local_pos(&mut pair.host, Side::Server, srv_char);
+        let limb_shift = (posed_limb - rest_limb).length();
+        assert!(
+            limb_shift > 0.5,
+            "server limb Part.CFrame must move from rest pose (rest={rest_limb:?}, posed={posed_limb:?}, shift={limb_shift:.3})"
+        );
+
+        // Stopping the track on Guest stops it on Server and returns the limb toward rest pose.
+        assert_eq!(pair.guest_game.run_luau(Side::Client, "_G.testTrack:Stop(0.05)"), None);
+        for _ in 0..12 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            playing_track_count(&mut pair.host, Side::Server, srv_char, &id_srv),
+            0,
+            "server Animator should stop mirrored track when client stops it"
+        );
+        let after_stop_limb = limb_local_pos(&mut pair.host, Side::Server, srv_char);
+        assert!(
+            (after_stop_limb - rest_limb).length() < 0.25,
+            "server limb Part.CFrame should return near rest pose after Stop (rest={rest_limb:?}, after={after_stop_limb:?})"
+        );
+    }
+
+    #[test]
+    fn parallel_multi_guest_animation_poses_server_and_other_guest_without_echo() {
+        let mut host = Game::new(None);
+        host.fixed_dt = Some(1.0 / 60.0);
+        host.keep_game_settings = false;
+        host.doc.ensure_services();
+        let ws = host.doc.workspace().unwrap();
+        host.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Baseplate")
+                .with_property("Anchored", true)
+                .with_property("Size", Vector3::new(256.0, 2.0, 256.0))
+                .with_property(
+                    "CFrame",
+                    CFrame::new(Vector3::new(0.0, -1.0, 0.0), CFrame::identity().orientation),
+                ),
+        );
+        host.start_play_multi_hosted(2, &mut (), false, None);
+        let mut peers = Vec::new();
+        let mut guests: Vec<(Game, Guest)> = Vec::new();
+        for i in 0..2 {
+            let (peer_link, guest_link) = local_pair();
+            let slot = host.add_play_slot(&mut (), true).expect("multi hosted slot");
+            let id = host.play.as_ref().unwrap().client_ids[slot];
+            peers.push(Peer::new_local(id, peer_link));
+            let mut g_game = Game::new(None);
+            g_game.fixed_dt = Some(1.0 / 60.0);
+            g_game.keep_game_settings = false;
+            let guest = Guest::new_local(guest_link, format!("Player{}", i + 1), None);
+            guests.push((g_game, guest));
+        }
+        host.server_front();
+        if let Some(s) = host.play.as_mut() {
+            s.showing = Side::Server;
+        }
+        host.sync_audio_mutes();
+        host.shown_front();
+
+        let kb = PlayKeyboard::unfocused();
+        let step_all = |host: &mut Game, peers: &mut Vec<Peer>, guests: &mut [(Game, Guest)]| {
+            let dt = 1.0 / 60.0;
+            receive_local_peers(host, peers, &mut ());
+            host.step_play(dt, &mut (), &kb, false);
+            publish_local_peers(host, peers, &mut ());
+            for (g_game, guest) in guests.iter_mut() {
+                let _ = guest
+                    .tick_with_keyboard(g_game, &mut (), &kb, dt, true)
+                    .expect("guest tick");
+            }
+        };
+
+        // Wait until both Player1 and Player2 characters exist on Server and both Guests.
+        let mut ready = false;
+        for _ in 0..160 {
+            step_all(&mut host, &mut peers, &mut guests);
+            let srv_ok = LocalSoloPair::eval(
+                &mut host,
+                Side::Server,
+                "tostring(workspace:FindFirstChild('Player1') ~= nil and workspace:FindFirstChild('Player2') ~= nil)",
+            ) == "true";
+            let g0_ok = guests[0].0.play.is_some()
+                && LocalSoloPair::eval(
+                    &mut guests[0].0,
+                    Side::Client,
+                    "tostring(workspace:FindFirstChild('Player1') ~= nil and workspace:FindFirstChild('Player2') ~= nil)",
+                ) == "true";
+            let g1_ok = guests[1].0.play.is_some()
+                && LocalSoloPair::eval(
+                    &mut guests[1].0,
+                    Side::Client,
+                    "tostring(workspace:FindFirstChild('Player1') ~= nil and workspace:FindFirstChild('Player2') ~= nil)",
+                ) == "true";
+            if srv_ok && g0_ok && g1_ok {
+                ready = true;
+                break;
+            }
+        }
+        assert!(ready, "both multi-guest characters must spawn on server and guests");
+        for _ in 0..20 {
+            step_all(&mut host, &mut peers, &mut guests);
+        }
+
+        let id_srv = LocalSoloPair::eval(&mut host, Side::Server, REGISTER_TEST_CLIP_LUA);
+        let id_g0 = LocalSoloPair::eval(&mut guests[0].0, Side::Client, REGISTER_TEST_CLIP_LUA);
+        let id_g1 = LocalSoloPair::eval(&mut guests[1].0, Side::Client, REGISTER_TEST_CLIP_LUA);
+        assert_eq!(id_srv, id_g0);
+        assert_eq!(id_srv, id_g1);
+
+        let rest_srv = limb_local_pos(&mut host, Side::Server, "workspace.Player1");
+        let rest_g1 = limb_local_pos(&mut guests[1].0, Side::Client, "workspace.Player1");
+
+        // Guest 0 (Player1) plays the animation on its own character.
+        assert_eq!(
+            guests[0].0.run_luau(
+                Side::Client,
+                &format!(
+                    r#"
+                    local anim = Instance.new("Animation")
+                    anim.AnimationId = {id_g0:?}
+                    local animator = game.Players.LocalPlayer.Character.Humanoid:FindFirstChildOfClass("Animator")
+                    local track = animator:LoadAnimation(anim)
+                    track.Priority = Enum.AnimationPriority.Action4
+                    track:Play(0, 1, 1)
+                    _G.p1Track = track
+                    "#
+                ),
+            ),
+            None
+        );
+
+        for _ in 0..10 {
+            step_all(&mut host, &mut peers, &mut guests);
+        }
+
+        // Server poses Player1 (both Transform and limb Part.CFrame).
+        assert_eq!(playing_track_count(&mut host, Side::Server, "workspace.Player1", &id_srv), 1);
+        assert!(max_motor_angle(&mut host, Side::Server, "workspace.Player1") > 0.5);
+        let posed_srv = limb_local_pos(&mut host, Side::Server, "workspace.Player1");
+        assert!(
+            (posed_srv - rest_srv).length() > 0.5,
+            "server Player1 limb CFrame should animate (rest={rest_srv:?}, posed={posed_srv:?})"
+        );
+
+        // Guest 1 (Player2) mirrors Player1's animation and poses Player1's limbs.
+        assert_eq!(playing_track_count(&mut guests[1].0, Side::Client, "workspace.Player1", &id_g1), 1);
+        assert!(max_motor_angle(&mut guests[1].0, Side::Client, "workspace.Player1") > 0.5);
+        let posed_g1 = limb_local_pos(&mut guests[1].0, Side::Client, "workspace.Player1");
+        assert!(
+            (posed_g1 - rest_g1).length() > 0.5,
+            "Guest 2 should pose Player1 limbs from replicated track (rest={rest_g1:?}, posed={posed_g1:?})"
+        );
+
+        // Guest 0 (originator) does not get an echoed duplicate track.
+        assert_eq!(
+            playing_track_count(&mut guests[0].0, Side::Client, "game.Players.LocalPlayer.Character", &id_g0),
+            1,
+            "originating guest must not receive echoed duplicate track"
+        );
+
+        // Stopping on Guest 0 stops on Server and Guest 1.
+        assert_eq!(guests[0].0.run_luau(Side::Client, "_G.p1Track:Stop(0)"), None);
+        for _ in 0..10 {
+            step_all(&mut host, &mut peers, &mut guests);
+        }
+        assert_eq!(playing_track_count(&mut host, Side::Server, "workspace.Player1", &id_srv), 0);
+        assert_eq!(playing_track_count(&mut guests[1].0, Side::Client, "workspace.Player1", &id_g1), 0);
+    }
+
+    #[test]
+    fn parallel_solo_server_played_animation_poses_server_and_client() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+
+        let id_srv = LocalSoloPair::eval(&mut pair.host, Side::Server, REGISTER_TEST_CLIP_LUA);
+        let id_cli = LocalSoloPair::eval(&mut pair.guest_game, Side::Client, REGISTER_TEST_CLIP_LUA);
+        assert_eq!(id_srv, id_cli);
+
+        let srv_char = "game.Players:GetPlayers()[1].Character";
+        let cli_char = "game.Players.LocalPlayer.Character";
+        let rest_srv = limb_local_pos(&mut pair.host, Side::Server, srv_char);
+        let rest_cli = limb_local_pos(&mut pair.guest_game, Side::Client, cli_char);
+
+        // Server script plays an animation directly on the player's character Animator.
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                &format!(
+                    r#"
+                    local anim = Instance.new("Animation")
+                    anim.AnimationId = {id_srv:?}
+                    local animator = game.Players:GetPlayers()[1].Character.Humanoid:FindFirstChildOfClass("Animator")
+                    local track = animator:LoadAnimation(anim)
+                    track.Priority = Enum.AnimationPriority.Action4
+                    track:Play(0, 1, 1)
+                    _G.srvTrack = track
+                    "#
+                ),
+            ),
+            None
+        );
+
+        for _ in 0..8 {
+            pair.step(&kb);
+        }
+
+        // Server immediately poses the player's character from its own Animator.
+        assert_eq!(playing_track_count(&mut pair.host, Side::Server, srv_char, &id_srv), 1);
+        assert!(max_motor_angle(&mut pair.host, Side::Server, srv_char) > 0.5);
+        let posed_srv = limb_local_pos(&mut pair.host, Side::Server, srv_char);
+        assert!(
+            (posed_srv - rest_srv).length() > 0.5,
+            "server-played animation must pose server limb CFrame (rest={rest_srv:?}, posed={posed_srv:?})"
+        );
+
+        // Guest receives the server-started animation and poses the character too.
+        assert_eq!(playing_track_count(&mut pair.guest_game, Side::Client, cli_char, &id_cli), 1);
+        assert!(max_motor_angle(&mut pair.guest_game, Side::Client, cli_char) > 0.5);
+        let posed_cli = limb_local_pos(&mut pair.guest_game, Side::Client, cli_char);
+        assert!(
+            (posed_cli - rest_cli).length() > 0.5,
+            "server-played animation must pose client limb CFrame (rest={rest_cli:?}, posed={posed_cli:?})"
         );
     }
 }

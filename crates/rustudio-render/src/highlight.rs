@@ -110,14 +110,20 @@ struct In {
     @location(5) size: vec4<f32>,
 };
 
+struct MaskOut {
+    // Match `PartOut.clip` (`@invariant`) so the depth-tested visible mask
+    // pass computes identical clip positions to the main scene depth pass.
+    @builtin(position) @invariant clip: vec4<f32>,
+};
+
 @vertex
-fn vs_mask(v: In) -> @builtin(position) vec4<f32> {
+fn vs_mask(v: In) -> MaskOut {
     // (as the part shader: camera-relative position, so the adornee's own
     // surfaces pass the GreaterEqual depth test against the scene)
     let l = v.pos * v.size.xyz;
     let origin = vec3<f32>(v.r0.w, v.r1.w, v.r2.w);
     let rel = (origin - p.cam_pos.xyz) + (v.r0.xyz * l.x + v.r1.xyz * l.y + v.r2.xyz * l.z);
-    return p.view_proj * vec4<f32>(rel, 1.0);
+    return MaskOut(p.view_proj * vec4<f32>(rel, 1.0));
 }
 
 @fragment
@@ -762,5 +768,107 @@ impl HighlightPass {
             }
         }
         crate::gpu_timing::submit(device, queue, "gpu: highlight", [encoder]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SHADER;
+    use egui_wgpu::wgpu::naga;
+
+    #[test]
+    fn vs_mask_position_output_is_invariant() {
+        let module = naga::front::wgsl::parse_str(SHADER)
+            .unwrap_or_else(|e| panic!("highlight WGSL parse failed: {}", e.emit_to_string(SHADER)));
+        let _info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("highlight WGSL must validate");
+
+        let ep = module
+            .entry_points
+            .iter()
+            .find(|e| e.name == "vs_mask" && e.stage == naga::ShaderStage::Vertex)
+            .expect("vs_mask vertex entry point");
+        let res = ep.function.result.as_ref().expect("vs_mask result");
+        let invariant = match &res.binding {
+            Some(naga::Binding::BuiltIn(naga::BuiltIn::Position { invariant })) => *invariant,
+            None => match &module.types[res.ty].inner {
+                naga::TypeInner::Struct { members, .. } => members.iter().any(|m| {
+                    matches!(
+                        m.binding,
+                        Some(naga::Binding::BuiltIn(naga::BuiltIn::Position { invariant: true }))
+                    )
+                }),
+                other => panic!("unexpected vs_mask return type: {other:?}"),
+            },
+            other => panic!("unexpected vs_mask binding: {other:?}"),
+        };
+        assert!(
+            invariant,
+            "vs_mask @builtin(position) must be @invariant to match PartOut.clip"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn highlight_shader_compiles_for_gles_without_fragment_invariant() {
+        let module = naga::front::wgsl::parse_str(SHADER)
+            .unwrap_or_else(|e| panic!("highlight WGSL parse failed: {}", e.emit_to_string(SHADER)));
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("highlight WGSL must validate");
+
+        for gles_ver in [300u16, 320u16] {
+            for (stage, entry) in [
+                (naga::ShaderStage::Vertex, "vs_mask"),
+                (naga::ShaderStage::Fragment, "fs_mask"),
+                (naga::ShaderStage::Vertex, "vs_full"),
+                (naga::ShaderStage::Fragment, "fs_dist_h"),
+                (naga::ShaderStage::Fragment, "fs_comp"),
+            ] {
+                let mut glsl = String::new();
+                let opts = naga::back::glsl::Options {
+                    version: naga::back::glsl::Version::new_gles(gles_ver),
+                    ..Default::default()
+                };
+                let pipe = naga::back::glsl::PipelineOptions {
+                    shader_stage: stage,
+                    entry_point: entry.to_string(),
+                    multiview: None,
+                };
+                let mut writer = naga::back::glsl::Writer::new(
+                    &mut glsl,
+                    &module,
+                    &info,
+                    &opts,
+                    &pipe,
+                    naga::proc::BoundsCheckPolicies::default(),
+                )
+                .unwrap_or_else(|e| panic!("GLSL ES {gles_ver} init failed for {entry}: {e:?}"));
+                writer
+                    .write()
+                    .unwrap_or_else(|e| panic!("GLSL ES {gles_ver} write failed for {entry}: {e:?}"));
+                if stage == naga::ShaderStage::Vertex && entry == "vs_mask" {
+                    assert!(
+                        glsl.contains("invariant gl_Position;"),
+                        "vs_mask GLSL ES {gles_ver} should mark gl_Position invariant:\n{glsl}"
+                    );
+                }
+                if stage == naga::ShaderStage::Fragment {
+                    for line in glsl.lines() {
+                        assert!(
+                            !line.trim().starts_with("invariant "),
+                            "fragment shader {entry} emitted illegal GLES invariant qualifier: {line}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

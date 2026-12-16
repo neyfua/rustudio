@@ -75,7 +75,7 @@ fn restore_props(doc: &mut Document, r: Ref, props: &FxHashMap<rbx_dom_weak::Ust
 impl PlaySession {
     // A network slot on the host is a filtered replica. The guest owns
     // the prediction history and advances its own solver.
-    fn network_proxy(&self) -> bool {
+    pub(super) fn network_proxy(&self) -> bool {
         self.client.as_ref().and_then(|c| c.world.as_ref()).is_some_and(|w| w.play_peer.is_some())
     }
 
@@ -179,6 +179,11 @@ impl Game {
                     for idx in 0..client_count {
                         self.swap_client(idx);
                         self.take_server_jumps();
+                    }
+                } else if mode == RunMode::Play && i == 0 {
+                    for idx in 0..client_count {
+                        self.swap_client(idx);
+                        self.sync_client_animator_tracks(true);
                     }
                 }
                 self.step_animators(mode, step);
