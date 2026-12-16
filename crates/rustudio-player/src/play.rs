@@ -66,6 +66,9 @@ mod rollback_tests;
 #[cfg(test)]
 #[path = "play_multi_client_tests.rs"]
 mod multi_client_tests;
+#[cfg(test)]
+#[path = "play_client_movers_tests.rs"]
+mod client_movers_tests;
 
 /// Resolves simulated `(s2c_lag_s, c2s_lag_s)` one-way latency in seconds.
 /// `--rtt MS` / `RUSTUDIO_RTT_MS` takes precedence (symmetric `RTT / 2`);

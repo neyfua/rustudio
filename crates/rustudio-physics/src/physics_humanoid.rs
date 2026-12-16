@@ -2239,6 +2239,10 @@ impl Physics {
     /// `owned_*` and `foreign*` collections before populating vehicle/assembly movers.
     pub fn set_client_movers(&mut self, cd: &Document, c2s: &rustudio_core::RefMap, client_model: Ref) {
         let Some(cws) = cd.workspace() else { return };
+        // the mapped character may not be in the client document yet (not replicated) or any more (removed)
+        if cd.dom.get_by_ref(client_model).is_none() {
+            return;
+        }
         let all_movers: Vec<Ref> = cd
             .dom
             .descendants_of(client_model)
