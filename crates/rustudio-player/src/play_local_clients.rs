@@ -548,10 +548,12 @@ fn run_client_thread(
         }
 
         let step_start = Instant::now();
+        // The real elapsed time: wakes may step after MIN_WAKE_STEP (1 ms), and
+        // a 1/240 s floor here ran the client's clock and animations fast.
         let dt = step_start
             .duration_since(last_step)
             .as_secs_f32()
-            .clamp(1.0 / 240.0, rustudio_core::mech::MAX_FRAME_DT);
+            .min(rustudio_core::mech::MAX_FRAME_DT);
         last_step = step_start;
 
         let kb = pending.take_keyboard();
