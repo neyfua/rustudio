@@ -213,7 +213,14 @@ impl RenderSnapshot {
         let _scope = rustudio_core::bench::scope("render_snapshot_apply");
         let replaced = match self.body {
             Body::Replace { mirror, rekey } => {
+                // (the same DataModel published whole again keeps its referents)
+                let same = receiver
+                    .applied
+                    .is_some_and(|(source, _, id)| source == self.source_document_id && id == doc.id);
                 let old = std::mem::replace(doc, *mirror);
+                if same {
+                    doc.selection = old.selection.iter().copied().filter(|&r| doc.exists(r)).collect();
+                }
                 Some((old, rekey))
             }
             Body::Delta(delta) => {

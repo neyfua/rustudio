@@ -189,6 +189,12 @@ const BUILTIN_PALETTE_SPECS: &[BuiltinPaletteSpec] = &[
         editor_action: false,
     },
     BuiltinPaletteSpec {
+        id: "panel_reshade",
+        title: "Panel: ReShade Effects",
+        description: "Toggle the panel for ReShade effects over the 3D view",
+        editor_action: false,
+    },
+    BuiltinPaletteSpec {
         id: "file_sync",
         title: "Panel: File Sync",
         description: "Open the File Sync panel",

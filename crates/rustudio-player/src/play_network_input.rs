@@ -414,6 +414,7 @@ mod tests {
             bodies: vec![],
             char_grant: None,
             char_impulses: Vec::new(),
+            kicked: None,
             welcome: Some(("test".into(), player)),
             rtt: None,
             persistent_loaded: false,
@@ -426,6 +427,7 @@ mod tests {
             server_frame: None,
             server_input_depth: None,
             host_time: 0.0,
+            host_step: 0.0,
         };
         host.shown_front();
         let mut guest = Game::new(None);

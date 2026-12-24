@@ -137,6 +137,7 @@ impl PlayerApp {
         game.frame_no += 1;
         rustudio_core::load_trace::frame(game.frame_no - 1, dt as f64 * 1000.0);
         game.poll_assets();
+        game.tick_effects(&ctx);
         game.game_keys(&ctx, true);
         if let Some(net) = &mut self.network {
             let step = game.play_step(dt);
@@ -614,6 +615,8 @@ pub fn run() -> eframe::Result<()> {
             shot_lines: Vec::new(),
             from_play,
             play_started: None,
+            playtest_only: false,
+            playtest_seen: false,
             play_game_time: None,
             frame_ms: Vec::new(),
             last_frame: None,

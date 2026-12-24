@@ -509,6 +509,9 @@ side {
     /// Only Play clients wait for initial replication. Scripts outside
     /// ReplicatedFirst cannot start until DataModel.Loaded.
     pub loading_scripts: Option<Vec<Ref>>,
+    /// The CoreScripts are still starting: ReplicatedFirst's scripts wait
+    /// in `loading_scripts` too.
+    pub core_starting: bool,
     /// Server changes waiting to replicate to the client.
     pub rep: Vec<RepOp>,
     pub stream_requests: Vec<crate::replicate::StreamRequest>,
@@ -2460,6 +2463,7 @@ impl World {
             side: Side::Server,
             has_peer: false,
             loading_scripts: None,
+            core_starting: false,
             rep: Vec::new(),
             stream_requests: Vec::new(),
             replication_foci: HashSet::new(),
@@ -16960,6 +16964,22 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     /// Mark loaded before notifying even immediate listeners (Studio 0.750
     /// Studio). The already-open server and Run worlds never wait.
     pub fn finish_client_loading(&self) {
+        let first = {
+            let Some(mut w) = self.world_mut() else { return };
+            if std::mem::take(&mut w.core_starting) {
+                let pending = w.loading_scripts.take().unwrap_or_default();
+                let d = w.d();
+                let folder = d.find_child(d.dom.root_ref(), "ReplicatedFirst");
+                let (first, rest) = pending.into_iter().partition(|r| folder.is_some_and(|f| d.is_ancestor(f, *r)));
+                w.loading_scripts = Some(rest);
+                first
+            } else {
+                Vec::new()
+            }
+        };
+        for script in first {
+            self.start_collected(script);
+        }
         let pending = {
             let Some(mut w) = self.world_mut() else { return };
             let Some(pending) = w.loading_scripts.take() else { return };
@@ -16999,7 +17019,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 if w.loading_scripts.is_some() {
                     let d = w.d();
                     let first = d.find_child(d.dom.root_ref(), "ReplicatedFirst");
-                    if !first.is_some_and(|folder| d.is_ancestor(folder, r)) {
+                    if w.core_starting || !first.is_some_and(|folder| d.is_ancestor(folder, r)) {
                         w.loading_scripts.as_mut().unwrap().push(r);
                         return;
                     }
@@ -22585,6 +22605,43 @@ mod tests {
             print('modifier scope')
         "#);
         assert!(out.iter().any(|(_, s)| s.starts_with("modifier scope")), "{out:?}");
+    }
+
+    /// A read right after a change lays out again with the StyleSheet's own
+    /// padding and list, as the frame is drawn. (The escape menu's player grid
+    /// sizes its cells from such a read: without the padding they went from
+    /// 145 to 150 px and back every few frames.)
+    #[test]
+    fn a_read_after_a_change_keeps_styled_padding_and_list() {
+        let out = run(r#"
+            local gui = Instance.new('ScreenGui', workspace)
+            local view = Instance.new('Frame', gui)
+            view.Size = UDim2.fromOffset(800, 273)
+            local head = Instance.new('Frame', view)
+            head.Size = UDim2.new(1, 0, 0, 64)
+            local grid = Instance.new('Frame', view)
+            grid.Size = UDim2.new(1, 0, 0, 201)
+            grid.LayoutOrder = 1
+            local sheet = Instance.new('StyleSheet', gui)
+            local function rule(selector, props)
+                local r = Instance.new('StyleRule', sheet)
+                r.Selector = selector
+                for k, v in props do r:SetProperty(k, v) end
+            end
+            rule('.view::UIPadding', { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) })
+            rule('.view::UIListLayout', { SortOrder = Enum.SortOrder.LayoutOrder })
+            Instance.new('StyleLink', gui).StyleSheet = sheet
+            view:AddTag('view')
+            task.wait()
+            task.wait()
+            for _, height in { 206, 201 } do
+                grid.Size = UDim2.new(1, 0, 0, height)
+                local size, at = grid.AbsoluteSize, grid.AbsolutePosition - view.AbsolutePosition
+                assert(size == Vector2.new(776, height) and at == Vector2.new(12, 64), `{size} at {at}`)
+            end
+            print('read as drawn')
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("read as drawn")), "{out:?}");
     }
 
     #[test]

@@ -246,6 +246,8 @@ pub(super) enum ClientCmd {
         reply: SyncSender<Vec<(String, f64, u64)>>,
     },
     Shutdown,
+    #[cfg(test)]
+    Panic,
 }
 
 pub(super) struct ClientPublishedFrame {
@@ -284,6 +286,9 @@ pub(super) struct ClientMailbox {
     pub terrain_lod: Vec<rustudio_core::terrain::LodMesh>,
     pub joined: bool,
     pub disconnected: Option<String>,
+    /// How the client ended when nobody asked it to ("crashed (…)"), until
+    /// `take_failure`.
+    failure: Option<String>,
     /// Highest display `frame_no` whose step has finished publishing.
     pub published_frame: u64,
     /// Wall duration (seconds) of the client thread's most recent step.
@@ -729,7 +734,19 @@ impl LocalClientWorker {
             .name(thread_name)
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                run_client_thread(client_id, cname, guest_link, wake, hooks, cfg, cmd_rx, mb, ready);
+                let (end, ended) = (Arc::clone(&mb), Arc::clone(&ready));
+                let run = move || run_client_thread(client_id, cname, guest_link, wake, hooks, cfg, cmd_rx, mb, ready);
+                let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) else { return };
+                let what = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("no message");
+                let reports = rustudio_core::crash::dir();
+                let mut mb = end.lock().unwrap_or_else(|e| e.into_inner());
+                mb.failure = Some(format!("crashed ({what}; the report is in {})", reports.display()));
+                mb.disconnected = Some("crashed".into());
+                ended.notify_all();
             })?;
         Ok(Self {
             client_id,
@@ -746,6 +763,11 @@ impl LocalClientWorker {
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(cmd);
         }
+    }
+
+    /// How the client ended by itself, told once.
+    pub(super) fn take_failure(&self) -> Option<String> {
+        self.mailbox.lock().unwrap_or_else(|e| e.into_inner()).failure.take()
     }
 
     pub(super) fn note_sent_frame(&mut self, frame_no: u64, urgent: bool) {
@@ -952,11 +974,7 @@ fn run_client_thread(
                 match guest.drain_pending_messages(&mut game, &mut host, budget) {
                     Ok(live) => dirty_live |= live,
                     Err(err) => {
-                        game.error(format!("Local Play client {name} disconnected: {err}"));
-                        if let Ok(mut mb) = mailbox.lock() {
-                            mb.log.extend(std::mem::take(&mut game.log));
-                            mb.disconnected = Some(err);
-                        }
+                        note_broken_link(&mut game, &mailbox, &name, err);
                         mailbox_ready.notify_all();
                         break 'outer;
                     }
@@ -1151,11 +1169,7 @@ fn run_client_thread(
                 }
             }
             Err(err) => {
-                game.error(format!("Local Play client {name} disconnected: {err}"));
-                if let Ok(mut mb) = mailbox.lock() {
-                    mb.log.extend(std::mem::take(&mut game.log));
-                    mb.disconnected = Some(err);
-                }
+                note_broken_link(&mut game, &mailbox, &name, err);
                 mailbox_ready.notify_all();
                 break 'outer;
             }
@@ -1182,6 +1196,17 @@ fn run_client_thread(
         }
     }
     mailbox_ready.notify_all();
+}
+
+/// The client can't go on after `err`. (When the host let go of it, whoever
+/// told the host to says why.)
+fn note_broken_link(game: &mut Game, mailbox: &Mutex<ClientMailbox>, name: &str, err: String) {
+    game.error(format!("Local Play client {name} disconnected: {err}"));
+    if let Ok(mut mb) = mailbox.lock() {
+        mb.log.extend(std::mem::take(&mut game.log));
+        mb.failure = (err != crate::play::network::HOST_GONE).then(|| format!("broke off ({err})"));
+        mb.disconnected = Some(err);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1243,6 +1268,8 @@ fn handle_cmd(
                 w.clear();
             }
         }
+        #[cfg(test)]
+        ClientCmd::Panic => panic!("a test's panic"),
         ClientCmd::Edits(edits) => {
             if game.play.is_some() {
                 game.with_play_side(Side::Client, |rt, _, _| apply_doc_edits(rt, edits));

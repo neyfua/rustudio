@@ -72,6 +72,8 @@ pub(super) mod stall_trace {
     }
 }
 
+const SERVER_CRASHED: &str = "The Play server crashed: Play stopped";
+
 type Job = Box<dyn FnOnce(&mut Game, &mut WorkerHost) + Send>;
 
 pub(crate) struct PlayWorker {
@@ -273,6 +275,11 @@ impl PlayWorker {
         Ok(reply)
     }
 
+    /// The thread is gone though nobody ended it: it crashed.
+    fn is_dead(&self) -> bool {
+        self.thread.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
     fn post(&self, run: impl FnOnce(&mut Game, &mut WorkerHost) + Send + 'static) -> Result<(), mpsc::RecvError> {
         self.jobs.as_ref().expect("live Play worker").send(Box::new(run)).map_err(|_| mpsc::RecvError)
     }
@@ -293,6 +300,7 @@ impl Drop for PlayWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rbx_dom_weak::{types::Variant, InstanceBuilder};
 
     /// Review Focus 3: the fixed simulation's clock and callbacks live in the
     /// Game the worker owns, so a threaded Play runs 60 simulation frames a
@@ -1018,6 +1026,70 @@ sg:WaitForChild("RowFrame"):AddTag("Row")
         assert_eq!(gap, Some([50.0, 0.0]), "B beside A in the styled row on the mirror");
     }
 
+    /// An edit to a client's mirror made before that client's next frame is
+    /// drained in the same UI pass still reaches the client, and only it.
+    #[test]
+    fn client_window_edits_reach_only_their_client_thread() {
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        let ws = game.doc.workspace().unwrap();
+        game.doc.insert(ws, InstanceBuilder::new("Part").with_name("Target").with_property("Anchored", true));
+        game.start_play_multi_threaded(2, &mut (), false, None);
+        let _ = game.on_play_worker(|g| {
+            let s = g.play.as_mut().unwrap();
+            s.multi_window = true;
+            s.showing = Side::Server;
+        });
+        let find = |doc: &Document| doc.workspace().and_then(|ws| doc.find_named(ws, "Target"));
+        let until = |game: &mut Game, what: &str, done: &mut dyn FnMut(&mut Game) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                game.frame_no += 1;
+                game.threaded_step(PlayKeyboard::unfocused(), 1.0 / 60.0, &mut ());
+                if done(game) {
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        until(&mut game, "both windows show the part", &mut |g| {
+            g.drain_play_clients_for_render(None);
+            let s = g.play.as_ref().unwrap();
+            s.multi_window && s.client_windows.len() == 2 && s.client_windows.iter().all(|w| find(&w.doc).is_some())
+        });
+
+        // (windows made this late are in the order their first frames came)
+        let id = game.play_thread.as_ref().unwrap().local_clients[0].client_id;
+        let windows = &mut game.play.as_mut().unwrap().client_windows;
+        windows.sort_by_key(|w| w.client_id != id);
+        let win = &mut windows[0];
+        let part = find(&win.doc).unwrap();
+        win.doc.set_prop_live(part, rbx_dom_weak::ustr("Transparency"), Variant::Float32(0.5));
+        win.doc.selection = vec![part];
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        game.frame_no += 1;
+        game.drain_play_clients_for_render(Some(0));
+
+        let at = |v: &str| format!("assert(workspace.Target.Transparency == {v})");
+        until(&mut game, "the client heard the edit", &mut |g| {
+            g.threaded_luau_client(0, &at("0.5"), rustudio_engine::runtime::security::COMMAND).is_none()
+        });
+        let other = game.threaded_luau_client(1, &at("0"), rustudio_engine::runtime::security::COMMAND);
+        assert_eq!(other, None, "the other client");
+        let server = game.threaded_luau(Side::Server, &at("0"), rustudio_engine::runtime::security::COMMAND);
+        assert_eq!(server, None, "the server");
+        assert_eq!(game.play.as_ref().unwrap().client_windows[0].doc.selection, vec![part]);
+
+        // The server's own selection reaches the server's DataModel.
+        let part = find(&game.doc).unwrap();
+        game.doc.selection = vec![part];
+        until(&mut game, "the server heard the selection", &mut |g| {
+            g.on_play_worker(|g| g.doc.selection.clone()) == Some(vec![part])
+        });
+        game.stop_play(&mut ());
+    }
+
     /// Parallel multi-client Play (`fixed_dt = None`, 2 clients): each client
     /// runs on its own OS thread via `LocalTransport`, replicates instances and
     /// RemoteEvents with the server, evaluates client Luau independently,
@@ -1423,8 +1495,8 @@ sg:WaitForChild("RowFrame"):AddTag("Row")
     }
 }
 use egui::Rect;
-use rbx_dom_weak::{Instance, InstanceBuilder, Ustr, types::{Ref, Variant}};
-use rustudio_core::{doc::{Document, Mark, Marks, Reader}, log::LogLine};
+use rbx_dom_weak::types::Ref;
+use rustudio_core::{doc::{Document, Reader}, log::LogLine};
 use rustudio_engine::{
     gui::{GuiBox, GuiEvent},
     runtime::{RunMode, Side},
@@ -1435,6 +1507,7 @@ use rustudio_render::{
 };
 
 use crate::{
+    editor_edits::{apply_doc_edits, take_doc_edits, EditorEdit},
     game::GameHost,
     keys::PhysicalKeys,
     play::{PlayKeyboard, PlaySession, game::{Flash, PlayInput}},
@@ -1586,6 +1659,12 @@ pub(crate) struct ThreadedPlay {
     /// `game:Shutdown()` so `threaded_step` can run `stop_play(host)` while
     /// `main.play` (`saved_doc` / `saved_cam`) is still intact.
     leave_requested: bool,
+    /// Clients that ended by themselves, and how: `(client_id, name, how)`.
+    failed_clients: Vec<(u64, String, String)>,
+    /// Editor changes to a client's mirror found when its next frame arrived
+    /// (made earlier in the same UI pass), waiting for the next dispatch:
+    /// `(client_id, edits)`.
+    early_client_edits: Vec<(u64, Vec<EditorEdit>)>,
     /// Opt-in `RUSTUDIO_STALL_TRACE` timestamps for Main client-frame staleness.
     stall_last_main_at: Option<rustudio_core::time::Instant>,
     stall_last_client_apply_at: Option<rustudio_core::time::Instant>,
@@ -2304,152 +2383,36 @@ impl Input {
     }
 }
 
-enum EditorEdit {
-    Name(Ref, String),
-    Property(Ref, Ustr, Option<Variant>),
-    Tree(Vec<Instance>),
-    Remove(Ref),
-}
-
 struct EditorEdits {
     side: Side,
     edits: Vec<EditorEdit>,
-    /// Edits made in Explorer/Properties while inspecting a specific Client
-    /// window's DataModel in `multi_window` mode (`(client_id, edits)`).
+    /// Edits made to a specific Client window's DataModel (Explorer,
+    /// Properties, the transform tools) in `multi_window` mode
+    /// (`(client_id, edits)`).
     client_edits: Vec<(u64, Vec<EditorEdit>)>,
 }
 
-fn take_doc_edits(doc: &mut Document) -> Vec<EditorEdit> {
-    let marks = doc.marks_for(Reader::RenderSnapshot);
-    let mut edits = Vec::new();
-    let mut seen_props = rustc_hash::FxHashSet::default();
-    let mut seen_tree = rustc_hash::FxHashSet::default();
-    if let Marks::Some(marks) = marks {
-        for mark in marks {
-            match mark {
-                Mark::Tree(r) if seen_tree.insert(r) => {
-                    if doc.exists(r) {
-                        edits.push(EditorEdit::Tree(doc.dom.descendants_of(r).cloned().collect()));
-                    } else {
-                        edits.push(EditorEdit::Remove(r));
-                    }
-                }
-                Mark::Prop(r, key) if seen_props.insert((r, key)) => {
-                    if let Some(node) = doc.dom.get_by_ref(r) {
-                        if key == "Name" {
-                            edits.push(EditorEdit::Name(r, node.name.clone()));
-                        } else {
-                            edits.push(EditorEdit::Property(r, key, node.properties.get(&key).cloned()));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    edits
-}
-
-fn apply_doc_edits(rt: &rustudio_engine::runtime::Runtime, edits: Vec<EditorEdit>) {
-    for edit in edits {
-        match edit {
-            EditorEdit::Name(r, name) => rt.apply_name(r, &name),
-            EditorEdit::Property(r, key, Some(value)) => rt.apply_prop(r, &key, value),
-            EditorEdit::Property(r, key, None) => {
-                if let Some(mut w) = rt.world_mut() {
-                    let d = w.dm();
-                    if d.dom.get_by_ref_mut(r).and_then(|node| node.properties.remove(&key)).is_some() {
-                        d.mark_prop(r, key);
-                    }
-                }
-            }
-            EditorEdit::Remove(r) => {
-                // The editor's undo stack keeps its own copy, so
-                // remove this subtree after Lua observes its detach.
-                rt.apply_parent(r, Ref::none());
-                rt.dispatch();
-                if let Some(mut w) = rt.world_mut() {
-                    let d = w.dm();
-                    if d.dom.get_by_ref(r).is_some_and(|node| node.parent().is_none()) {
-                        d.dom.destroy(r);
-                        d.mark_tree(r);
-                    }
-                }
-            }
-            EditorEdit::Tree(nodes) => {
-                for (index, node) in nodes.into_iter().enumerate() {
-                    let r = node.referent();
-                    let parent = node.parent();
-                    let attach = if let Some(mut w) = rt.world_mut() {
-                        let d = w.dm();
-                        if parent.is_some() && !d.exists(parent) {
-                            false
-                        } else {
-                            let new = !d.exists(r);
-                            if new {
-                                let builder = InstanceBuilder::new(node.class).with_referent(r)
-                                    .with_name(node.name).with_prop_map(node.properties);
-                                d.dom.insert(Ref::none(), builder);
-                                d.mark_tree(r);
-                            }
-                            (new || index == 0)
-                                && d.dom.get_by_ref(r).is_some_and(|node| node.parent() != parent)
-                        }
-                    } else {
-                        false
-                    };
-                    if attach {
-                        rt.apply_parent(r, parent);
-                    }
-                }
-            }
-        }
-    }
-    rt.dispatch();
-}
-
 impl EditorEdits {
-    fn is_empty(&self) -> bool {
-        self.edits.is_empty() && self.client_edits.is_empty()
+    /// Whether any of it changes a DataModel: a new selection alone is not
+    /// worth waiting for.
+    fn changes_model(&self) -> bool {
+        self.edits
+            .iter()
+            .chain(self.client_edits.iter().flat_map(|(_, edits)| edits))
+            .any(EditorEdit::changes_model)
     }
 
     fn take(game: &mut Game) -> Self {
-        let side = game.play.as_ref().expect("live Play presentation").showing;
-        // This is the presentation document's reader. Each applied worker
-        // publication advances it, so only editor changes reach simulation.
-        let edits = take_doc_edits(&mut game.doc);
-        let mut client_edits = Vec::new();
-        if let Some(s) = game.play.as_mut().filter(|s| s.multi_window) {
-            for win in &mut s.client_windows {
-                let ce = take_doc_edits(&mut win.doc);
-                if !ce.is_empty() {
-                    client_edits.push((win.client_id, ce));
-                }
-            }
-        }
-        Self { side, edits, client_edits }
+        let s = game.play.as_mut().expect("live Play presentation");
+        let edits = take_doc_edits(&mut game.doc, &mut s.sent_selection);
+        Self { side: s.showing, edits, client_edits: s.take_client_window_edits() }
     }
 
     fn apply(self, game: &mut Game) {
         if !self.edits.is_empty() {
             game.with_play_side(self.side, |rt, _, _| apply_doc_edits(rt, self.edits));
         }
-        if !self.client_edits.is_empty() {
-            game.server_front();
-            let prev = game.play.as_ref().map_or(0, |s| s.active_client);
-            for (cid, edits) in self.client_edits {
-                let target_idx = game
-                    .play
-                    .as_ref()
-                    .and_then(|s| s.client_ids.iter().position(|&id| id == cid));
-                if let Some(idx) = target_idx {
-                    game.swap_client(idx);
-                    game.with_play_side(Side::Client, |rt, _, _| apply_doc_edits(rt, edits));
-                }
-            }
-            game.swap_client(prev);
-            game.shown_front();
-        }
+        game.apply_client_window_edits(self.client_edits);
     }
 }
 
@@ -3047,6 +3010,7 @@ impl Game {
         if self.play.is_some() || self.play_starting.is_some() {
             return;
         }
+        self.play_failure = None;
         self.edit_audio.stop_playback();
         let wait_account = mode == RunMode::Play && multi_clients.is_none();
         if wait_account {
@@ -3539,6 +3503,8 @@ impl Game {
             last_drained_frame: 0,
             drained_since_dispatch: true,
             leave_requested: false,
+            failed_clients: Vec::new(),
+            early_client_edits: Vec::new(),
             stall_last_main_at: None,
             stall_last_client_apply_at: None,
             stall_last_emit_at: None,
@@ -3556,6 +3522,7 @@ impl Game {
         if self.play.is_some() || self.play_starting.is_some() {
             return;
         }
+        self.play_failure = None;
         self.edit_audio.stop_playback();
         if mode == RunMode::Play && multi_clients.is_none() {
             for (level, text) in self.account.settle_for_play(std::time::Duration::from_secs(20), true) {
@@ -3609,12 +3576,14 @@ impl Game {
     /// Joins the preceding publication only at the display boundary. The
     /// next step runs while the viewport reads the completed mirror.
     pub(crate) fn threaded_step(&mut self, mut keyboard: PlayKeyboard, dt: f32, host: &mut dyn GameHost) {
-        let Some(mut threaded) = self.play_thread.take() else { return };
-        if threaded.leave_requested {
-            self.play_thread = Some(threaded);
-            self.stop_play(host);
+        let failed = self.play_thread.as_mut().map(|t| std::mem::take(&mut t.failed_clients));
+        for (id, name, how) in failed.into_iter().flatten() {
+            self.client_failed(id, &name, &how, host);
+        }
+        if self.play_thread.as_ref().is_some_and(|t| t.leave_requested) && self.leave_step(host) {
             return;
         }
+        let Some(mut threaded) = self.play_thread.take() else { return };
         let mut taken = EditorEdits::take(self);
         if threaded.parallel_clients {
             // 1. Dispatch frame `N`'s input FIRST so `LocalClientWorker` steps
@@ -3625,20 +3594,20 @@ impl Game {
             //    catch-up drain first so logs and deltas never accumulate.
             if !threaded.drained_since_dispatch {
                 threaded.drain_local_clients(self, None, false);
-                if threaded.leave_requested || self.play.is_none() {
+                if self.play.is_none() {
                     self.play_thread = Some(threaded);
                     self.stop_play(host);
                     return;
                 }
             }
             threaded.dispatch_local_clients(self, &mut keyboard, &mut taken);
-            if threaded.leave_requested || self.play.is_none() {
+            if self.play.is_none() {
                 self.play_thread = Some(threaded);
                 self.stop_play(host);
                 return;
             }
         }
-        let has_editor_edits = !taken.is_empty();
+        let has_editor_edits = taken.changes_model();
         threaded.queue_edits(taken);
         // The viewport applies TextBox edits using the mirrored Text and its
         // local caret. Publish a queued edit before the viewport edits again
@@ -3821,10 +3790,33 @@ impl Game {
         }
     }
 
+    /// A client ended by itself. Its view would stand still without a word:
+    /// the last one ends Play as its Leave would, another only leaves.
+    fn client_failed(&mut self, id: u64, name: &str, how: &str, host: &mut dyn GameHost) {
+        let Some(t) = self.play_thread.as_mut() else { return };
+        let Some(idx) = t.local_clients.iter().position(|c| c.client_id == id) else { return };
+        let is_last = t.local_clients.len() == 1;
+        t.leave_requested |= is_last;
+        let after = if is_last { "Play stopped" } else { "it left Play" };
+        let who = if name == "Client" { "The client".to_owned() } else { format!("{name}'s client") };
+        self.play_failed(format!("{who} {how}: {after}"));
+        if !is_last {
+            self.remove_worker_client(idx, host);
+        }
+    }
+
+    /// Play lost its server or a client: says so in Output, in the editor's
+    /// message and at the end of a --playtest-only run.
+    fn play_failed(&mut self, what: String) {
+        self.error(what.clone());
+        self.play_failure = Some(what);
+    }
+
     pub(crate) fn threaded_luau(&mut self, side: Side, code: &str, identity: u8) -> Option<String> {
         let edits = EditorEdits::take(self);
+        let multi_window = self.is_multi_window();
         let worker = self.play_thread.as_mut()?;
-        worker.queue_edits(edits);
+        worker.flush_edits(multi_window, edits);
         let edits = worker.queued_edits.take().expect("edits scanned before Lua command");
         let code = code.to_owned();
         worker.worker.submit(move |game, _| {
@@ -3836,19 +3828,13 @@ impl Game {
 
     pub(crate) fn threaded_luau_client(&mut self, client_idx: usize, code: &str, identity: u8) -> Option<String> {
         let edits = EditorEdits::take(self);
+        let multi_window = self.is_multi_window();
         let worker = self.play_thread.as_mut()?;
+        worker.flush_edits(multi_window, edits);
         if worker.parallel_clients {
-            if !edits.client_edits.is_empty() {
-                for (cid, ops) in edits.client_edits {
-                    if let Some(lc) = worker.local_clients.iter().find(|c| c.client_id == cid) {
-                        lc.send(ClientCmd::Edits(ops));
-                    }
-                }
-            }
             let lc = worker.local_clients.get(client_idx)?;
             return lc.eval_luau(code.to_owned(), identity);
         }
-        worker.queue_edits(edits);
         let edits = worker.queued_edits.take().expect("edits scanned before Lua command");
         let code = code.to_owned();
         worker.worker.submit(move |game, _| {
@@ -3864,8 +3850,9 @@ impl Game {
     pub(crate) fn on_play_worker<R: Send + 'static>(&mut self, f: impl FnOnce(&mut Game) -> R + Send + 'static) -> Option<R> {
         self.play_thread.as_ref()?;
         let edits = EditorEdits::take(self);
+        let multi_window = self.is_multi_window();
         let worker = self.play_thread.as_mut()?;
-        worker.queue_edits(edits);
+        worker.flush_edits(multi_window, edits);
         let edits = worker.queued_edits.take().expect("edits scanned before the call");
         worker.worker.submit(move |game, _| {
             edits.apply(game);
@@ -3900,6 +3887,14 @@ enum Receive {
 impl ThreadedPlay {
     fn apply_main_client_frame(&mut self, main: &mut Game, frame: ClientPublishedFrame) {
         if let Some(snap) = frame.snapshot {
+            if self.main_showing_local_client {
+                if let Some(s) = main.play.as_mut() {
+                    let edits = take_doc_edits(&mut main.doc, &mut s.sent_selection);
+                    if !edits.is_empty() {
+                        self.early_client_edits.push((frame.client_id, edits));
+                    }
+                }
+            }
             let src_doc_id = snap.source_document_id();
             let replaced = snap
                 .apply(&mut self.local_client_receiver, &mut main.doc, &mut main.cam)
@@ -3977,6 +3972,9 @@ impl ThreadedPlay {
         let mut any_leave = false;
         let already_drained_this_frame = self.drained_since_dispatch && self.last_drained_frame == main.frame_no;
         for (idx, lc) in self.local_clients.iter_mut().enumerate() {
+            if let Some(how) = lc.take_failure() {
+                self.failed_clients.push((lc.client_id, lc.name.clone(), how));
+            }
             // If another client tab already drained all mailboxes on this
             // frame, only re-poll the specific target client being rendered now.
             if already_drained_this_frame && target_idx != Some(idx) {
@@ -4023,6 +4021,10 @@ impl ThreadedPlay {
                         };
                         win.name = frame.name;
                         if let Some(snap) = frame.snapshot {
+                            let edits = take_doc_edits(&mut win.doc, &mut win.sent_selection);
+                            if !edits.is_empty() {
+                                self.early_client_edits.push((win.client_id, edits));
+                            }
                             let src_doc_id = snap.source_document_id();
                             if let Ok(Some((old_win_doc, _))) =
                                 snap.apply(&mut win.receiver, &mut win.doc, &mut win.cam)
@@ -4121,21 +4123,7 @@ impl ThreadedPlay {
         let viewed = self.local_viewed;
         let showing_client = self.local_showing == Side::Client;
 
-        let mut client_edits_by_id: rustc_hash::FxHashMap<u64, Vec<EditorEdit>> = Default::default();
-        for (cid, ops) in std::mem::take(&mut taken_edits.client_edits) {
-            client_edits_by_id.entry(cid).or_default().extend(ops);
-        }
-        // In single-window mode while viewing a Client, main-doc Explorer edits
-        // belong to that client thread, not the server.
-        if !multi_window && showing_client && !taken_edits.edits.is_empty() {
-            if let Some(lc) = self.local_clients.get(viewed) {
-                client_edits_by_id
-                    .entry(lc.client_id)
-                    .or_default()
-                    .extend(std::mem::take(&mut taken_edits.edits));
-            }
-        }
-        taken_edits.side = Side::Server;
+        let mut client_edits_by_id = self.split_client_edits(multi_window, taken_edits);
 
         let is_solo = main.play.as_ref().is_some_and(|s| !s.multi_client);
         if multi_window {
@@ -4355,6 +4343,47 @@ impl ThreadedPlay {
         }
     }
 
+    /// Takes the edits that belong to `LocalClientWorker` threads out of
+    /// `taken`, oldest first per client; what stays is the server's.
+    fn split_client_edits(
+        &mut self,
+        multi_window: bool,
+        taken: &mut EditorEdits,
+    ) -> rustc_hash::FxHashMap<u64, Vec<EditorEdit>> {
+        let mut by_id: rustc_hash::FxHashMap<u64, Vec<EditorEdit>> = Default::default();
+        for (cid, ops) in self
+            .early_client_edits
+            .drain(..)
+            .chain(std::mem::take(&mut taken.client_edits))
+        {
+            by_id.entry(cid).or_default().extend(ops);
+        }
+        // In single-window mode while viewing a Client, main-doc Explorer edits
+        // belong to that client thread, not the server. (A stopping server has
+        // no client threads left: the view shows a client that is gone.)
+        if !multi_window && self.local_showing == Side::Client && !taken.edits.is_empty() {
+            let edits = std::mem::take(&mut taken.edits);
+            if let Some(lc) = self.local_clients.get(self.local_viewed) {
+                by_id.entry(lc.client_id).or_default().extend(edits);
+            }
+        }
+        taken.side = Side::Server;
+        by_id
+    }
+
+    /// Hands over the editor's edits ahead of a command that must see them:
+    /// the client threads' at once, the rest queued for the worker.
+    fn flush_edits(&mut self, multi_window: bool, mut edits: EditorEdits) {
+        if self.parallel_clients {
+            for (cid, ops) in self.split_client_edits(multi_window, &mut edits) {
+                if let Some(lc) = self.local_clients.iter().find(|c| c.client_id == cid) {
+                    lc.send(ClientCmd::Edits(ops));
+                }
+            }
+        }
+        self.queue_edits(edits);
+    }
+
     fn queue_edits(&mut self, edits: EditorEdits) {
         if let Some(queued) = &mut self.queued_edits {
             debug_assert_eq!(queued.side, edits.side);
@@ -4370,7 +4399,8 @@ impl ThreadedPlay {
             let (pubs, stopped) = mailbox
                 .lock()
                 .map(|mut mb| (std::mem::take(&mut mb.publications), mb.stopped))
-                .unwrap_or_default();
+                .unwrap_or((Vec::new(), true));
+            let stopped = stopped || self.worker.is_dead();
             for mut frame in pubs {
                 if self.parallel_clients && self.main_showing_local_client {
                     if let PublishedFrame::Updated(pres) = &mut frame.frame {
@@ -4384,7 +4414,7 @@ impl ThreadedPlay {
                 }
             }
             if stopped && main.play.is_some() {
-                main.error("Play worker stopped before publishing its frame");
+                main.play_failed(SERVER_CRASHED.into());
                 main.stop_play(host);
                 return Receive::Stopped;
             }
@@ -4426,7 +4456,7 @@ impl ThreadedPlay {
             }
             self.pending = None;
             let Some((frame, source)) = result else {
-                main.error("Play worker stopped before publishing its frame");
+                main.play_failed(SERVER_CRASHED.into());
                 main.stop_play(host);
                 return Receive::Stopped;
             };
@@ -4451,6 +4481,13 @@ impl Game {
             if self.is_multi_window() && side == Side::Client {
                 self.play_thread = Some(threaded);
                 return;
+            }
+            // The displayed document still belongs to the outgoing side. Route
+            // its last edits before changing the client id or replacing the mirror.
+            threaded.flush_edits(self.is_multi_window(), EditorEdits::take(self));
+            if let Some(edits) = threaded.queued_edits.take().filter(|e| !e.edits.is_empty()) {
+                // Ordered before any subsequent server capture or command.
+                let _ = threaded.worker.post(move |game, _| edits.apply(game));
             }
             let old_showing = threaded.local_showing;
             if old_showing == Side::Server && side == Side::Client {
@@ -4560,7 +4597,7 @@ impl Game {
             }
             return;
         }
-        threaded.queue_edits(EditorEdits::take(self));
+        threaded.flush_edits(self.is_multi_window(), EditorEdits::take(self));
         if !matches!(threaded.receive(self, host, Join::Block), Receive::Available) {
             return;
         }
@@ -4652,7 +4689,7 @@ impl Game {
                 }
             }
         }
-        threaded.queue_edits(EditorEdits::take(self));
+        threaded.flush_edits(self.is_multi_window(), EditorEdits::take(self));
         if !matches!(threaded.receive(self, host, Join::Block), Receive::Available) {
             return None;
         }
@@ -4723,7 +4760,7 @@ impl Game {
             self.play_thread = Some(threaded);
             return true;
         }
-        threaded.queue_edits(EditorEdits::take(self));
+        threaded.flush_edits(self.is_multi_window(), EditorEdits::take(self));
         if !matches!(threaded.receive(self, host, Join::Block), Receive::Available) {
             return false;
         }
@@ -4875,7 +4912,8 @@ impl Game {
         if let Ok(Ok(logs)) = t
             .worker
             .submit(|game, worker_host| {
-                worker_host.auto_step = None;
+                // (a self-paced server keeps stepping: BindToClose callbacks
+                // that wait finish, and its frames say when they have)
                 worker_host.local_peers.clear();
                 game.begin_close(worker_host);
                 std::mem::take(&mut game.log)
@@ -5136,6 +5174,374 @@ mod server_mailbox_tests {
             "#,
         );
         assert_eq!(err, None, "guest did not receive immediate post-physics jump velocity: {err:?}");
+    }
+
+    /// A solo Play with `source` as its server script, its client shown.
+    fn parallel_solo_play(source: &str) -> Game {
+        parallel_solo_play_with(source, "", "")
+    }
+
+    /// `parallel_solo_play` with a LocalScript in ReplicatedFirst and a module
+    /// "Shared" in ReplicatedStorage.
+    fn parallel_solo_play_with(source: &str, client: &str, shared: &str) -> Game {
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.keep_game_settings = false;
+        let root = game.doc.dom.root_ref();
+        let sss = game.doc.find_child(root, "ServerScriptService").unwrap();
+        let script = |class: &str, source: &str| {
+            rbx_dom_weak::InstanceBuilder::new(class).with_property("Source", source.to_string())
+        };
+        game.doc.dom.insert(sss, script("Script", source));
+        for (service, class, source) in [("ReplicatedFirst", "LocalScript", client), ("ReplicatedStorage", "ModuleScript", shared)] {
+            if !source.is_empty() {
+                let parent = game.doc.find_child(root, service).unwrap();
+                game.doc.dom.insert(parent, script(class, source).with_name("Shared"));
+            }
+        }
+        game.start_play_threaded(RunMode::Play, &mut (), false, None);
+        assert!(game.is_parallel_play());
+        game.show_play_target(Side::Client, 0, &mut ());
+        game
+    }
+
+    fn play_until(game: &mut Game, what: &str, done: impl Fn(&Game) -> bool) {
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done(game) {
+            assert!(std::time::Instant::now() < deadline, "{what}: {:?}", game.log.iter().map(|l| &l.text).collect::<Vec<_>>());
+            game.frame_no += 1;
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            game.drain_play_clients_for_render(None);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn switching_views_flushes_the_outgoing_edit_before_the_next_tick() {
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.keep_game_settings = false;
+        let players = game.doc.find_child(game.doc.dom.root_ref(), "Players").unwrap();
+        game.doc.set_prop_live(players, "CharacterAutoLoads".into(), rbx_dom_weak::types::Variant::Bool(false));
+        let ws = game.doc.workspace().unwrap();
+        game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name("Target").with_property("Anchored", true));
+        game.start_play_threaded(RunMode::Play, &mut (), false, None);
+        game.show_play_target(Side::Client, 0, &mut ());
+        let target = |g: &Game| g.doc.workspace().and_then(|ws| g.doc.find_named(ws, "Target"));
+        play_until(&mut game, "the client shows the part", |g| {
+            g.parallel_client_joined() && g.play_thread.as_ref().is_some_and(|t| t.main_showing_local_client)
+                && target(g).is_some()
+        });
+        assert_eq!(game.run_luau_client(0, "assert(workspace.Target.Transparency == 0)"), None);
+        let edit = |g: &mut Game, value| {
+            let part = target(g).unwrap();
+            g.doc.set_prop_live(part, rbx_dom_weak::ustr("Transparency"), rbx_dom_weak::types::Variant::Float32(value));
+        };
+        edit(&mut game, 0.5);
+        game.show_play_target(Side::Server, 0, &mut ());
+        assert_eq!(game.run_luau_client(0, "assert(workspace.Target.Transparency == 0.5)"), None);
+        assert_eq!(game.run_luau(Side::Server, "assert(workspace.Target.Transparency == 0)"), None);
+        edit(&mut game, 0.25);
+        game.show_play_target(Side::Client, 0, &mut ());
+        assert_eq!(game.run_luau(Side::Server, "assert(workspace.Target.Transparency == 0.25)"), None);
+        game.stop_play(&mut ());
+    }
+
+    /// Leave closes the server as Stop does: a BindToClose callback that waits
+    /// finishes before the session ends, and the player leaves once.
+    #[test]
+    fn leave_waits_for_bind_to_close() {
+        let mut game = parallel_solo_play(
+            "game:BindToClose(function() task.wait(0.2) print('server saved') end)
+            game.Players.PlayerAdded:Connect(function(p)
+                p.CharacterRemoving:Connect(function() print('character leaves') end)
+            end)
+            game.Players.PlayerRemoving:Connect(function() print('player leaves') end)",
+        );
+        play_until(&mut game, "the character spawns", |g| g.log.iter().any(|l| l.text.starts_with("Character body")));
+        game.play.as_mut().unwrap().game.leave_request = true;
+        play_until(&mut game, "Leave ends Play", |g| !g.is_playing());
+        let count = |text: &str| game.log.iter().filter(|l| l.text.contains(text)).count();
+        assert_eq!(["character leaves", "player leaves", "server saved"].map(count), [1, 1, 1]);
+    }
+
+    /// The editor's live edits while a stopping server runs its BindToClose
+    /// callback: the server's still arrive, one on the client that has left
+    /// goes nowhere, and neither keeps the session from ending.
+    #[test]
+    fn edits_while_the_server_stops() {
+        for (side, closed) in [(Side::Client, "closed <0>"), (Side::Server, "closed <0.5>")] {
+            let mut game = parallel_solo_play(
+                "local part = Instance.new('Part') part.Name = 'Target' part.Anchored = true part.Parent = workspace
+                game:BindToClose(function() task.wait(0.5) print(`closed <{part.Transparency}>`) end)",
+            );
+            game.show_play_target(side, 0, &mut ());
+            let target = |g: &Game| g.doc.workspace().and_then(|ws| g.doc.find_named(ws, "Target"));
+            play_until(&mut game, "the view shows the part", |g| target(g).is_some());
+            game.request_stop(&mut ());
+            assert!(game.is_closing() && !game.close_finished());
+            let part = target(&game).unwrap();
+            let half = rbx_dom_weak::types::Variant::Float32(0.5);
+            game.doc.set_prop_live(part, rbx_dom_weak::ustr("Transparency"), half);
+            game.doc.selection = vec![part];
+            play_until(&mut game, "the server closes", |g| g.close_finished());
+            game.stop_play(&mut ());
+            assert!(!game.is_playing() && !game.has_play_worker());
+            let log: Vec<_> = game.log.iter().map(|l| &l.text).collect();
+            assert!(log.iter().any(|l| l.contains(closed)), "{side:?}: {log:?}");
+        }
+    }
+
+    /// The client's thread and the server's stand still for a while, so what
+    /// was sent meanwhile comes at once; Play goes on as before. (The server
+    /// tells of something every 0.1 s: longer than the client's clock may lag.)
+    #[test]
+    fn a_client_carries_on_after_updates_stalled() {
+        let mut game = parallel_solo_play(
+            "local beat = Instance.new('IntValue') beat.Name = 'Beat' beat.Parent = workspace
+            while task.wait(0.1) do beat.Value += 1 workspace:SetAttribute('Beat', beat.Value) end",
+        );
+        play_until(&mut game, "the character spawns", |g| g.log.iter().any(|l| l.text.starts_with("Character body")));
+        let beat = |g: &Game| {
+            let value = g.doc.find_named(g.doc.workspace()?, "Beat")?;
+            match g.doc.prop(value, "Value") {
+                Some(rbx_dom_weak::types::Variant::Int64(n)) => Some(n),
+                _ => None,
+            }
+        };
+        play_until(&mut game, "the client hears the server", |g| beat(g).is_some_and(|b| b > 15));
+        let identity = rustudio_engine::runtime::security::COMMAND;
+        assert_eq!(game.threaded_luau_client(0, "assert(workspace:GetAttribute('Beat') > 15)", identity), None);
+        for stall in [0.2, 2.0] {
+            let wait = format!("local t = os.clock() while os.clock() - t < {stall} do end");
+            for is_client in [true, false] {
+                let before = beat(&game).unwrap();
+                let err = if is_client {
+                    game.threaded_luau_client(0, &wait, identity)
+                } else {
+                    game.threaded_luau(Side::Server, &wait, identity)
+                };
+                assert_eq!(err, None);
+                play_until(&mut game, "the client goes on", |g| beat(g).is_some_and(|b| b > before + 5));
+            }
+        }
+        assert_eq!(game.play_failure, None);
+        let move_it = "local c = game.Players.LocalPlayer.Character \
+            _G.from = c.HumanoidRootPart.Position c.Humanoid:MoveTo(_G.from + Vector3.new(10, 0, 0))";
+        assert_eq!(game.threaded_luau_client(0, move_it, identity), None);
+        let moved = "assert((game.Players.LocalPlayer.Character.HumanoidRootPart.Position - _G.from).Magnitude > 4)";
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while game.threaded_luau_client(0, moved, identity).is_some() {
+            assert!(std::time::Instant::now() < deadline, "the character moves");
+            game.frame_no += 1;
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            game.drain_play_clients_for_render(None);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        game.stop_play(&mut ());
+    }
+
+    /// One tick of a turning body, as a physics engine written in Luau makes
+    /// it: its spin dies away and its CFrame turns by a quaternion.
+    const TURNING_BODY: &str = "
+        local Body = {}
+        function Body.new() return { cframe = CFrame.new(0, 3, 0), spin = 0, time = 0 } end
+        function Body.step(body, input)
+            for _ = 1, 4 do
+                body.spin += (input.turn * 6 - body.spin) * 0.42
+                local turn = Vector3.new(0, body.spin / 240, 0)
+                local at = body.cframe.Position + body.cframe.LookVector * input.walk / 240
+                local half = turn.Magnitude * 0.5
+                if half > 0 then
+                    local sin = math.sin(half)
+                    body.cframe = CFrame.new(at.X, at.Y, at.Z, sin * turn.X, sin * turn.Y, sin * turn.Z, 2 * math.cos(half) * half)
+                        * body.cframe.Rotation
+                else
+                    body.cframe = CFrame.new(at) * body.cframe.Rotation
+                end
+            end
+            body.time += 1 / 60
+        end
+        return Body";
+
+    /// A client that predicts its body in the render step and a server that
+    /// steps it in Heartbeat with the same input for the same tick agree on
+    /// every tick: from the join on, while the input changes, after either
+    /// side stood still for 0.2 s and 2 s, and after a respawn.
+    #[test]
+    fn a_client_that_predicts_in_its_render_step_agrees_with_the_server() {
+        let mut game = parallel_solo_play_with(
+            "local Body = require(game.ReplicatedStorage.Shared)
+            local commands = Instance.new('RemoteEvent') commands.Name = 'Commands' commands.Parent = game.ReplicatedStorage
+            local queue, body = {}, Body.new()
+            commands.OnServerEvent:Connect(function(_, command) table.insert(queue, command) end)
+            game:GetService('RunService').Heartbeat:Connect(function()
+                for _, command in queue do
+                    if command.respawn then
+                        body = Body.new()
+                        task.spawn(function() game.Players:GetPlayers()[1]:LoadCharacter() end)
+                    end
+                    Body.step(body, command)
+                    workspace:SetAttribute('Time', body.time)
+                    commands:FireAllClients(command.tick, body.time, { body.cframe:GetComponents() })
+                end
+                table.clear(queue)
+            end)",
+            "local Run = game:GetService('RunService')
+            local Body = require(game:GetService('ReplicatedStorage'):WaitForChild('Shared'))
+            local commands = game.ReplicatedStorage:WaitForChild('Commands')
+            local body, tick, start, predicted = Body.new(), 0, os.clock(), {}
+            _G.confirmed, _G.corrected, _G.bad = 0, 0, 0
+            Run:BindToRenderStep('Predict', Enum.RenderPriority.Camera.Value - 1, function()
+                while tick < (os.clock() - start) * 60 do
+                    tick += 1
+                    local command = { tick = tick, turn = if tick % 90 < 20 then (tick // 90) % 3 - 1 else 0, walk = tick // 50 % 2 * 16 }
+                    if _G.respawn then _G.respawn, command.respawn, body = nil, true, Body.new() end
+                    Body.step(body, command)
+                    if body.cframe ~= body.cframe then _G.bad += 1 end
+                    predicted[tick] = { body.time, body.cframe }
+                    commands:FireServer(command)
+                end
+            end)
+            commands.OnClientEvent:Connect(function(at, time, parts)
+                local mine = predicted[at]
+                local is_same = mine[1] == time
+                for i, value in { mine[2]:GetComponents() } do is_same = is_same and math.abs(value - parts[i]) < 1e-5 end
+                if not is_same then
+                    _G.corrected += 1
+                    _G.last = `tick {at}: {time} {CFrame.new(table.unpack(parts))} ~= {mine[1]} {mine[2]}`
+                end
+                _G.confirmed, predicted[at] = at, nil
+            end)",
+            TURNING_BODY,
+        );
+        let identity = rustudio_engine::runtime::security::COMMAND;
+        let until = |game: &mut Game, holds: &str| {
+            let ctx = egui::Context::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while let Some(err) = game.threaded_luau_client(0, holds, identity) {
+                assert!(std::time::Instant::now() < deadline, "{holds}: {err}");
+                game.frame_no += 1;
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+                game.drain_play_clients_for_render(None);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let agree = |game: &mut Game, ticks: u32| {
+            let from = format!("_G.goal = _G.confirmed + {ticks}");
+            assert_eq!(game.threaded_luau_client(0, &from, identity), None);
+            until(game, "assert(_G.confirmed >= _G.goal)");
+            let check = "assert(_G.corrected == 0 and _G.bad == 0, `{_G.corrected} corrected, {_G.bad} not a number, {_G.last}`)";
+            assert_eq!(game.threaded_luau_client(0, check, identity), None);
+        };
+        play_until(&mut game, "the client joins", |g| g.parallel_client_joined());
+        until(&mut game, "assert(_G.confirmed)");
+        agree(&mut game, 200);
+        for stall in [0.2, 2.0] {
+            let wait = format!("local t = os.clock() while os.clock() - t < {stall} do end");
+            assert_eq!(game.threaded_luau_client(0, &wait, identity), None);
+            agree(&mut game, 120);
+            assert_eq!(game.threaded_luau(Side::Server, &wait, identity), None);
+            agree(&mut game, 120);
+        }
+        assert_eq!(game.threaded_luau_client(0, "_G.respawn = true", identity), None);
+        agree(&mut game, 120);
+        game.stop_play(&mut ());
+    }
+
+    /// ReplicatedFirst's scripts start before the place counts as loaded, the
+    /// others after it, whether or not CoreScripts start first.
+    #[test]
+    fn a_solo_client_loads_after_replicated_first() {
+        let mut game = parallel_solo_play_with(
+            "",
+            "local before = game:IsLoaded()
+            game.Loaded:Wait()
+            print(`loaded: {before} then {game:IsLoaded()}`)",
+            "",
+        );
+        play_until(&mut game, "the script goes on", |g| g.log.iter().any(|l| l.text.contains("loaded: false then true")));
+        game.stop_play(&mut ());
+    }
+
+    /// What the editor deletes stays usable for a script that holds it.
+    #[test]
+    fn a_script_keeps_what_the_editor_deletes() {
+        let mut game = parallel_solo_play(
+            "local part = Instance.new('Part') part.Name = 'Target' part.Anchored = true part.Parent = workspace
+            part.AncestryChanged:Wait()
+            print(`{part.Name} went to {part.Parent}`)",
+        );
+        game.show_play_target(Side::Server, 0, &mut ());
+        let target = |g: &Game| g.doc.workspace().and_then(|ws| g.doc.find_named(ws, "Target"));
+        play_until(&mut game, "the view shows the part", |g| target(g).is_some());
+        let part = target(&game).unwrap();
+        game.doc.mark_tree(part);
+        game.doc.dom.destroy(part);
+        play_until(&mut game, "the script goes on", |g| g.log.iter().any(|l| l.text.contains("Target went to nil")));
+        assert!(target(&game).is_none());
+        game.stop_play(&mut ());
+    }
+
+    /// A client that crashes: alone it ends Play, and the server's callbacks
+    /// run; with others it only leaves. It is said either way.
+    #[test]
+    fn a_crashed_client_is_not_left_standing() {
+        let crash = |game: &Game, idx: usize| {
+            game.play_thread.as_ref().unwrap().local_clients[idx].send(local_clients::ClientCmd::Panic);
+        };
+        let mut game = parallel_solo_play("game:BindToClose(function() task.wait(0.2) print('server saved') end)");
+        play_until(&mut game, "the client joins", |g| g.parallel_client_joined());
+        crash(&game, 0);
+        play_until(&mut game, "Play ends", |g| !g.is_playing());
+        let what = game.play_failure.take().expect("told");
+        assert!(what.contains("The client crashed (a test's panic") && what.ends_with("Play stopped"), "{what}");
+        assert!(game.log.iter().any(|l| l.level == rustudio_core::log::Level::Error && l.text == what));
+        assert!(game.log.iter().any(|l| l.text.contains("server saved")));
+
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.keep_game_settings = false;
+        game.start_play_multi_threaded(2, &mut (), false, None);
+        play_until(&mut game, "a client joins", |g| g.parallel_client_joined());
+        crash(&game, 1);
+        play_until(&mut game, "it leaves", |g| g.play_failure.is_some());
+        let what = game.play_failure.clone().unwrap();
+        assert!(what.starts_with("Player2's client crashed") && what.ends_with("it left Play"), "{what}");
+        assert!(game.is_playing());
+        assert_eq!(game.play_thread.as_ref().unwrap().local_clients.len(), 1);
+        game.stop_play(&mut ());
+    }
+
+    /// The server's thread is gone: Play stops and it is said.
+    #[test]
+    fn a_crashed_server_stops_play() {
+        let mut game = parallel_solo_play("");
+        play_until(&mut game, "the client joins", |g| g.parallel_client_joined());
+        let _ = game.play_thread.as_ref().unwrap().worker.post(|_, _| panic!("a test's panic"));
+        play_until(&mut game, "Play stops", |g| !g.is_playing());
+        assert_eq!(game.play_failure.as_deref(), Some(SERVER_CRASHED));
+    }
+
+    /// A server script's Kick reaches the client on its own thread: its
+    /// message shows, and Play goes on until the player leaves.
+    #[test]
+    fn a_server_kick_shows_on_the_client_until_it_leaves() {
+        let mut game = parallel_solo_play(
+            "game.Players.PlayerAdded:Connect(function(p) task.wait(0.2) p:Kick('Come back later') end)
+            game:BindToClose(function() print('server saved') end)",
+        );
+        let message = |g: &Game| g.play.as_ref().and_then(|s| s.game.kicked.clone());
+        play_until(&mut game, "the kick shows", |g| message(g).is_some());
+        assert_eq!(message(&game).as_deref(), Some("Come back later"));
+        let shown = game.frame_no;
+        play_until(&mut game, "the message stays", |g| g.frame_no > shown + 30);
+        assert!(message(&game).is_some());
+        game.play.as_mut().unwrap().game.leave_request = true;
+        play_until(&mut game, "Leave ends Play", |g| !g.is_playing());
+        assert!(game.log.iter().any(|l| l.text.contains("server saved")));
     }
 
     #[test]

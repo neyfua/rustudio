@@ -33,6 +33,11 @@ blake3 = "1"
 # account, so this adds no crate to the build.
 rustudio-account = { path = "../rustudio-account" }
 
+# ReShade effects (src/reshade): desktop only, so not in the browser's or the
+# phones' build.
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))'.dependencies]
+rustudio-reshade-fx = { path = "../rustudio-reshade-fx" }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen-futures = "0.4"
 

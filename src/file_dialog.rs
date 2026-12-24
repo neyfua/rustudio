@@ -41,6 +41,9 @@ pub enum Purpose {
     TerrainImage { height: bool },
     /// File Sync: the project to attach.
     FileSyncProject,
+    /// ReShade Effects: a folder or a preset.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    ReShade(crate::reshade_panel::PickedFor),
     /// Asset Manager > Import: one or more local files to import/upload.
     AssetManagerImport,
     /// Start Page > Open a Template > Edit: a place file to add as a template.

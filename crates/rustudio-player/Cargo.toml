@@ -41,6 +41,9 @@ libc = "0.2"
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
 gilrs = "0.11"
+# Effect folders (src/reshade.rs).
+notify = "8"
+log = "0.4"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 chrono = { version = "0.4.35", default-features = false, features = ["clock", "wasmbind"] }

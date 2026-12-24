@@ -924,11 +924,30 @@ impl Game {
         Some(raw_delta.unwrap_or(pointer_delta))
     }
 
-    /// Mouse over the game view while playing: motion and wheel go to the
-    /// game (InputChanged / PointerAction); the cursor is grabbed while the
-    /// game's UserInputService.MouseBehavior isn't Default (LockCurrentPosition
-    /// during a right-drag orbit, LockCenter for shift-lock and first person),
-    /// as Roblox does, and comes back where it was.
+    /// Whether the left button over a client's view (Client window `client`,
+    /// or the single view) is a Studio tool's: one is selected, and nothing of
+    /// Roblox's own that takes the mouse (the in-game menu, InspectMenu, the
+    /// emote wheel, a kick notice) is up over the game. The keyboard, the
+    /// wheel and the right button stay the game's.
+    pub fn studio_tool_active(&self, client: Option<usize>) -> bool {
+        if !self.studio_tool {
+            return false;
+        }
+        let Some(s) = self.play.as_ref() else { return false };
+        let kicked = match client {
+            Some(idx) => s.client_windows.get(idx).is_none_or(|w| w.kicked.is_some()),
+            None => s.game.kicked.is_some(),
+        };
+        if kicked || !self.show_core_gui {
+            return !kicked;
+        }
+        if s.game.menu_open || crate::emote_wheel::is_open() {
+            return false;
+        }
+        let share = rustudio_engine::gui::share();
+        !share.core_menu_open && share.inspect.is_none()
+    }
+
     /// True while either the legacy fallback menu or Roblox CoreScripts' menu
     /// (`GuiService:SetMenuIsOpen` / inspect menu / kick ErrorPrompt) is open.
     pub fn any_menu_open(&self) -> bool {
@@ -938,6 +957,11 @@ impl Game {
                     || rustudio_engine::gui::share().core_menu_open))
     }
 
+    /// Mouse over the game view while playing: motion and wheel go to the
+    /// game (InputChanged / PointerAction); the cursor is grabbed while the
+    /// game's UserInputService.MouseBehavior isn't Default (LockCurrentPosition
+    /// during a right-drag orbit, LockCenter for shift-lock and first person),
+    /// as Roblox does, and comes back where it was.
     pub fn update_game_mouse(
         &mut self,
         ctx: &egui::Context,
@@ -980,6 +1004,10 @@ impl Game {
         // MouseBehavior and of a shown Modal button].
         let (rmb_pressed, rmb_down) =
             ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Secondary), i.pointer.secondary_down()));
+        // A Studio tool needs the pointer: LockCenter (first person, shift
+        // lock) holds it only while the right button turns the camera.
+        let studio = !menu && self.studio_tool_active(None);
+        let (behavior, icon) = if studio { (if rmb_down { behavior } else { 0 }, true) } else { (behavior, icon) };
         let scriptable = self.play.as_ref().is_some_and(|s| s.camera_scriptable);
         if !rmb_down || menu {
             self.right_pan = false;
@@ -1143,7 +1171,7 @@ impl Game {
                     || i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseMoved(_)))
             }));
         let hover_pos = resp.hover_pos();
-        let wheel_sunk = menu || hover_pos.is_some_and(|p| self.gui.sinks_wheel_at(p));
+        let wheel_sunk = menu || (!studio && hover_pos.is_some_and(|p| self.gui.sinks_wheel_at(p)));
         let move_sunk = menu || self.gui.pointer_over_sink();
         let already_captured_mouse = self.pre_captured_mouse_frame == self.frame_no;
         if let Some(s) = self.play.as_mut().filter(|_| allow_mouse) {
@@ -1187,6 +1215,11 @@ impl Game {
             if !os_focused {
                 return;
             }
+            let studio = self
+                .play
+                .as_ref()
+                .and_then(|s| s.focused_client)
+                .is_some_and(|idx| self.studio_tool_active(Some(idx)));
             let egui_wants_kb = ctx.egui_wants_keyboard_input();
             let Some(s) = self.play.as_mut() else { return };
             let Some(idx) = s.focused_client else { return };
@@ -1304,7 +1337,7 @@ impl Game {
                                 .collect()
                         });
                         if !wheel_steps.is_empty() {
-                            let wheel_sunk = latest_pos.is_some_and(|p| win.gui.sinks_wheel_at(p));
+                            let wheel_sunk = !studio && latest_pos.is_some_and(|p| win.gui.sinks_wheel_at(p));
                             win.pending_wheel.extend_from_slice(&wheel_steps);
                             win.pending_wheel_processed |= wheel_sunk;
                             win.pre_captured_wheel_frame = frame_no;
@@ -1341,6 +1374,10 @@ impl Game {
                             win.gui.sinks_pointer_at(pos)
                         };
                         let was_held = win.world_mouse.is_held(b);
+                        // (the tool's press; a press the game has still ends)
+                        if studio && b == 1 && (pressed || !was_held) {
+                            continue;
+                        }
                         let in_view = grabbed || (has_rect && rect.contains(pos) && point_uncovered(pos));
                         if in_view || (!pressed && was_held) {
                             win.pending_uis_mouse.push((b, pressed, over_gui || !in_view));
@@ -4402,6 +4439,7 @@ impl Game {
             let (topbar_chat, topbar_inset) = self.play_topbar();
             let hide_touch_cursor =
                 direct_touch || (self.touch_mode() && !vm_active && self.input_flip != crate::game::InputFlip::Mouse);
+            let studio = self.play_game_input() && self.studio_tool_active(None);
             let Game { doc, cam, assets, play, gui, game_grab, fixed_dt, show_core_gui, .. } = self;
             let show_core_gui = *show_core_gui;
             gui.hide_core_gui = !show_core_gui;
@@ -4469,7 +4507,7 @@ impl Game {
                 } else {
                     (
                         play.as_ref()
-                            .filter(|s| s.mouse_icon && game_grab.is_none() && !menu)
+                            .filter(|s| s.mouse_icon && game_grab.is_none() && !menu && !studio)
                             .and_then(|s| s.cursor_image.clone()),
                         ctx.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p)),
                     )
@@ -4483,6 +4521,7 @@ impl Game {
                 }
             }
         }
+        let studio = self.play_game_input() && self.studio_tool_active(None);
         let touch_mode = self.touch_mode();
         let mut real_touches: Vec<(egui::TouchId, egui::TouchPhase, Pos2)> = if touch_mode {
             coalesce_touch_moves(ctx.input(|i| {
@@ -4518,6 +4557,7 @@ impl Game {
         // GUI buttons.
         let use_multi_touch = touch_mode
             && !menu_open
+            && !studio
             && ((self.native_touch_mode() && !vm_active)
                 || !real_touches.is_empty()
                 || self.multi_touch.has_active());
@@ -4538,7 +4578,14 @@ impl Game {
                     && touch_targets_game_viewport(rect, vp_layer, modal_open, ctx.layer_id_at(pos), pos)
             };
             let hotbar_rects = self.native_hotbar_rects(rect);
-            let took = if use_multi_touch {
+            let took = if studio {
+                // The tool has the pointer: nothing under it is hovered or pressed.
+                self.gui.cancel_active_touches();
+                self.gui.clear_hover();
+                self.multi_touch.clear();
+                self.hotbar_touch_slot.clear();
+                false
+            } else if use_multi_touch {
                 if !vm_active {
                     self.gui.clear_pointer_hover();
                 }
@@ -4669,7 +4716,7 @@ impl Game {
                     .is_some_and(|p| hotbar_rects.iter().any(|r| r.contains(p)));
                 self.gui.input(&ctx, &resp, gui_rect) || over_hotbar
             };
-            if self.gui.wheel_sunk() {
+            if !studio && self.gui.wheel_sunk() {
                 if let Some(s) = self.play.as_mut() {
                     s.wheel_processed = true;
                 }
@@ -4738,7 +4785,7 @@ impl Game {
         }
     }
 
-    pub fn finish_view_gui(&mut self, ctx: &egui::Context, _rect: Rect, dt: f32) {
+    pub fn finish_view_gui(&mut self, ctx: &egui::Context, rect: Rect, dt: f32) {
         let has_pending = self.renderer.as_ref().is_some_and(|r| r.has_pending_frame());
         let step_dt = self.fixed_dt.unwrap_or(dt);
         // SurfaceGuis / BillboardGuis behind the world stay behind it (round 23).
@@ -4749,6 +4796,7 @@ impl Game {
                 ctx.request_repaint();
             }
             let mut hl = self.highlight_draws();
+            let place_highlights = hl.len();
             if !self.extra_highlights.is_empty() {
                 let room = rustudio_render::highlight::MAX.saturating_sub(hl.len());
                 hl.extend(self.extra_highlights.iter().take(room).cloned());
@@ -4771,7 +4819,12 @@ impl Game {
                     );
                     // Post chain, always-on-top adornments, and highlights combined
                     // into a single post encoder and render-thread submission.
-                    r.finish_frame_with_overlays(rs, &self.frame_adorn, &hl);
+                    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+                    crate::reshade::Effects::point(ctx, rect, r);
+                    r.finish_frame_with_overlays(rs, &self.frame_adorn, &hl, place_highlights);
+                    if r.effects_need_repaint() {
+                        ctx.request_repaint();
+                    }
                 }
             }
         }
@@ -6814,7 +6867,8 @@ impl Game {
 
     /// Renders one Client window with explicit `window_focused` and `in_app`
     /// flags. In `in_app` mode, focus is tracked per `egui::Window` inside the
-    /// main app and root viewport presents are never skipped.
+    /// main app and root viewport presents are never skipped. Returns what the
+    /// editor's tools over the view need, or None when nothing was drawn.
     pub fn render_client_window_opts(
         &mut self,
         ui: &mut egui::Ui,
@@ -6823,13 +6877,13 @@ impl Game {
         dt: f32,
         window_focused: bool,
         in_app: bool,
-    ) {
+    ) -> Option<ClientView> {
         use egui::viewport::CursorGrab;
         use egui::ViewportCommand as V;
 
         let rect = ui.available_rect_before_wrap();
         if rect.width() < 2.0 || rect.height() < 2.0 {
-            return;
+            return None;
         }
         // Drain parallel LocalClientWorker frames right before rendering this
         // 3D client viewport so frame N's step (dispatched at the start of
@@ -6850,6 +6904,7 @@ impl Game {
             && self.show_core_gui
             && self.play.as_ref().is_some_and(|s| s.game.menu_open);
         let core_menu = self.show_core_gui && rustudio_engine::gui::share().core_menu_open;
+        let studio = self.studio_tool_active(Some(idx));
         let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some()
             || egui::Popup::is_any_open(&ctx)
             || ctx.data(|d| d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false));
@@ -6872,9 +6927,9 @@ impl Game {
             main_hidden_snap,
         ) = {
             let frame_no = self.frame_no;
-            let Some(s) = self.play.as_mut() else { return };
+            let s = self.play.as_mut()?;
             let now = s.time;
-            let Some(win) = s.client_windows.get_mut(idx) else { return };
+            let win = s.client_windows.get_mut(idx)?;
             win.viewport_rect = rect;
             win.viewport_layer = Some(ui.layer_id());
             win.viewport_widget_id = Some(resp.id);
@@ -6978,6 +7033,14 @@ impl Game {
                 icon = true;
             } else if !allow_mouse {
                 behavior = 0;
+            } else if studio {
+                // A Studio tool needs the pointer: LockCenter (first person,
+                // shift lock) holds it only while the right button turns the
+                // camera.
+                icon = true;
+                if !ctx.input(|i| i.pointer.secondary_down()) {
+                    behavior = 0;
+                }
             }
             let inside = ctx.input(|i| i.pointer.latest_pos().is_some_and(|p| rect.contains(p)));
             if !focused {
@@ -7095,7 +7158,7 @@ impl Game {
                 };
                 let moved = resp.hovered() && pointer_delta != Vec2::ZERO;
                 let hover_pos = resp.hover_pos();
-                let wheel_sunk = hover_pos.is_some_and(|p| win.gui.sinks_wheel_at(p));
+                let wheel_sunk = !studio && hover_pos.is_some_and(|p| win.gui.sinks_wheel_at(p));
                 let move_sunk = win.gui.pointer_over_sink();
                 let scale = rustudio_core::rustudio_settings::play_mouse_sensitivity();
                 if !already_captured_mouse {
@@ -7208,7 +7271,7 @@ impl Game {
             self.cam = saved_cam;
             #[cfg(not(target_arch = "wasm32"))]
             egui_wgpu::prewarm::skip_viewport_present(ctx.viewport_id());
-            return;
+            return None;
         }
         if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
             if win.last_paint_size != px_size || (win.last_paint_ppp - ppp).abs() >= 1e-4 {
@@ -7516,6 +7579,7 @@ impl Game {
         let use_multi_touch = touch_mode
             && focused
             && !menu_shown
+            && !studio
             && ((native_touch && !vm_active)
                 || !real_touches.is_empty()
                 || self.multi_touch.has_active());
@@ -7648,7 +7712,7 @@ impl Game {
                         )
                     } else {
                         (
-                            (win.mouse_icon && win.game_grab.is_none())
+                            (win.mouse_icon && win.game_grab.is_none() && !studio)
                                 .then(|| win.cursor_image.clone())
                                 .flatten(),
                             ctx.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p)),
@@ -7672,7 +7736,13 @@ impl Game {
                         0
                     };
                     let hotbar_rects = rustudio_engine::gui::Gui::hotbar_rects(gui_rect, native_hotbar_count);
-                    if use_multi_touch {
+                    if studio {
+                        // The tool has the pointer: nothing under it is hovered or pressed.
+                        win.gui.cancel_active_touches();
+                        win.gui.clear_hover();
+                        multi_touch.clear();
+                        hotbar_touch_slot.clear();
+                    } else if use_multi_touch {
                         if !vm_active {
                             win.gui.clear_pointer_hover();
                         }
@@ -7796,7 +7866,7 @@ impl Game {
                             .is_some_and(|p| hotbar_rects.iter().any(|r| r.contains(p)));
                         took = win.gui.input(&ctx, &resp, gui_rect) || over_hotbar;
                     }
-                    if win.gui.wheel_sunk() {
+                    if !studio && win.gui.wheel_sunk() {
                         win.pending_wheel_processed = true;
                     }
                     if !win.gui.keyboard(&ctx, &win.doc) {
@@ -7875,7 +7945,12 @@ impl Game {
                         *forcefield_clock,
                     );
                 }
-                r.finish_frame_with_overlays(rs, adorn_list, &hl);
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+                crate::reshade::Effects::point(&ctx, rect, r);
+                r.finish_frame_with_overlays(rs, adorn_list, &hl, hl.len());
+                if r.effects_need_repaint() {
+                    ctx.request_repaint();
+                }
                 if extra_active {
                     r.end_extra_viewport(slot);
                 }
@@ -7986,6 +8061,9 @@ impl Game {
                         for (n, &r) in rects.iter().enumerate() {
                             let interact =
                                 ui.interact(r, ui.id().with(("client_slot", idx, n)), egui::Sense::click_and_drag());
+                            if studio {
+                                continue;
+                            }
                             if interact.drag_started() {
                                 *hotbar_mouse_drag = Some(n);
                             }
@@ -8042,7 +8120,10 @@ impl Game {
                 .play
                 .as_ref()
                 .and_then(|s| s.client_windows.get(idx))
-                .is_some_and(|w| w.gui.pointer_over_sink());
+                .is_some_and(|w| {
+                    w.gui.pointer_over_sink()
+                        || (studio && resp.hover_pos().is_some_and(|p| w.gui.sinks_pointer_at(p)))
+                });
         if focused && touch_mode {
             let screen = Rect::from_min_size(Pos2::new(0.0, -mech::GUI_TOP_INSET), rect.size());
             let centre = screen.center();
@@ -8179,11 +8260,12 @@ impl Game {
                     .map(|p| egui::pos2(p.x - gui_rect.left(), p.y - gui_rect.top() - mech::GUI_TOP_INSET));
                 let (pressed, released) =
                     ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released()));
+                let touches = !menu && !studio;
                 let mut samples = Vec::new();
-                if pressed && released && !down && !menu {
+                if pressed && released && !down && touches {
                     samples.push(crate::touch::PointerSample { t, pos, down: true, alt, shift, centre, screen });
                 }
-                samples.push(crate::touch::PointerSample { t, pos, down: down && !menu, alt, shift, centre, screen });
+                samples.push(crate::touch::PointerSample { t, pos, down: down && touches, alt, shift, centre, screen });
                 let pointer_id = self.touch.pointer_id(alt);
                 let stepped: Vec<_> = samples.into_iter().flat_map(|s| self.touch.step(s)).collect();
                 for e in stepped {
@@ -8221,7 +8303,7 @@ impl Game {
                 if !suppress_raw_mouse && !already_captured_buttons {
                     if let Some(p) = pointer.filter(|_| !over_gui) {
                         for (btn, id) in [(PointerButton::Primary, 1u8), (PointerButton::Secondary, 2u8)] {
-                            if resp.clicked_by(btn) {
+                            if resp.clicked_by(btn) && !(studio && id == 1) {
                                 win.pending_input.ray_clicks.push((p, id));
                             }
                         }
@@ -8235,6 +8317,9 @@ impl Game {
                                     _ => continue,
                                 };
                                 let was_held = win.world_mouse.is_held(b);
+                                if studio && b == 1 && (*pressed || !was_held) {
+                                    continue;
+                                }
                                 let grabbed_here = win.game_grab.is_some();
                                 let in_view = grabbed_here || (rect.contains(*pos) && resp.hovered());
                                 if resp.hovered() || grabbed_here || (!*pressed && was_held) {
@@ -8298,7 +8383,7 @@ impl Game {
                         }
                     }
                 }
-                if win.clickable && !over_gui && !lock_center_held {
+                if win.clickable && !over_gui && !lock_center_held && !studio {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
             } else {
@@ -8339,7 +8424,30 @@ impl Game {
 
         // Restore Main (Server) window camera.
         self.cam = saved_cam;
+        Some(ClientView { resp, drawn: render_3d })
     }
+
+    /// Puts Client window `idx`'s document, scene, camera and GUI in place of
+    /// the main view's, so the editor's tools work on that client alone; the
+    /// same call puts them back. False when there is no such window.
+    pub fn swap_client_window_view(&mut self, idx: usize) -> bool {
+        if !self.swap_client_window_scene(idx) {
+            return false;
+        }
+        if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
+            std::mem::swap(&mut self.cam, &mut win.cam);
+            std::mem::swap(&mut self.gui, &mut win.gui);
+        }
+        true
+    }
+}
+
+/// One Client window as `render_client_window_opts` drew it.
+pub struct ClientView {
+    pub resp: egui::Response,
+    /// The 3D picture is this frame's (a background window may show the one
+    /// it kept).
+    pub drawn: bool,
 }
 
 /// Packs SurfaceAppearance NormalMap (RG), RoughnessMap (B), and MetalnessMap (A)

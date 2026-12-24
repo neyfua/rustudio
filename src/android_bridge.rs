@@ -5,7 +5,6 @@
 //! for custom `MobileLayoutConfig`s, and automatic mobile-browser detection.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -20,7 +19,21 @@ static HAPTICS_ENABLED: AtomicBool = AtomicBool::new(true);
 static ORIENTATION_MODE: AtomicU8 = AtomicU8::new(0);
 static NATIVE_KEYBOARD_ACCESSORY_HIDDEN: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_AUTOCORRECT_ENABLED: AtomicBool = AtomicBool::new(false);
-static LAST_CLIPBOARD: Mutex<String> = Mutex::new(String::new());
+
+/// The text last copied. Tests run side by side in one process, so each has
+/// a clipboard of its own.
+fn last_clipboard<R>(f: impl FnOnce(&mut String) -> R) -> R {
+    #[cfg(not(test))]
+    {
+        static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+        f(&mut LAST.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+    #[cfg(test)]
+    {
+        thread_local!(static LAST: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+        LAST.with_borrow_mut(f)
+    }
+}
 
 /// Frame-scoped egui temp key indicating that the currently focused text input
 /// wants OS soft-keyboard autocorrect and predictive suggestions (used by
@@ -1114,9 +1127,7 @@ pub fn haptic(kind: HapticKind) {
 }
 
 pub fn clipboard_set(text: &str) {
-    if let Ok(mut g) = LAST_CLIPBOARD.lock() {
-        *g = text.to_string();
-    }
+    last_clipboard(|last| *last = text.to_string());
     #[cfg(target_os = "ios")]
     rustudio_core::ios_ffi::clipboard_set(text);
     #[cfg(target_os = "android")]
@@ -1148,7 +1159,7 @@ pub fn has_clipboard_text() -> bool {
     #[cfg(target_os = "android")]
     {
         return rustudio_core::android_ffi::has_clipboard_text()
-            || LAST_CLIPBOARD.lock().ok().is_some_and(|s| !s.is_empty());
+            || last_clipboard(|last| !last.is_empty());
     }
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     {
@@ -1159,16 +1170,12 @@ pub fn has_clipboard_text() -> bool {
 pub fn clipboard_get() -> Option<String> {
     #[cfg(target_os = "ios")]
     if let Some(s) = rustudio_core::ios_ffi::clipboard_get() {
-        if let Ok(mut g) = LAST_CLIPBOARD.lock() {
-            *g = s.clone();
-        }
+        last_clipboard(|last| last.clone_from(&s));
         return Some(s);
     }
     #[cfg(target_os = "android")]
     if let Some(s) = rustudio_core::android_ffi::clipboard_get() {
-        if let Ok(mut g) = LAST_CLIPBOARD.lock() {
-            *g = s.clone();
-        }
+        last_clipboard(|last| last.clone_from(&s));
         return Some(s);
     }
     #[cfg(target_arch = "wasm32")]
@@ -1187,7 +1194,7 @@ pub fn clipboard_get() -> Option<String> {
             }
         }
     }
-    LAST_CLIPBOARD.lock().ok().filter(|s| !s.is_empty()).map(|s| s.clone())
+    last_clipboard(|last| (!last.is_empty()).then(|| last.clone()))
 }
 
 pub fn share_text(title: &str, text: &str) -> bool {

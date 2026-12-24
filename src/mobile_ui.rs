@@ -8433,19 +8433,23 @@ impl Editor {
 
         if let Some((mat_name, n)) = pending_material {
             android_bridge::haptic(HapticKind::Click);
-            let edits = self
-                .selected_parts()
-                .into_iter()
-                .map(|r| (r, rbx_dom_weak::ustr("Material"), rbx_types::Variant::Enum(rbx_types::Enum::from_u32(n))))
-                .collect();
-            self.game.doc.set_props("Set Material", edits, None);
+            self.in_front_view(|ed| {
+                let edits = ed
+                    .selected_parts()
+                    .into_iter()
+                    .map(|r| (r, rbx_dom_weak::ustr("Material"), rbx_types::Variant::Enum(rbx_types::Enum::from_u32(n))))
+                    .collect();
+                ed.game.doc.set_props("Set Material", edits, None);
+            });
             self.show_mobile_toast("texture", format!("Material: {mat_name}"), ActionToastTone::Neutral);
         }
         if let Some(act) = pending_insert {
             android_bridge::haptic(HapticKind::Click);
             if act == "insert_spawn" {
-                let parent = self.game.doc.workspace().unwrap_or_else(|| self.game.doc.dom.root_ref());
-                self.insert_class("SpawnLocation", parent);
+                self.in_front_view(|ed| {
+                    let parent = ed.game.doc.workspace().unwrap_or_else(|| ed.game.doc.dom.root_ref());
+                    ed.insert_class("SpawnLocation", parent);
+                });
                 self.show_mobile_toast("cube", "Inserted Spawn", ActionToastTone::Neutral);
             } else {
                 self.ui_action(ctx, act);

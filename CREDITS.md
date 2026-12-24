@@ -81,6 +81,15 @@ with a notice at the top of each file:
 | `crates/rustudio-engine/src/runtime_json.rs` (JSONEncode number writer, JSONDecode parser and typed objects) | `src/services/json.rs` |
 | `crates/rustudio-physics/src/query_shapes.rs` (wedge/corner-wedge hull and truss ray tests) | `src/world/convex.rs`, `src/world/query.rs` |
 
+## ReShade FX language
+
+`crates/rustudio-reshade-fx` compiles ReShade FX effects (`.fx`) to WGSL. Its
+language front end is derived from [ReShade](https://github.com/crosire/reshade),
+© 2014 Patrick Mours, BSD-3-Clause, rewritten in Rust: the licence is
+`crates/rustudio-reshade-fx/LICENSE-RESHADE` and each derived file has a
+notice at its top. rustudio does not contain, build or load ReShade, comes
+with no effect files, and is not affiliated with or endorsed by ReShade.
+
 ## Bundled third-party art
 
 | What | Licence | Used for |

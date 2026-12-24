@@ -1430,9 +1430,7 @@ impl Editor {
     }
 
     fn ribbon_tools(&mut self, ui: &mut egui::Ui, act: &mut Option<String>) {
-        let roblox_draggers = self
-            .builtin_tools
-            .use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers);
+        let roblox_draggers = self.roblox_draggers();
         for (icon, label, a, tool) in [
             ("pointer", "Select", "tool_select", Tool::Select),
             ("arrows-move", "Move", "tool_move", Tool::Move),

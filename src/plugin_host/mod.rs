@@ -1434,6 +1434,17 @@ fn load_play_plugins(rt: &Runtime, specs: impl IntoIterator<Item = vm::LoadSpec>
     }
 }
 
+/// Deactivates whichever plugin is active in `rt`'s DataModel, as picking a
+/// ribbon tool does.
+pub(crate) fn deactivate_active(rt: &Runtime) {
+    let root = vm::vm(&rt.lua).and_then(|v| v.active.and_then(|id| v.by_id(id).map(|p| p.root)));
+    if let Some(root) = root {
+        if api::deactivate(&rt.lua, root).is_ok() {
+            rt.dispatch();
+        }
+    }
+}
+
 fn unload_play_plugins(rt: &Runtime) {
         let ids: Vec<PluginId> = rt
             .lua
@@ -1896,7 +1907,7 @@ fn fire_trigger(rt: &Runtime, t: &Trigger, log: &mut Vec<(Level, String)>) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 mod ui_tests;
 #[cfg(test)]

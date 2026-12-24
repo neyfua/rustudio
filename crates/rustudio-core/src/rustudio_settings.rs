@@ -779,6 +779,11 @@ fn sync_cached_ui_flags(vals: &serde_json::Map<String, Value>) {
     }
 }
 
+/// A file next to the settings file, for a run that has one.
+pub fn beside(name: &str) -> Option<PathBuf> {
+    Some(STORE.read().unwrap().file.as_ref()?.with_file_name(name))
+}
+
 fn saved(key: &str) -> Option<Value> {
     STORE.read().unwrap().vals.as_ref()?.get(key).cloned()
 }

@@ -175,6 +175,10 @@ pub fn cf_inv(a: &Xform) -> Xform {
 
 /// Roblox single-precision CFrame / rotation arithmetic, matching Roblox's
 /// float32 operation order (adapted from roblox-engine-emulator).
+///
+/// Subnormal results are the calling thread's float mode's: a script that
+/// flushes them does so here too, and in a client's render step, which keeps
+/// them, a turn too small to square in the other mode is still a turn.
 pub mod cf32 {
     use super::{Mat3, Vec3, Xform};
 
@@ -200,21 +204,16 @@ pub mod cf32 {
     }
 
     #[inline]
-    fn ftz(x: f32) -> f32 {
-        if x.abs() < f32::MIN_POSITIVE { 0.0_f32.copysign(x) } else { x }
-    }
-
-    #[inline]
     pub fn dot3(a: V3, b: V3) -> f32 {
-        ftz(ftz(ftz(a[0] * b[0]) + ftz(a[1] * b[1])) + ftz(a[2] * b[2]))
+        (a[0] * b[0] + a[1] * b[1]) + a[2] * b[2]
     }
 
     #[inline]
     pub fn cross3(a: V3, b: V3) -> V3 {
         [
-            ftz(ftz(a[1] * b[2]) - ftz(a[2] * b[1])),
-            ftz(ftz(a[2] * b[0]) - ftz(a[0] * b[2])),
-            ftz(ftz(a[0] * b[1]) - ftz(a[1] * b[0])),
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
         ]
     }
 
@@ -519,12 +518,11 @@ pub mod cf32 {
 
     #[inline]
     fn quat_dot(a: Quat, b: Quat) -> f32 {
-        ftz(ftz(ftz(a[0] * b[0]) + ftz(a[1] * b[1])) + ftz(ftz(a[2] * b[2]) + ftz(a[3] * b[3])))
+        (a[0] * b[0] + a[1] * b[1]) + (a[2] * b[2] + a[3] * b[3])
     }
 
     pub fn rot_from_quat(q: Quat) -> Rot {
-        let d = quat_dot(q, q);
-        let k = if d < f32::MIN_POSITIVE { f32::INFINITY } else { 1.0 / d.sqrt() };
+        let k = 1.0 / quat_dot(q, q).sqrt();
         let [x, y, z, w] = q.map(|c| c * k);
         let (x2, y2, z2) = (x + x, y + y, z + z);
         let (xx, xy, xz) = (x * x2, x * y2, x * z2);
@@ -538,8 +536,8 @@ pub mod cf32 {
     }
 
     pub fn rotation_between(a: V3, b: V3) -> Rot {
-        let length = ftz(dot3(a, a) * dot3(b, b)).sqrt();
-        let w = ftz(length + dot3(a, b));
+        let length = (dot3(a, a) * dot3(b, b)).sqrt();
+        let w = length + dot3(a, b);
         let q = if w < 1e-5 * length {
             let axis = if a[0].abs() <= a[1].abs() { [0.0, -a[2], a[1]] } else { [-a[2], 0.0, a[0]] };
             [axis[0], axis[1], axis[2], 0.0]
@@ -547,8 +545,7 @@ pub mod cf32 {
             let c = cross3(a, b);
             [c[0], c[1], c[2], w]
         };
-        let qd = quat_dot(q, q);
-        let k = if qd < f32::MIN_POSITIVE { f32::INFINITY } else { 1.0 / qd.sqrt() };
+        let k = 1.0 / quat_dot(q, q).sqrt();
         rot_from_quat(q.map(|c| c * k))
     }
 

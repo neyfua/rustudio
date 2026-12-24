@@ -37,7 +37,9 @@ fullscreen. Check that saved layout and resolution preferences are unchanged.
 Use `--play-host IP:PORT --play-invite NEW_FILE` with a place to start a
 native network playtest. Join from a second process with
 `--play-connect IP:PORT --play-invite FILE`. The invitation grants
-access to the running session. See [Networked Play](../checks/parity/network-play.md)
+access to the running session. Use the same build on both ends. The host
+and guest now use RPL3 to send the host step duration and kick messages.
+Older RPL2 builds cannot join. See [Networked Play](../checks/parity/network-play.md)
 for a local example, test commands and limits.
 
 Mostly for automated testing and benchmarking.
@@ -79,6 +81,16 @@ rustudio place.rbxl --play-only --window 1914x718 --device iphone_14 --portrait 
 # heights and TextBounds follow the device px as Roblox's do.
 rustudio place.rbxl --headless --play-only --window 1200x900 --device-scale 1.5 \
   --screenshot hidpi.png --shot-after 2
+# One window straight into Play Solo, with only the game (no editor UI, plugins or
+# addons) and your own settings, account and sound. Studio's shortcuts go to the
+# game. The place file is read, never saved. Leave in the in-game menu or closing
+# the window stops Play (BindToClose runs; closing again ends it at once) and exits
+# 0. Startup failures exit 1. Invalid arguments or an unreadable place exit 2.
+# A client or server crash exits 3 with details on stderr.
+# Capture and input options work here. Use separate files for the input place
+# and all outputs, including --log and --result. Combining this with another
+# mode, --device, --action or --plugin is an error.
+rustudio --playtest-only place.rbxl
 rustudio --write-corpus tools/fidelity/corpus # regenerate the demo / control places
 cargo test --workspace # unit tests (undo/redo, files, Luau runtime, physics, meshes, FBX, GUI, PKCE)
 ```
@@ -150,6 +162,14 @@ offline repros; PackageLinks left out). `RUSTUDIO_CULL_OFF=LIST` switches
 culling stages off (`occlusion`, `frustum`, `lod`, `distance` or `all`),
 and `RUSTUDIO_CULL_OFF_FILE=PATH` reads the same list from PATH every
 frame while it exists, to compare one view with and without a stage.
+`RUSTUDIO_RESHADE_PATH=FOLDERS` and `RUSTUDIO_RESHADE_PRESET=FILE.ini` run
+ReShade effects on the 3D view for one run, instead of the ones chosen in
+Window > 3D > ReShade Effects, and save nothing: the folders hold `.fx` and
+`.fxh` files and textures (several are separated as in `PATH`), and the
+preset is ReShade's own format, e.g. `Techniques=Invert@Invert.fx`. Both are
+needed, and a place never turns effects on. What an effect does wrong is in
+the panel and in the diagnostic log. Vulkan, DirectX 12 and Metal only
+(crates/rustudio-render/src/reshade, crates/rustudio-player/src/reshade.rs).
 
 On macOS there is no gamescope: `--screenshot`, `--self-test` and `--bench`
 open a normal window (keep it in front; macOS slows down hidden windows).
@@ -169,6 +189,7 @@ plays it for 5 s and records the average and 1%-low frame times.
 | `rustudio-core` | Documents, undo, file I/O, math, assets, meshes, and terrain data |
 | `rustudio-physics` | Rigid bodies, collisions, queries, and humanoid physics |
 | `rustudio-render` | Rendering, shaders, lighting, skinning, and world-space GUIs |
+| `rustudio-reshade-fx` | The ReShade FX compiler: `.fx` effect files to WGSL (no GPU code) |
 | `rustudio-engine` | Luau APIs, simulation, replication, GUIs, avatar, and audio |
 | `rustudio-player` | Play and Run, game input, the game menu, and the standalone window |
 | `rustudio-net` | Team Create connections and live synchronization |
@@ -185,12 +206,14 @@ Use `cargo check --workspace --all-targets` and `cargo test --workspace` to chec
 | `crates/rustudio-render/src/render.rs`, `crates/rustudio-render/src/shader.wgsl` | wgpu renderer (offscreen MSAA texture shown in egui) |
 | `crates/rustudio-render/src/scene.rs` | turns parts and Lighting into draw data |
 | `src/viewport.rs` | camera input, picking, selection boxes, gizmos |
+| `src/play_tools.rs` | the editing tools during Play: put away at Play, back at Stop, one set of drags and selection per client view |
 | `src/explorer.rs`, `src/properties.rs` | the Explorer and Properties panels |
 | `src/app.rs` | menus, toolbar, shortcuts, docking, screenshot harness |
 | `src/account_ui.rs` | the account window (background threads) |
 | `src/selftest.rs` | `--self-test` scripted input driver |
 | `crates/rustudio-engine/src/runtime.rs`, `crates/rustudio-engine/src/ltypes.rs` | Luau runtime: Instance API, signals, scheduler; Roblox datatypes |
 | `crates/rustudio-player/src/play.rs`, `crates/rustudio-physics/src/physics.rs` | Play / Run / Stop, character, physics; `physics::move_humanoid` is the Humanoid controller (floor rays, hip spring, body box) |
+| `crates/rustudio-player/src/editor_edits.rs` | the editor's changes to a Play view's copy of a DataModel, applied to the live one |
 | `src/script_editor.rs` | script tabs: highlighting, line numbers, syntax check |
 | `crates/rustudio-engine/src/replicate.rs` | server → client copy and per-frame replication |
 | `crates/rustudio-engine/src/rig.rs`, `crates/rustudio-engine/src/avatar.rs` | R15 / R6 rigs, posing from Motor6D.Transform, states; avatar loading and dressing |

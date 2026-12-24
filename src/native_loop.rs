@@ -695,6 +695,10 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
         // drawing the window (Wayland sends hidden surfaces no frame callbacks).
         let hidden = stalled(self.redraw_wanted, app.borrow().last_ui_frame, now);
         let deadline = app.borrow_mut().tick_between_frames(now, hidden);
+        if hidden && app.borrow_mut().hidden_playtest_over() {
+            event_loop.exit();
+            return;
+        }
         // (checks again once the stall is long enough to count as hidden)
         let deadline = match self.redraw_wanted.filter(|_| !hidden) {
             Some(w) if app.borrow().last_ui_frame.is_none_or(|l| l < w) => {

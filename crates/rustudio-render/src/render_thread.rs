@@ -262,6 +262,8 @@ impl Workers {
     }
 
     fn enter(&'static self) -> Option<GpuWork> {
+        #[cfg(test)]
+        quiesce_at_exit();
         let mut w = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if w.1 {
             return None;
@@ -302,6 +304,25 @@ impl Drop for GpuWork {
 /// exiting, and the worker skips its GPU work.
 pub fn gpu_work() -> Option<GpuWork> {
     WORKERS.enter()
+}
+
+/// The process is exiting: a worker with much to do leaves the rest.
+pub fn is_exiting() -> bool {
+    WORKERS.state.lock().unwrap_or_else(|e| e.into_inner()).1
+}
+
+/// The test harness returns from `main` without [`quiesce`]. (Again for each
+/// worker: a driver loaded since would otherwise be taken down first.)
+#[cfg(test)]
+fn quiesce_at_exit() {
+    unsafe extern "C" {
+        fn atexit(f: extern "C" fn()) -> std::ffi::c_int;
+    }
+    extern "C" fn end() {
+        quiesce(std::time::Duration::from_secs(60));
+    }
+    // SAFETY: `end` only locks and waits, and is never unloaded.
+    unsafe { atexit(end) };
 }
 
 /// Refuses new GPU work and waits, at most `limit`, for the workers holding

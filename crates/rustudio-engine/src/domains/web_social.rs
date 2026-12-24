@@ -39,6 +39,8 @@ mod ads;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_http.rs"]
 mod http;
+#[cfg(not(target_arch = "wasm32"))]
+pub use http::is_waiting;
 #[cfg(target_arch = "wasm32")]
 #[path = "web_social_web.rs"]
 mod web_http;

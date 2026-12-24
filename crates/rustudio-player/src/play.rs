@@ -19,6 +19,7 @@ use mlua::Value;
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder};
 
+use crate::editor_edits::{apply_doc_edits, take_doc_edits, EditorEdit};
 use crate::game::{Game, GameHost};
 use rustudio_render::camera::{Camera, CameraMode};
 use rustudio_core::doc::{self, Document};
@@ -894,6 +895,8 @@ pub struct ClientWindowState {
     /// Snapshot source used only in single-threaded / WASM multi-window mode.
     pub(crate) direct_source: rustudio_render::snapshot::SnapshotSource,
     pub doc: Document,
+    /// `doc.selection` as this client's own DataModel last heard it.
+    pub(crate) sent_selection: Vec<Ref>,
     pub cam: Camera,
     /// Per-window 3D scene cache synced from `win.doc` so each Client window
     /// renders its own client-side parts, `LocalScript` visibility/movement,
@@ -993,6 +996,7 @@ impl ClientWindowState {
             receiver: rustudio_render::snapshot::SnapshotReceiver::default(),
             direct_source: rustudio_render::snapshot::SnapshotSource::default(),
             doc: Document::empty(),
+            sent_selection: Vec::new(),
             cam: Camera::default(),
             scene: rustudio_render::scene::Scene::default(),
             draw_cache: crate::game_view::DrawCache::default(),
@@ -1134,6 +1138,8 @@ pub struct PlaySession {
     /// Preserved Server viewport camera across single-window Server ↔ Client switches.
     pub(crate) server_cam: Camera,
     saved_sel: Vec<Ref>,
+    /// The shown document's selection as its live DataModel last heard it.
+    pub(crate) sent_selection: Vec<Ref>,
     server: Option<SideState>,
     pub(crate) client: Option<SideState>,
     pub(super) presentation: Option<crate::play_worker::PlayView>,
@@ -1361,6 +1367,20 @@ pub(crate) fn vehicle_seat_int(f: f32) -> i32 {
 }
 
 impl PlaySession {
+    /// What the editor changed in the Client windows' documents, by client id.
+    pub(crate) fn take_client_window_edits(&mut self) -> Vec<(u64, Vec<EditorEdit>)> {
+        if !self.multi_window {
+            return Vec::new();
+        }
+        self.client_windows
+            .iter_mut()
+            .filter_map(|win| {
+                let edits = take_doc_edits(&mut win.doc, &mut win.sent_selection);
+                (!edits.is_empty()).then_some((win.client_id, edits))
+            })
+            .collect()
+    }
+
     pub(super) fn new(mode: RunMode, saved_doc: Document, saved_cam: Camera, saved_sel: Vec<Ref>) -> Self {
         Self {
             npcs: Default::default(),
@@ -1391,6 +1411,7 @@ impl PlaySession {
             server_cam: saved_cam.clone(),
             saved_cam,
             saved_sel,
+            sent_selection: Vec::new(),
             server: None,
             client: None,
             presentation: None,
@@ -2399,11 +2420,19 @@ impl Game {
     /// In non-threaded Play (`RUSTUDIO_PLAY_WORKER=0` / `--fixed-dt`), the
     /// editor mutates `self.doc` directly between frames. Forward those marks
     /// into replication and Luau `.Changed` signals so Server/Client edits
-    /// behave identically to threaded Play.
+    /// behave identically to threaded Play. Client windows show copies: what
+    /// was changed there goes to that client's own DataModel.
     fn flush_direct_editor_edits(&mut self) {
+        let client_edits = self.play.as_mut().map(PlaySession::take_client_window_edits).unwrap_or_default();
+        self.apply_client_window_edits(client_edits);
         let Some(showing) = self.play.as_ref().map(|s| s.showing) else {
             return;
         };
+        if self.play.as_ref().is_some_and(|s| s.sent_selection != self.doc.selection) {
+            let selection = self.doc.selection.clone();
+            self.with_play_side(showing, |rt, _, _| apply_doc_edits(rt, vec![EditorEdit::Select(selection)]));
+            self.note_shown_selection();
+        }
         let marks = self.doc.marks_for(rustudio_core::doc::Reader::RenderSnapshot);
         let rustudio_core::doc::Marks::Some(marks) = marks else {
             return;
@@ -2452,6 +2481,35 @@ impl Game {
             }
             rt.dispatch();
         });
+        self.shown_front();
+    }
+
+    /// The shown DataModel knows its selection (a plugin in it may just have
+    /// changed it itself).
+    fn note_shown_selection(&mut self) {
+        if let Some(s) = self.play.as_mut().filter(|s| s.sent_selection != self.doc.selection) {
+            s.sent_selection.clone_from(&self.doc.selection);
+        }
+    }
+
+    /// Applies Client windows' edits (`(client_id, edits)`) to those clients.
+    pub(crate) fn apply_client_window_edits(&mut self, client_edits: Vec<(u64, Vec<EditorEdit>)>) {
+        if client_edits.is_empty() {
+            return;
+        }
+        self.server_front();
+        let prev = self.play.as_ref().map_or(0, |s| s.active_client);
+        for (cid, edits) in client_edits {
+            let idx = self
+                .play
+                .as_ref()
+                .and_then(|s| s.client_ids.iter().position(|&id| id == cid));
+            if let Some(idx) = idx {
+                self.swap_client(idx);
+                self.with_side(Side::Client, |rt, _, _| apply_doc_edits(rt, edits));
+            }
+        }
+        self.swap_client(prev);
         self.shown_front();
     }
 
@@ -4106,7 +4164,11 @@ impl Game {
         let Some(player) = self.play.as_ref().map(|s| s.player).filter(|p| p.is_some()) else {
             return;
         };
-        let model = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
+        // (a script's character may have no Humanoid for the session to drive)
+        let model = match self.doc.prop(player, "Character") {
+            Some(Variant::Ref(m)) if self.doc.exists(m) => Some(m),
+            _ => self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model),
+        };
         if let Some(m) = model {
             self.fire_character_removing(m);
         }
@@ -4121,22 +4183,22 @@ impl Game {
                 rt.fire(ps, "PlayerRemoving", vec![rt.inst(player), reason]);
                 rt.dispatch();
             }
-            let leave = rt
-                .lua
-                .load("return function(p) local c = p.Character if c then p.Character = nil c:Destroy() end p.Parent = nil end")
-                .set_name("=rustudio.player_leaves")
-                .eval::<mlua::Function>();
-            if let Ok(f) = leave {
-                let left = rustudio_engine::runtime::security::with_main_identity(
-                    &rt.lua,
-                    rustudio_engine::runtime::security::CORE,
-                    || f.call::<()>(rt.inst(player)),
-                );
-                if let Err(e) = left {
-                    rt.report_error(&e);
-                }
-                rt.dispatch();
+        });
+        // (as the engine's own moves, like `remove_play_client`: a script's
+        // Parent write is a leave itself and would fire both events again)
+        if let Some(p) = self.doc.dom.get_by_ref_mut(player) {
+            p.properties.insert(ustr("Character"), Variant::Ref(Ref::none()));
+        }
+        self.doc.mark_prop(player, ustr("Character"));
+        let model = model.filter(|&m| self.doc.exists(m));
+        self.with_side(Side::Server, |rt, _, _| {
+            if let Some(m) = model {
+                rt.apply_parent(m, Ref::none());
+                rt.apply_destroy(m);
             }
+            rt.fail_invokes_for_player(player, "Player disconnected");
+            rt.apply_parent(player, Ref::none());
+            rt.dispatch();
         });
         self.close_server_connection(player);
         let now = self.play.as_ref().map_or(0.0, |s| s.time);
@@ -4300,6 +4362,36 @@ impl Game {
         } else {
             self.begin_close(host);
         }
+    }
+
+    /// Destroys server instances whose time is over, as Debris does. Like a
+    /// script's Destroy it leaves them, and what scripts put inside, usable
+    /// for whoever still holds them.
+    fn engine_destroy(&mut self, mut over: Vec<Ref>) {
+        over.retain(|r| self.doc.exists(*r));
+        if over.is_empty() {
+            return;
+        }
+        self.with_side(Side::Server, |rt, _, _| {
+            for r in over {
+                rt.apply_destroy(r);
+            }
+            rt.dispatch();
+        });
+    }
+
+    /// The in-game menu's Leave (or the kick dialog's, or `game:Shutdown()`):
+    /// closes the session as Stop does, so its BindToClose callbacks run, and
+    /// ends it once they have. True when this step is over.
+    pub(crate) fn leave_step(&mut self, host: &mut dyn GameHost) -> bool {
+        let began = !self.is_closing();
+        if began {
+            self.request_stop(host);
+        }
+        if self.close_finished() {
+            self.stop_play(host);
+        }
+        began || !self.is_playing()
     }
 
     /// Ends the session at once (a forced Stop, a finished close, teleports,
@@ -8377,6 +8469,7 @@ impl Game {
             self.update_close_state();
             if self.play.is_some() {
                 let _ = self.doc.marks_for(rustudio_core::doc::Reader::RenderSnapshot);
+                self.note_shown_selection();
                 self.sync_direct_client_windows();
             }
         }
@@ -9127,8 +9220,7 @@ impl Game {
         });
         // The in-game menu's Leave stops the session; Reset Character kills
         // the character on the server (Humanoid.Health = 0, as Roblox does).
-        if self.play.as_ref().is_some_and(|s| s.any_shutdown_requested()) {
-            self.stop_play(host);
+        if self.play.as_ref().is_some_and(|s| s.any_shutdown_requested()) && self.leave_step(host) {
             return true;
         }
         // StudioTestService:EndTest ends the session; the Studio services
@@ -9995,26 +10087,7 @@ impl Game {
         } else {
             Vec::new()
         };
-        if !expired_ffs.is_empty() {
-            let mut removed = Vec::new();
-            for ff in expired_ffs {
-                if self.doc.exists(ff) {
-                    let old_parent = self.doc.dom.get_by_ref(ff).map(|i| i.parent()).unwrap_or(Ref::none());
-                    self.doc.dom.destroy(ff);
-                    self.doc.mark_tree(ff);
-                    self.record(RepOp::Destroy(ff));
-                    removed.push((ff, old_parent));
-                }
-            }
-            if !removed.is_empty() {
-                self.with_side(Side::Server, |rt, _, _| {
-                    for (ff, old_parent) in removed {
-                        rt.notify_parent(ff, old_parent, Ref::none(), Vec::new());
-                    }
-                    rt.dispatch();
-                });
-            }
-        }
+        self.engine_destroy(expired_ffs);
         // Studio 0.750 spawn effect lifecycle: disable ParticleEmitters after
         // SPAWN_EFFECT_LIFETIME_S (0.25 s live FFlag) and destroy RBX_spawnEffect roots
         // via Debris after SPAWN_EFFECT_LIFETIME_S + SPAWN_EFFECT_DESTROY_DELAY_S (5.25 s).
@@ -10061,26 +10134,7 @@ impl Game {
                 });
             }
         }
-        if !destroy_fx.is_empty() {
-            let mut removed = Vec::new();
-            for r in destroy_fx {
-                if self.doc.exists(r) {
-                    let old_parent = self.doc.dom.get_by_ref(r).map(|i| i.parent()).unwrap_or(Ref::none());
-                    self.doc.dom.destroy(r);
-                    self.doc.mark_tree(r);
-                    self.record(RepOp::Destroy(r));
-                    removed.push((r, old_parent));
-                }
-            }
-            if !removed.is_empty() {
-                self.with_side(Side::Server, |rt, _, _| {
-                    for (r, old_parent) in removed {
-                        rt.notify_parent(r, old_parent, Ref::none(), Vec::new());
-                    }
-                    rt.dispatch();
-                });
-            }
-        }
+        self.engine_destroy(destroy_fx);
         // (the frame's changes reach the clients at their receive point)
 
         self.game_tick_end();
@@ -12824,6 +12878,34 @@ mod client_start_order_tests {
             ]
         );
         assert_eq!(client_flags(&mut game), "true false false true Gamepad");
+    }
+
+    /// A character a script made without a Humanoid leaves with its player too.
+    #[test]
+    fn a_character_without_a_humanoid_goes_with_its_player() {
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.start_play(RunMode::Play, &mut (), false, None);
+        tick(&mut game, 30);
+        let err = game.run_luau(
+            Side::Server,
+            "local p = game.Players:GetPlayers()[1]
+            local body = Instance.new('Model') body.Name = 'Body' body.Parent = workspace
+            p.Character = body
+            game:BindToClose(function() task.wait(1) end)
+            task.wait()
+            p.CharacterRemoving:Connect(function(m)
+                workspace:SetAttribute('Left', (workspace:GetAttribute('Left') or '') .. m.Name)
+            end)",
+        );
+        assert_eq!(err, None);
+        tick(&mut game, 5);
+        game.request_stop(&mut ());
+        assert!(game.is_closing() && !game.close_finished());
+        let gone = "assert(not workspace:FindFirstChild('Body'), 'still there') \
+             assert(workspace:GetAttribute('Left') == 'Body', 'left: ' .. tostring(workspace:GetAttribute('Left')))";
+        assert_eq!(game.run_luau(Side::Server, gone), None);
+        game.stop_play(&mut ());
     }
 
     /// Closing the panel gives the phone back its own input (measured).
@@ -16656,6 +16738,33 @@ mod autoplay_sound_tests {
             ),
             None
         );
+    }
+
+    /// A spawn's ForceField goes after its Duration; a script that holds it,
+    /// or a part it put inside, can go on using them, as after Destroy.
+    #[test]
+    fn what_a_script_put_in_the_spawn_forcefield_outlives_it() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        let spawn = game.doc.find_child(ws, "SpawnLocation").unwrap();
+        game.doc.dom.get_by_ref_mut(spawn).unwrap().properties.insert(rbx_dom_weak::ustr("Duration"), Variant::Int32(1));
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        for _ in 0..10 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        let hold = "local c = game.Players:GetPlayers()[1].Character
+            _G.ff = assert(c:FindFirstChildOfClass('ForceField')) _G.part = Instance.new('Part', _G.ff)
+            _G.gone = 0 _G.ff.Destroying:Connect(function() _G.gone += 1 end)";
+        assert_eq!(game.run_luau(Side::Server, hold), None);
+        for _ in 0..90 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        let used = "assert(not game.Players:GetPlayers()[1].Character:FindFirstChildOfClass('ForceField'))
+            assert(_G.ff.Parent == nil and _G.gone == 1, `{_G.ff.Parent} {_G.gone}`)
+            _G.part.Transparency = 0.5 _G.part:Clone().Parent = workspace _G.part:Destroy()";
+        assert_eq!(game.run_luau(Side::Server, used), None);
+        game.stop_play(&mut ());
     }
 
     #[test]

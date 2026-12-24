@@ -284,12 +284,19 @@ pub(super) struct Update {
     /// Host simulation clock (`PlaySession::time`, seconds) when this update was published.
     #[serde(default)]
     pub host_time: f64,
+    /// The host's last step in its own seconds. The time between two updates
+    /// is no measure of it: a step with nothing to tell sends none.
+    #[serde(default)]
+    pub host_step: f32,
     /// Authoritative character ownership grant / teleport fence for the owning guest.
     #[serde(default)]
     pub char_grant: Option<CharacterGrant>,
     /// Server-authored velocity/impulse writes targeting a ClientOwned character.
     #[serde(default)]
     pub char_impulses: Vec<ServerCharImpulse>,
+    /// `Player:Kick`'s message, when the server kicked this guest.
+    #[serde(default)]
+    pub kicked: Option<String>,
 }
 
 impl Update {
@@ -312,8 +319,10 @@ impl Update {
             server_frame: None,
             server_input_depth: None,
             host_time: 0.0,
+            host_step: 0.0,
             char_grant: None,
             char_impulses: Vec::new(),
+            kicked: None,
         }
     }
 
@@ -332,6 +341,7 @@ impl Update {
             && self.streamed.is_empty()
             && self.char_grant.is_none()
             && self.char_impulses.is_empty()
+            && self.kicked.is_none()
     }
 }
 

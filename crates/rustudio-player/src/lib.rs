@@ -5,6 +5,7 @@ pub mod account;
 pub mod asset_report;
 pub mod device_view;
 pub mod edit_audio;
+mod editor_edits;
 pub mod emote_wheel;
 pub mod game;
 pub mod game_view;
@@ -27,6 +28,8 @@ mod virtual_pad;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod player_app;
 pub mod profiler_counters;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+pub mod reshade;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod run_harness;
 

@@ -2288,6 +2288,18 @@ mod cull_tests {
     }
 
     fn draw_with_fog(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, fog: [f32; 4]) -> RenderStats {
+        draw_scene(r, rs, cam, dir, fog);
+        r.finish_frame(rs);
+        crate::render_thread::wait();
+        r.stats.clone()
+    }
+
+    /// A frame up to its post chain, for `finish_frame_with_overlays`.
+    fn draw_unfinished(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3) {
+        draw_scene(r, rs, cam, dir, [0.0; 4]);
+    }
+
+    fn draw_scene(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, fog: [f32; 4]) {
         let view = Mat4::look_to_rh(cam, dir, Vec3::Y);
         let view_rel = Mat4::look_to_rh(Vec3::ZERO, dir, Vec3::Y);
         let proj = Mat4::perspective_rh(1.0, 16.0 / 9.0, 0.1, 1000.0);
@@ -2315,9 +2327,71 @@ mod cull_tests {
             adorn: &[],
         };
         r.render(rs, [320, 180], &frame);
-        r.finish_frame(rs);
-        crate::render_thread::wait();
-        r.stats.clone()
+    }
+
+    /// Effects go between the picture with its Highlights and the editor's
+    /// own outlines; off, the frame is the same to the last bit.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    #[test]
+    fn reshade_effects_cover_the_picture_and_leave_no_trace_when_off() {
+        use rustudio_reshade_fx::{Library, Preset};
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        if rs.adapter.get_info().backend == wgpu::Backend::Gl {
+            return;
+        }
+        let (own, mine) = (Ref::new(), Ref::new());
+        for (id, x) in [(own, -3.0), (mine, 3.0)] {
+            r.set_item(id, vec![part(block.clone(), MeshKind::Block, Vec3::new(x, 0.0, -12.0), Vec3::splat(4.0))]);
+        }
+        let fill = |id: Ref, fill: [f32; 4]| crate::highlight::HighlightDraw {
+            items: vec![id],
+            fill,
+            outline: [0.0; 4],
+            on_top: true,
+            outline_px: 1.0,
+            include_invisible: false,
+        };
+        let highlights = [fill(own, [1.0, 0.0, 0.0, 1.0]), fill(mine, [0.0, 1.0, 0.0, 1.0])];
+        let frame = |r: &mut Renderer| {
+            draw_unfinished(r, &rs, Vec3::ZERO, -Vec3::Z);
+            r.finish_frame_with_overlays(&rs, &[], &highlights, 1);
+            crate::render_thread::wait();
+            r.read_frame(&rs).unwrap().2
+        };
+        // (settled: the second frame is the one that repeats)
+        frame(&mut r);
+        let before = frame(&mut r);
+        let text = "texture B : COLOR; sampler S { Texture = B; };
+            void V(uint i : SV_VertexID, out float4 p : SV_Position, out float2 uv : TEXCOORD)
+            { uv = float2(i == 2 ? 2 : 0, i == 1 ? 2 : 0); p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); }
+            float4 P(float4 p : SV_Position, float2 uv : TEXCOORD) : SV_Target { return 1 - tex2D(S, uv); }
+            technique Invert { pass { VertexShader = V; PixelShader = P; } }";
+        let config = crate::reshade::Config {
+            library: std::sync::Arc::new(Library::from_memory([("Invert.fx", text)])),
+            preset: std::sync::Arc::new(Preset::parse("Techniques=Invert@Invert.fx")),
+        };
+        r.set_reshade(&rs, Some(config));
+        frame(&mut r);
+        r.reshade().expect("effects are on").wait();
+        let with = frame(&mut r);
+        let green = |p: &[u8]| p[1] == 255 && p[0] == 0 && p[2] == 0;
+        let (mut covered, mut on_top) = (0, 0);
+        for (a, b) in before.chunks_exact(4).zip(with.chunks_exact(4)) {
+            if green(a) {
+                on_top += 1;
+                assert_eq!(a, b, "the editor's own highlight stays as it is");
+            } else {
+                covered += usize::from(a[0] == 255 && a[1] == 0);
+                for i in 0..3 {
+                    assert!(b[i].abs_diff(255 - a[i]) <= 1, "{a:?} became {b:?}");
+                }
+            }
+        }
+        assert!(covered > 100 && on_top > 100, "both highlights are in view: {covered}, {on_top}");
+        r.set_reshade(&rs, None);
+        assert!(!r.effects_need_repaint());
+        assert!(frame(&mut r) == before, "the frame without effects is the one before them");
     }
 
     #[test]
@@ -7273,7 +7347,8 @@ impl ViewportPipelines {
     /// WebGL2 / single-context / wasm32 backends compile only pipelines that
     /// are actually drawn.
     fn warm_all(&self, device: &wgpu::Device) {
-        if cfg!(any(target_os = "android", target_os = "ios")) || crate::gpu_health::oom_seen() {
+        let stop = || crate::gpu_health::oom_seen() || crate::render_thread::is_exiting();
+        if cfg!(any(target_os = "android", target_os = "ios")) || stop() {
             return;
         }
         let _ = self.opaque(device);
@@ -7286,7 +7361,7 @@ impl ViewportPipelines {
         for t in 0..2 {
             let _ = self.depth_prepass(device, t);
         }
-        if crate::gpu_health::oom_seen() {
+        if stop() {
             return;
         }
         let _ = self.transparent(device);
@@ -7296,7 +7371,7 @@ impl ViewportPipelines {
         let _ = self.layered_glass(device, false);
         let _ = self.layered_glass(device, true);
         let _ = self.glass_resolve(device);
-        if crate::gpu_health::oom_seen() {
+        if stop() {
             return;
         }
         let _ = self.decal_depth(device);
@@ -7306,7 +7381,7 @@ impl ViewportPipelines {
         for c in 0..2 {
             let _ = self.decal_low(device, c);
         }
-        if crate::gpu_health::oom_seen() {
+        if stop() {
             return;
         }
         let _ = self.water_pipeline(device);
@@ -7316,7 +7391,7 @@ impl ViewportPipelines {
         let _ = self.terrain_low(device);
         let _ = self.grass(device);
         let _ = self.grass_low(device);
-        if crate::gpu_health::oom_seen() {
+        if stop() {
             return;
         }
         let _ = self.ssao_down(device);
@@ -7325,7 +7400,7 @@ impl ViewportPipelines {
         let _ = self.ssao_blur_y(device);
         let _ = self.ssao_apply(device);
         let _ = self.ssao_apply_msaa(device);
-        if crate::gpu_health::oom_seen() {
+        if stop() {
             return;
         }
         let _ = self.linear_opaque(device);
@@ -7926,10 +8001,17 @@ pub struct Renderer {
     /// window.
     preserve_shadow_cache: bool,
     cull_scratch: CullScratch,
+    /// ReShade effects (src/reshade): None unless the user has some on.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    reshade: Option<Box<crate::reshade::ReShade>>,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    reshade_view: Option<Box<crate::reshade::ViewEffects>>,
 }
 
 #[derive(Default)]
 struct ExtraViewportTarget {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    reshade_view: Option<Box<crate::reshade::ViewEffects>>,
     water_clock: crate::water::WaterClock,
     target: Option<Target>,
     texture_id: Option<egui::TextureId>,
@@ -9073,6 +9155,10 @@ impl Renderer {
             extra_viewports: HashMap::new(),
             preserve_shadow_cache: false,
             cull_scratch: CullScratch::default(),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            reshade: None,
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            reshade_view: None,
         };
         r.add_texture(device, queue, 1, 1, &[255, 255, 255, 255]);
         // On a backend that already starts at one sample (OpenGL) the prebuilt
@@ -9119,11 +9205,15 @@ impl Renderer {
                 .stack_size(crate::SHADER_STACK_SIZE)
                 .spawn(move || {
                     let mut to_warm: Vec<Arc<ViewportPipelines>> = Vec::with_capacity(plan.len());
+                    // (once the process is exiting nothing may be freed either)
+                    let leave = |to_warm, device, queue, layouts| std::mem::forget((to_warm, device, queue, layouts));
                     for (idx, (samples, tx)) in plan.into_iter().enumerate() {
                         if idx > 0 && crate::gpu_health::oom_seen() {
                             break;
                         }
-                        let Some(_gpu) = crate::render_thread::gpu_work() else { return };
+                        let Some(_gpu) = crate::render_thread::gpu_work() else {
+                            return leave(to_warm, device, queue, (g, t, gl, tr));
+                        };
                         let made = Arc::new(ViewportPipelines::new(
                             &device,
                             &queue,
@@ -9145,11 +9235,12 @@ impl Renderer {
                     // Let Main finish frame 1 (egui font atlas + viewport targets)
                     // before warming unused lazy variants in the background.
                     std::thread::sleep(std::time::Duration::from_millis(250));
-                    for made in to_warm {
-                        if crate::gpu_health::oom_seen() {
-                            break;
-                        }
-                        let Some(_gpu) = crate::render_thread::gpu_work() else { return };
+                    // (GPU objects drop before the hold: render_thread::quiesce)
+                    let Some(_gpu) = crate::render_thread::gpu_work() else {
+                        return leave(to_warm, device, queue, (g, t, gl, tr));
+                    };
+                    let (to_warm, device, _others) = (to_warm, device, (queue, g, t, gl, tr));
+                    for made in &to_warm {
                         made.warm_all(&device);
                     }
                 });
@@ -12544,11 +12635,16 @@ impl Renderer {
     /// Combines `finish_frame` (PostFx -> display), always-on-top adornments,
     /// and highlights into a single `CommandEncoder` and one render-thread
     /// submission, eliminating 1-2 extra submits/barriers per frame.
+    ///
+    /// The first `place_highlights` of `highlights` are the place's own
+    /// `Highlight`s, part of its picture: ReShade effects, if any are on, go
+    /// over those. The rest is the editor's and stays on top.
     pub fn finish_frame_with_overlays(
         &mut self,
         rs: &egui_wgpu::RenderState,
         adorn_list: &[crate::adorn::AdornDraw],
         highlights: &[crate::highlight::HighlightDraw],
+        place_highlights: usize,
     ) {
         if !std::mem::take(&mut self.post_due) {
             self.draw_adorn(rs, adorn_list);
@@ -12572,6 +12668,18 @@ impl Renderer {
                 probe,
             );
         }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        let highlights = if self.reshade.is_some() {
+            let (place, editor) = highlights.split_at(place_highlights.min(highlights.len()));
+            let place: Vec<_> = place.iter().take(crate::highlight::MAX).map(|h| h.as_ref()).collect();
+            self.encode_highlights_borrowed(rs, &place, Some(&mut encoder));
+            self.encode_reshade(rs, &mut encoder);
+            editor
+        } else {
+            highlights
+        };
+        #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+        let _ = place_highlights;
         if !adorn_list.is_empty() {
             let lighting = self.adorn_lighting();
             if let Some(t) = self.target.as_ref() {
@@ -12616,6 +12724,40 @@ impl Renderer {
         crate::render_thread::perform(&rs.queue, vec![encoder], None);
     }
 
+    /// Turns ReShade effects on with a config, or off. Also off when the
+    /// config runs none.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    pub fn set_reshade(&mut self, rs: &egui_wgpu::RenderState, config: Option<crate::reshade::Config>) {
+        self.reshade_view = None;
+        self.extra_viewports.values_mut().for_each(|v| v.reshade_view = None);
+        self.reshade = config.and_then(|c| crate::reshade::ReShade::new(rs, self.caps.vram_bytes, c)).map(Box::new);
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    pub fn reshade(&mut self) -> Option<&mut crate::reshade::ReShade> {
+        self.reshade.as_deref_mut()
+    }
+
+    /// Whether the view has to be drawn again though nothing in it changed:
+    /// effects that move, or are about to appear.
+    pub fn effects_need_repaint(&self) -> bool {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        return self.reshade.as_ref().is_some_and(|r| r.needs_repaint());
+        #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+        return false;
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    fn encode_reshade(&mut self, rs: &egui_wgpu::RenderState, encoder: &mut wgpu::CommandEncoder) {
+        let (Some(reshade), Some(t)) = (self.reshade.as_mut(), self.target.as_ref()) else { return };
+        let lens = crate::reshade::Lens {
+            near: self.last_postfx.near_plane,
+            ortho_far: self.last_postfx.is_ortho.then_some(rustudio_core::mech::FAR),
+        };
+        reshade.encode(rs, encoder, &mut self.reshade_view, &t.display, &t.display_view, &t.depth, lens);
+        crate::gpu_timing::mark(encoder, "gpu: reshade");
+    }
+
     /// The pixel dimensions of the current viewport display target, if rendered.
     pub fn display_size(&self) -> Option<[u32; 2]> {
         self.target.as_ref().map(|t| t.size)
@@ -12656,6 +12798,8 @@ impl Renderer {
         std::mem::swap(&mut self.target, &mut entry.target);
         std::mem::swap(&mut self.texture_id, &mut entry.texture_id);
         self.postfx.swap_targets(&mut entry.postfx_targets);
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        std::mem::swap(&mut self.reshade_view, &mut entry.reshade_view);
         self.vf.swap_slot(&mut entry.vf);
         std::mem::swap(&mut self.static_buf, &mut scene.static_buf);
         std::mem::swap(&mut self.static_cap, &mut scene.static_cap);
@@ -12678,6 +12822,8 @@ impl Renderer {
             std::mem::swap(&mut self.target, &mut entry.target);
             std::mem::swap(&mut self.texture_id, &mut entry.texture_id);
             self.postfx.swap_targets(&mut entry.postfx_targets);
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            std::mem::swap(&mut self.reshade_view, &mut entry.reshade_view);
             self.vf.swap_slot(&mut entry.vf);
             if let Some(scene) = entry.scene.as_mut() {
                 std::mem::swap(&mut self.static_buf, &mut scene.static_buf);
@@ -12694,6 +12840,11 @@ impl Renderer {
                 self.cull_scratch.occ_build_key = None;
             }
         }
+    }
+
+    /// Pixel size of extra viewport `slot`'s picture, once it has one.
+    pub fn extra_viewport_size(&self, slot: u64) -> Option<[u32; 2]> {
+        self.extra_viewports.get(&slot)?.target.as_ref().map(|t| t.size)
     }
 
     /// Returns the cached `egui::TextureId` for detached viewport `slot`, if

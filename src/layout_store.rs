@@ -38,6 +38,7 @@ pub enum SavedTab {
     Output,
     Drafts,
     Bytecode,
+    ReShade,
     AvatarSettings,
     TerrainEditor,
     AnimationEditor,
@@ -60,6 +61,7 @@ impl SavedTab {
             Tab::Output => SavedTab::Output,
             Tab::Drafts => SavedTab::Drafts,
             Tab::Bytecode => SavedTab::Bytecode,
+            Tab::ReShade => SavedTab::ReShade,
             Tab::AvatarSettings => SavedTab::AvatarSettings,
             Tab::TerrainEditor => SavedTab::TerrainEditor,
             Tab::Toolbox => SavedTab::Toolbox,
@@ -85,6 +87,7 @@ impl SavedTab {
             SavedTab::Output => Tab::Output,
             SavedTab::Drafts => Tab::Drafts,
             SavedTab::Bytecode => Tab::Bytecode,
+            SavedTab::ReShade => Tab::ReShade,
             SavedTab::AvatarSettings => Tab::AvatarSettings,
             SavedTab::TerrainEditor => Tab::TerrainEditor,
             SavedTab::AnimationEditor => return None,
@@ -232,6 +235,18 @@ impl Harness {
             && self.run.input.actions.is_empty()
             && self.run.shots.is_empty()
             && std::env::var_os("RUSTUDIO_NO_LAYOUT").is_none()
+    }
+
+    /// `--playtest-only` with a person playing (no scripted input, shots or
+    /// timed end): Play starts and is set up as in a plain run, with the
+    /// user's settings. It is not `plain`: layout, recent files, autosave,
+    /// plugins and addons stay off.
+    pub fn person_playtest(&self) -> bool {
+        self.run.playtest_only
+            && self.keeps_game_settings()
+            && self.run.result.is_none()
+            && !self.run.fail_on_error
+            && self.run.end_after.is_none()
     }
 }
 

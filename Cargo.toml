@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/rustudio-addons", "crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-web", "crates/rustudio-ios", "crates/rustudio-android"]
+members = [".", "crates/rustudio-addons", "crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-reshade-fx", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-web", "crates/rustudio-ios", "crates/rustudio-android"]
 resolver = "2"
 
 [workspace.package]
@@ -61,6 +61,7 @@ pollster = "1"
 mlua = { version = "0.12", features = ["luau"] }
 rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
 notify = "8"
+same-file = "1"
 # services domain: HttpService (real HTTP), EncodingService (zstd, hashes)
 ureq = "3"
 dirs = "6"

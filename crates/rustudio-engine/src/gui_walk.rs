@@ -3788,12 +3788,22 @@ impl<M: AutoText> Sizer<'_, M> {
     ///   containers inside Roblox CoreGui's `TouchHelpPage` (`auto-y
     ///   flex-x-between row size-full-0`) span the full Help panel height
     ///   without recursing into nested `Scale * room` feedback loops.
+    /// - An item with a FitWithinMaxSize `UIAspectRatioConstraint` takes the
+    ///   largest box of its ratio in the room, whatever it holds: the axis the
+    ///   list doesn't grow on bounds it, so it can't feed back. The escape
+    ///   menu's player card (a size-full, 1:1 picture button over the names)
+    ///   is 145 x 201 in Studio, its picture 145 x 145, not the 80 px its
+    ///   avatar's label and padding would take.
     #[allow(clippy::too_many_arguments)]
     fn list_item_in_room(&mut self, k: Ref, inner: Rect, room: egui::Vec2, scale: f32, auto: u32, flex_room_axes: u32, depth: usize) -> egui::Vec2 {
         let d = self.d;
         let holds = children(d, k).into_iter().any(|c| d.class_of(c).is_some_and(|x| doc::is_a(&x, "GuiObject")));
-        let use_room_x = auto & 1 != 0 && room.x.is_finite() && (flex_room_axes & 1 != 0 || !holds);
-        let use_room_y = auto & 2 != 0 && room.y.is_finite() && (flex_room_axes & 2 != 0 || !holds);
+        let fits_ratio = holds
+            && auto != 3
+            && child_of_class(d, k, "UIAspectRatioConstraint")
+                .is_some_and(|c| enum_u32(eff_prop(d, c, "AspectType")).unwrap_or(0) == 0);
+        let use_room_x = auto & 1 != 0 && room.x.is_finite() && (flex_room_axes & 1 != 0 || !holds || fits_ratio);
+        let use_room_y = auto & 2 != 0 && room.y.is_finite() && (flex_room_axes & 2 != 0 || !holds || fits_ratio);
         let basis = egui::vec2(
             if use_room_x { room.x } else { inner.width() },
             if use_room_y { room.y } else { inner.height() },
@@ -11834,6 +11844,65 @@ mod layout_tests {
             "translating a gradient-tinted label must reuse cached Arc<Galley> (nodes={})",
             gui.text_fit.nodes.len(),
         );
+    }
+
+    /// The escape menu's player card (People tab): a 145 px wide AutomaticSize
+    /// Y column of a size-full, 1:1 picture button (a header bar, and the
+    /// avatar's label with 12 px of padding around it) over 56 px of names.
+    /// Measured in Roblox: the card is 145 x 201 and the picture 121 x 121, 12
+    /// px in. (The button counted by what it holds was 80 px, the picture 56.)
+    #[test]
+    fn escape_menu_player_card_picture_fills_the_card() {
+        // (the cell the grid gives it may be taller than the card)
+        for cell_h in [201, 206, 400] {
+            let mut doc = Document::new_place();
+            let root = doc.dom.root_ref();
+            let px = |w: i32, h: i32| UDim2::new(UDim::new(0.0, w), UDim::new(0.0, h));
+            let full = UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0));
+            let wide = |h: i32| UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, h));
+            let grow_y = Enum::from_u32(2);
+            let frame = |size: UDim2| InstanceBuilder::new("Frame").with_property("Size", size);
+            let pad = |v: i32| {
+                let v = UDim::new(0.0, v);
+                InstanceBuilder::new("UIPadding")
+                    .with_property("PaddingTop", v)
+                    .with_property("PaddingBottom", v)
+                    .with_property("PaddingLeft", v)
+                    .with_property("PaddingRight", v)
+            };
+            let cell = doc.dom.insert(root, frame(px(145, cell_h)));
+            let item = doc.dom.insert(cell, frame(px(145, 0)).with_property("AutomaticSize", grow_y));
+            let card = doc.dom.insert(item, frame(wide(0)).with_property("AutomaticSize", grow_y));
+            doc.dom.insert(card, InstanceBuilder::new("UIListLayout").with_property("SortOrder", Enum::from_u32(2)));
+            let button = doc.dom.insert(card, InstanceBuilder::new("ImageButton").with_property("Size", full));
+            doc.dom.insert(button, InstanceBuilder::new("UIAspectRatioConstraint").with_property("AspectRatio", 1.0f32));
+            let bar = doc.dom.insert(button, frame(wide(0)).with_property("AutomaticSize", grow_y));
+            doc.dom.insert(bar, pad(8));
+            let holder = doc.dom.insert(button, frame(full));
+            doc.dom.insert(holder, pad(12));
+            let picture = doc.dom.insert(holder, InstanceBuilder::new("ImageLabel").with_property("Size", full));
+            let names = doc.dom.insert(card, frame(wide(56)).with_property("LayoutOrder", 1i32));
+
+            let ctx = egui::Context::default();
+            let mut gui = Gui::default();
+            let cam = Camera::default();
+            let mut store = AssetStore::default();
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+            let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new(), clip_stack: Vec::new() };
+                walk.children(root, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+                let b = |r: Ref| {
+                    let b = walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
+                    (b.pos, b.size)
+                };
+                assert_eq!(b(card), ([0.0, 0.0], [145.0, 201.0]), "card in {cell_h} px");
+                assert_eq!(b(button), ([0.0, 0.0], [145.0, 145.0]), "button in {cell_h} px");
+                assert_eq!(b(picture), ([12.0, 12.0], [121.0, 121.0]), "picture in {cell_h} px");
+                assert_eq!(b(names), ([0.0, 145.0], [145.0, 56.0]), "names in {cell_h} px");
+            });
+            out.textures_delta.clear();
+        }
     }
 
     /// Touch Help tab regression: a nested `UIListLayout` container sized with

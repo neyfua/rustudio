@@ -2012,6 +2012,8 @@ fn multi_client_harness_luau_client_targeting() {
         shot_lines: Vec::new(),
         from_play: false,
         play_started: Some(now),
+        playtest_only: false,
+        playtest_seen: false,
         play_game_time: Some(1.0),
         frame_ms: Vec::new(),
         last_frame: None,

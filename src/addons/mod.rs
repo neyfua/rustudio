@@ -262,7 +262,7 @@ pub fn discovery_config_for_harness(
     DiscoveryConfig {
         interactive,
         deterministic,
-        no_addons: harness.no_addons || env_no_addons,
+        no_addons: harness.no_addons || harness.run.playtest_only || env_no_addons,
         with_addons: harness.with_addons,
         extra_dirs: harness.addon_dirs.clone(),
         user_dir: None,

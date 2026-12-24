@@ -51,6 +51,11 @@ const WEB_SOCIAL_DELIVERY_BUDGET: std::time::Duration = std::time::Duration::fro
 const WEB_SOCIAL_MAX_DELIVERIES_PER_STEP: u32 = 4;
 const WEB_SOCIAL_EVENT_BACKLOG_LIMIT: usize = 128;
 
+/// Whether a script waits for an answer from the web here.
+pub fn is_waiting(lua: &Lua) -> bool {
+    lua.app_data_ref::<Jobs>().is_some_and(|jobs| !jobs.pending.is_empty())
+}
+
 #[derive(Default)]
 struct Jobs {
     scope: rustudio_account::web_social::CacheScope,

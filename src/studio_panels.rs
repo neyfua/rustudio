@@ -448,6 +448,7 @@ impl Editor {
     pub fn open_insert_popup(&mut self, parent: Ref, at: egui::Pos2) {
         self.ui.insert_popup = Some(InsertPopup {
             parent,
+            client: self.in_client,
             at,
             query: String::new(),
             opened_frame: self.game.frame_no,
@@ -574,7 +575,11 @@ impl Editor {
             close = true;
         }
         if let Some(c) = chosen {
-            self.insert_class(&c, pop.parent);
+            self.in_view_of(pop.client, |ed| {
+                if ed.game.doc.exists(pop.parent) {
+                    ed.insert_class(&c, pop.parent);
+                }
+            });
         } else if !close {
             self.ui.insert_popup = Some(pop);
         }

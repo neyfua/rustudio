@@ -57,7 +57,9 @@ and GUIs, without Wine.
   ([what's missing](docs/ENGINE-GAPS.md)).
 - **Rendering:** wgpu (Vulkan, Metal, DX12, OpenGL/GLES, WebGPU/WebGL2), with
   lighting, cached local-light shadows, sky, atmosphere, Fire/Smoke/particles,
-  materials, meshes, and terrain tuned against Studio.
+  materials, meshes, and terrain tuned against Studio. ReShade FX effects run
+  over the 3D view in Edit and Play (Window > 3D > ReShade Effects; bring your
+  own `.fx` files; desktop with Vulkan, Metal or DX12).
 - **Plugins, Addons & Toolbox:** Studio plugins run in the editor (local or
   from the Creator Store, with two-way Roblox cloud plugin sync and Web
   support), a built-in [Addons & Themes](docs/EDITOR-THEMES.md) system (Studio Dark/Light, Catppuccin

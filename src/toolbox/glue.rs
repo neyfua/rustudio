@@ -458,6 +458,10 @@ impl Editor {
     /// Insert button / click on a card / deep link.
     /// The insert job started (None: a plugin install or a paid asset's dialog).
     pub fn toolbox_insert(&mut self, id: u64, target: Target) -> Option<u64> {
+        if self.act_view().client {
+            self.warn("The Toolbox inserts on the server: switch to the Server view first");
+            return None;
+        }
         let a = self.toolbox.asset(id).cloned();
         if let Some(a) = &a {
             let kind = Kind::from_asset_type(a.type_id);

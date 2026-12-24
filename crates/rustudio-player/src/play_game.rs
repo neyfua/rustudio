@@ -47,7 +47,7 @@ pub struct PlayInput {
     /// Backspace pressed to drop the currently equipped Tool (when `CanBeDropped` is true).
     pub drop_tool: bool,
     /// Clicks whose world hit will be resolved by the gameplay worker.
-    pub(crate) ray_clicks: Vec<(Pointer, u8)>,
+    pub ray_clicks: Vec<(Pointer, u8)>,
 }
 
 /// Mouse presses accepted by the 3D world. Their matching releases belong
@@ -1072,7 +1072,10 @@ impl Game {
                 }
                 self.game_grab = None;
                 let kicked_player = self.play.as_ref().map(|s| s.player).unwrap_or(player);
-                self.error(format!("Server Kick Message: {msg}; Metadata:"));
+                // (a guest's own end says it: its host only passes the kick on)
+                if !self.play.as_ref().is_some_and(super::PlaySession::network_proxy) {
+                    self.error(format!("Server Kick Message: {msg}; Metadata:"));
+                }
                 // Update client GuiService error state and fire ErrorMessageChanged.
                 let msg_for_lua = msg.clone();
                 self.with_side(Side::Client, |rt, _, _| {
@@ -4803,7 +4806,12 @@ impl Game {
         });
         let core_menu = rustudio_engine::gui::share().core_menu_open;
         let menu = self.show_core_gui && self.play.as_ref().is_some_and(|s| s.game.menu_open);
-        let over_gui = gui_took || self.gui.pointer_over_sink() || core_menu || menu;
+        let studio = self.studio_tool_active(None);
+        let over_gui = gui_took
+            || self.gui.pointer_over_sink()
+            || core_menu
+            || menu
+            || (studio && resp.hover_pos().is_some_and(|p| self.gui.sinks_pointer_at(p)));
         let mut pointer = if threaded {
             pointer
         } else {
@@ -4816,7 +4824,7 @@ impl Game {
         if !native_touch {
             if let Some(p) = pointer.filter(|_| !over_gui) {
                 for (btn, id) in [(egui::PointerButton::Primary, 1u8), (egui::PointerButton::Secondary, 2u8)] {
-                    if resp.clicked_by(btn) {
+                    if resp.clicked_by(btn) && !(studio && id == 1) {
                         clicked_btns[id as usize] = true;
                         if threaded {
                             ray_clicks.push((p, id));
@@ -4850,6 +4858,10 @@ impl Game {
                                 _ => continue,
                             };
                             let was_held = capture.is_held(b);
+                            // (the tool's press; a press the game has still ends)
+                            if studio && b == 1 && (*pressed || !was_held) {
+                                continue;
+                            }
                             let in_view = grabbed_here || (rect.contains(*pos) && resp.hovered());
                             if resp.hovered() || grabbed_here || (!*pressed && was_held) {
                                 // A release closing a world press is delivered to UIS as well.
@@ -4898,6 +4910,9 @@ impl Game {
                         continue;
                     }
                     let was_held = capture.is_held(b);
+                    if studio && b == 1 && (pressed || !was_held) {
+                        continue;
+                    }
                     let in_view = grabbed_here || rect.contains(pos);
                     let vm_over_gui = core_menu || menu || self.gui.sinks_pointer_at(pos);
                     if in_view || (!pressed && was_held) {
@@ -5075,7 +5090,7 @@ impl Game {
             }
             for (n, &r) in rects.iter().enumerate() {
                 let interact = ui.interact(r, ui.id().with(("slot", n)), egui::Sense::click_and_drag());
-                if !native_touch_hotbar {
+                if !native_touch_hotbar && !studio {
                     if interact.drag_started() {
                         self.hotbar_mouse_drag = Some(n);
                     }
@@ -5321,10 +5336,11 @@ impl Game {
                 // (a press and release in one frame is still a tap)
                 let (pressed, released) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released()));
                 let mut samples = Vec::new();
-                if pressed && released && !down && !menu {
+                let touches = !menu && !studio;
+                if pressed && released && !down && touches {
                     samples.push(crate::touch::PointerSample { t, pos, down: true, alt, shift, centre, screen });
                 }
-                samples.push(crate::touch::PointerSample { t, pos, down: down && !menu, alt, shift, centre, screen });
+                samples.push(crate::touch::PointerSample { t, pos, down: down && touches, alt, shift, centre, screen });
                 let pointer_id = self.touch.pointer_id(alt);
                 let stepped: Vec<_> = samples.into_iter().flat_map(|s| self.touch.step(s)).collect();
                 for e in stepped {
@@ -5382,7 +5398,7 @@ impl Game {
             s.game.input.slots.extend(slots);
             s.game.input.slot_moves.extend(slot_moves);
             s.game.input.drop_tool |= drop_tool;
-            if s.game.clickable && !menu && !over_gui {
+            if s.game.clickable && !menu && !over_gui && !studio {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }

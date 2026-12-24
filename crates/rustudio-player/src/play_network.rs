@@ -284,7 +284,7 @@ impl GuestLink {
         match self {
             Self::Quic(link) => link.send(encode(&msg)?, unreliable),
             Self::Local { tx, host_wake, .. } => {
-                tx.send(msg).map_err(|_| "Play host disconnected".to_string())?;
+                tx.send(msg).map_err(|_| HOST_GONE.to_string())?;
                 if wake_host {
                     host_wake.notify();
                 }
@@ -312,9 +312,7 @@ impl GuestLink {
                     Ok(Some(msg))
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Err("Play host disconnected".into())
-                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(HOST_GONE.into()),
             },
         }
     }
@@ -341,6 +339,11 @@ pub(crate) struct Peer {
     deferred_schemas: input::Schemas,
     /// Last `FixedSim::frame()` published to this peer (`None` until sent).
     last_sent_server_frame: Option<u64>,
+    /// The guest has been told that its player was kicked.
+    kick_sent: bool,
+    /// The host's clock at the last publish, and its last step.
+    host_time: f64,
+    host_step: f32,
 }
 
 /// A large place's join snapshot crossing in several frames. The snapshot
@@ -438,6 +441,9 @@ impl Peer {
             join_frames_per_tick: usize::MAX,
             deferred_schemas: Vec::new(),
             last_sent_server_frame: None,
+            kick_sent: false,
+            host_time: 0.0,
+            host_step: 0.0,
         }
     }
 
@@ -450,9 +456,19 @@ impl Peer {
     }
 }
 
+/// A local client's error when its host let go of it (a kick, Stop, or the
+/// host's own end).
+pub(crate) const HOST_GONE: &str = "Play host disconnected";
+
 /// Maps local monotonic time onto the host's simulation timeline using a
 /// minimum-latency (upper-envelope) offset follower so dequeue or network
 /// jitter never pulls the playout clock back or forward.
+///
+/// The playout delay has to cover one host step, or bodies stop between two
+/// updates, and grows with jitter. [`Self::SLOW_HOST_MAX_DELAY_S`] bounds it
+/// all the same: a host slower than that shows its steps instead of adding
+/// more and more delay. When updates stop coming (a stall on either side) the
+/// playout waits at the newest one, and goes on from there.
 struct HostClockSync {
     origin: Instant,
     /// Estimated `host_time - local_s` (seconds).
@@ -465,15 +481,45 @@ struct HostClockSync {
     max_delay_s: f64,
     /// Smoothed arrival jitter above the built-in headroom (seconds).
     jitter_s: f64,
-    /// Smoothed interval between consecutive host ticks (seconds), so sub-60 Hz
-    /// hosts widen the playout buffer past one host step instead of freezing at
+    /// Smoothed length of the host's steps (seconds), so sub-60 Hz hosts widen
+    /// the playout buffer past one host step instead of freezing at
     /// `samples[n - 1]` between ticks.
     host_step_s: f64,
-    /// Highest host timestamp observed so far (seconds).
+    /// Highest host timestamp observed so far (seconds); None before the first.
     last_host_time: Option<f64>,
     /// Last monotonic playout timestamp returned by `render_time`.
     last_render_t: Option<f64>,
-    synced: bool,
+}
+
+/// A joined client whose CoreScripts are still starting. Roblox's client runs
+/// them before a place reaches it. Here the place is there at once, and what
+/// they go on with after their first answers from the web (some 0.2 s of work)
+/// would hold up the frames of a game that already plays.
+struct CoreStart {
+    since: Instant,
+    calm_frames: u32,
+    /// Workspace.PersistentLoaded is due with the game's own scripts.
+    persistent_loaded: bool,
+}
+
+impl CoreStart {
+    /// The place's scripts start after this many frames without core work,
+    const CALM_FRAMES: u32 = 2;
+    /// each at most this long,
+    const CALM_FRAME: Duration = Duration::from_millis(8);
+    /// or after this long whatever the CoreScripts do.
+    const LONGEST: Duration = Duration::from_millis(500);
+
+    fn new(now: Instant) -> Self {
+        Self { since: now, calm_frames: 0, persistent_loaded: false }
+    }
+
+    /// A frame ended at `now` that took `frame`; whether the start is over.
+    fn is_over(&mut self, now: Instant, frame: Duration, is_waiting: bool) -> bool {
+        let is_calm = !is_waiting && frame <= Self::CALM_FRAME;
+        self.calm_frames = if is_calm { self.calm_frames + 1 } else { 0 };
+        self.calm_frames >= Self::CALM_FRAMES || now.saturating_duration_since(self.since) >= Self::LONGEST
+    }
 }
 
 impl HostClockSync {
@@ -507,7 +553,6 @@ impl HostClockSync {
             host_step_s: 1.0 / 60.0,
             last_host_time: None,
             last_render_t: None,
-            synced: false,
         }
     }
 
@@ -515,40 +560,32 @@ impl HostClockSync {
         now.saturating_duration_since(self.origin).as_secs_f64()
     }
 
-    fn observe(&mut self, host_time: f64, now: Instant) {
-        if !host_time.is_finite() {
+    /// An update of the host's time `host_time`, whose last step took
+    /// `host_step` seconds of that time, was taken in at `now`.
+    fn observe(&mut self, host_time: f64, host_step: f64, now: Instant) {
+        // (one that a later update overtook says nothing about the clock now)
+        if !host_time.is_finite() || self.last_host_time.is_some_and(|t| host_time <= t) {
             return;
         }
-        let local_s = self.local_s(now);
-        let observed_offset = host_time - local_s;
-        if !self.synced || (observed_offset - self.offset_s).abs() > Self::RESYNC_ERR_S {
-            self.offset_s = observed_offset;
-            self.interp_delay_s = self.min_delay_s;
-            self.jitter_s = 0.0;
-            self.host_step_s = 1.0 / 60.0;
-            self.last_host_time = Some(host_time);
-            self.last_render_t = Some(host_time - self.interp_delay_s);
-            self.synced = true;
-            return;
-        }
-        let Some(prev_host) = self.last_host_time else {
-            self.last_host_time = Some(host_time);
-            return;
-        };
-        if host_time <= prev_host {
-            return;
-        }
-        let host_dt = host_time - prev_host;
-        self.last_host_time = Some(host_time);
-        if host_dt <= PoseInterpEntry::STALE_GAP_S {
-            let clamped_step = host_dt.clamp(1.0 / 60.0, PoseInterpEntry::STALE_GAP_S);
+        let is_first = self.last_host_time.replace(host_time).is_none();
+        if host_step.is_finite() {
+            let clamped_step = host_step.clamp(1.0 / 60.0, PoseInterpEntry::STALE_GAP_S);
             let s_gain = if clamped_step > self.host_step_s { 0.35 } else { 0.02 };
             self.host_step_s += (clamped_step - self.host_step_s) * s_gain;
         }
-        let step_floor = self.min_delay_s.max(self.host_step_s * 1.15);
+        let observed_offset = host_time - self.local_s(now);
+        // The host stalled, its updates did, or it caught up at once: the
+        // timeline starts here. What is known of its steps stays true, and
+        // `render_time` keeps the playout from going back.
+        if is_first || (observed_offset - self.offset_s).abs() > Self::RESYNC_ERR_S {
+            self.offset_s = observed_offset;
+            return;
+        }
         let max_delay = self
             .max_delay_s
             .max((self.host_step_s * 1.35).min(Self::SLOW_HOST_MAX_DELAY_S));
+        // (a step longer than that isn't covered: the bound wins)
+        let step_floor = self.min_delay_s.max(self.host_step_s * 1.15).min(max_delay);
 
         // Upper-envelope tracking: fresher (lower-latency) arrivals have a
         // larger `host_time - local_s`, so follow upward promptly and drift
@@ -563,7 +600,7 @@ impl HostClockSync {
         let excess_jitter = (delay_err - (1.0 / 240.0)).max(0.0);
         let j_gain = if excess_jitter > self.jitter_s { 0.25 } else { 0.01 };
         self.jitter_s += (excess_jitter - self.jitter_s) * j_gain;
-        let target_delay = (step_floor + self.jitter_s * 1.25).clamp(step_floor, max_delay);
+        let target_delay = (step_floor + self.jitter_s * 1.25).min(max_delay);
         let d_gain = if target_delay > self.interp_delay_s && step_floor > self.min_delay_s {
             0.20
         } else {
@@ -572,15 +609,12 @@ impl HostClockSync {
         self.interp_delay_s += (target_delay - self.interp_delay_s) * d_gain;
     }
 
+    /// The host time to show at `now`: never earlier than before, and never
+    /// past the newest update, beyond which nothing is known.
     fn render_time(&mut self, now: Instant) -> Option<f64> {
-        if !self.synced {
-            return None;
-        }
-        let raw = self.local_s(now) + self.offset_s - self.interp_delay_s;
-        let out = match self.last_render_t {
-            Some(prev) if (raw - prev).abs() <= Self::RESYNC_ERR_S => raw.max(prev),
-            _ => raw,
-        };
+        let newest = self.last_host_time?;
+        let raw = (self.local_s(now) + self.offset_s - self.interp_delay_s).min(newest);
+        let out = self.last_render_t.map_or(raw, |prev| raw.max(prev));
         self.last_render_t = Some(out);
         Some(out)
     }
@@ -687,6 +721,12 @@ impl LocalRootExtrap {
             fresh_arrival: true,
         }
     }
+}
+
+/// `v` no further from zero than `limit`. (`clamp` panics on a limit that is
+/// not a number, which an endless force over a step of no length gives.)
+fn within(v: f32, limit: f32) -> f32 {
+    v.max(-limit).min(limit)
 }
 
 /// Returns true when a `CharacterControl` packet carries an urgent input edge
@@ -865,6 +905,7 @@ pub(crate) struct Guest {
     memory_check_at: f64,
     low_memory: bool,
     client_tag: Option<String>,
+    core_start: Option<CoreStart>,
     /// A chunked join snapshot arriving (the joining player and the DOM so far).
     bootstrap: Option<(Ref, wire::BootstrapAcc)>,
     /// The mirror's collider world was built. The guest neither simulates
@@ -960,6 +1001,7 @@ impl Guest {
             low_memory: false,
             streams: streams::Requests::default(),
             client_tag,
+            core_start: None,
             bootstrap: None,
             physics_ready: false,
             last_char_state: None,
@@ -1049,6 +1091,12 @@ impl Network {
                         return Err("Unable to start Play server".into());
                     }
                 }
+                if listener.take_wrong_version() {
+                    game.warn(
+                        "A player could not join: their Rustudio is a different version from this one. \
+                         Use the same version on both computers.",
+                    );
+                }
                 // Slot numbers shift on disconnect. Resolve by session ID,
                 // never by a user ID or player supplied by a client.
                 if let Some(link) = listener.accept() {
@@ -1118,6 +1166,12 @@ impl Network {
     }
 }
 
+fn fire_persistent_loaded(rt: &rustudio_engine::runtime::Runtime) {
+    if let Some(ws) = rt.world_mut().and_then(|w| w.d().workspace()) {
+        rt.fire(ws, "PersistentLoaded", Vec::new());
+    }
+}
+
 fn update_is_empty(update: &Update) -> bool {
     update.welcome.is_none()
         && !update.persistent_loaded
@@ -1134,6 +1188,7 @@ fn update_is_empty(update: &Update) -> bool {
         && update.server_frame.is_none()
         && update.char_grant.is_none()
         && update.char_impulses.is_empty()
+        && update.kicked.is_none()
 }
 
 fn send_update(link: &Link, mut update: Update) -> Result<(), String> {
@@ -1270,6 +1325,13 @@ impl Peer {
         schemas: input::Schemas,
         ack: Option<sync::Ack>,
     ) -> Result<(), String> {
+        // (published more than once in a step)
+        if s.time > self.host_time {
+            if self.host_time > 0.0 {
+                self.host_step = (s.time - self.host_time) as f32;
+            }
+            self.host_time = s.time;
+        }
         let Some(&player) = s.map.s2c.get(&s.player) else {
             return Ok(());
         };
@@ -1489,6 +1551,8 @@ impl Peer {
             }
         }
         let bodies = self.bodies.publish(s, &mut changes);
+        let kicked = s.game.kicked.clone().filter(|_| !self.kick_sent);
+        self.kick_sent |= kicked.is_some();
         let update = Update {
             simulation,
             lifecycle,
@@ -1506,8 +1570,10 @@ impl Peer {
             server_frame,
             server_input_depth,
             host_time: s.time,
+            host_step: self.host_step,
             char_grant,
             char_impulses,
+            kicked,
         };
         if let Some(welcome_doc) = local_welcome_doc {
             self.link.send_welcome_doc(welcome_doc, player, update)
@@ -2062,7 +2128,13 @@ impl Guest {
             match core {
                 Ok((installed, note)) => {
                     game.info(note);
-                    match game.with_side(Side::Client, |rt, _, _| rt.start_core_scripts(installed)) {
+                    match game.with_side(Side::Client, |rt, _, _| {
+                        rt.start_core_scripts(installed)?;
+                        if let Some(mut w) = rt.world_mut() {
+                            w.core_starting = w.realtime;
+                        }
+                        Ok::<_, String>(())
+                    }) {
                         Some(Ok(())) => game.play.as_mut().unwrap().game.core_scripts_active = true,
                         Some(Err(e)) => game.error(format!("CoreScripts: {e}")),
                         None => {}
@@ -2237,6 +2309,10 @@ impl Guest {
                     w.network_ping = f64::from(rtt);
                 }
             }
+            // The guest's own frame disconnects it, as after a LocalScript's Kick.
+            if let (Some(message), Some(mut w)) = (frame.kicked.take(), rt.world_mut()) {
+                w.kicks.push((Some(player), message));
+            }
             // Removing listeners must still be able to inspect the departing
             // instances. Added listeners need the new references and camera.
             let notify = |map: &RepMap, removing: bool| {
@@ -2297,13 +2373,15 @@ impl Guest {
                 self.last_host_sim_time = frame.host_time;
                 self.char_vel_overlay = None;
             }
-            let sample_host_time = if frame.host_time > 0.0 && frame.host_time.is_finite() {
+            let has_host_time = frame.host_time > 0.0 && frame.host_time.is_finite();
+            let sample_host_time = if has_host_time {
                 frame.host_time
             } else {
-                self.host_clock.local_s(recv_now)
+                self.host_clock.last_host_time.unwrap_or_else(|| self.host_clock.local_s(recv_now))
             };
-            if game_realtime_interp && !joining {
-                self.host_clock.observe(sample_host_time, recv_now);
+            // (a frame of unreliable calls alone carries no time)
+            if game_realtime_interp && !joining && has_host_time {
+                self.host_clock.observe(frame.host_time, f64::from(frame.host_step), recv_now);
             }
             if !interp_prevs.is_empty() {
                 let cframe_key = rustudio_core::ukey!("CFrame");
@@ -2462,14 +2540,20 @@ impl Guest {
                 }
             }
             if joining {
-                rt.finish_client_loading();
+                if rt.world_mut().is_some_and(|w| w.core_starting) {
+                    self.core_start = Some(CoreStart::new(Instant::now()));
+                } else {
+                    rt.finish_client_loading();
+                }
             }
             // ReplicatedFirst can connect in the same ordered update
             // that completes initial streaming. Its listener must see
             // the mapped persistent descendants, including on welcome.
             if frame.persistent_loaded {
-                if let Some(ws) = rt.world_mut().and_then(|w| w.d().workspace()) {
-                    rt.fire(ws, "PersistentLoaded", Vec::new());
+                if let Some(start) = self.core_start.as_mut() {
+                    start.persistent_loaded = true;
+                } else {
+                    fire_persistent_loaded(rt);
                 }
             }
             for call in &mut frame.calls {
@@ -2519,6 +2603,27 @@ impl Guest {
             self.char_sim.push_impulses(frame.char_impulses);
         }
         Ok(())
+    }
+
+    /// Starts the place's scripts once the CoreScripts have started, after a
+    /// frame that began at `began`.
+    fn start_place_after_core(&mut self, game: &mut Game, began: Instant) {
+        let Some(start) = self.core_start.as_mut() else { return };
+        let now = Instant::now();
+        let is_waiting = game
+            .with_side(Side::Client, |rt, _, _| rustudio_engine::runtime::domains::web_social::is_waiting(&rt.lua))
+            .unwrap_or(false);
+        if !start.is_over(now, now.saturating_duration_since(began), is_waiting) {
+            return;
+        }
+        let persistent_loaded = self.core_start.take().is_some_and(|s| s.persistent_loaded);
+        game.with_side(Side::Client, |rt, _, _| {
+            rt.finish_client_loading();
+            if persistent_loaded {
+                fire_persistent_loaded(rt);
+            }
+            rt.dispatch();
+        });
     }
 
     /// Synchronizes the guest's `FixedSim` clock with the host's authoritative
@@ -2676,7 +2781,12 @@ impl Guest {
         is_focused: bool,
     ) -> Result<bool, String> {
         game.server_front();
+        let began = Instant::now();
+        let is_starting = self.core_start.is_some();
         let res = self.tick_with_keyboard_inner(game, host, keyboard, dt, is_focused);
+        if is_starting && res.is_ok() {
+            self.start_place_after_core(game, began);
+        }
         // Always undo `server_front()` even on disconnect errors so a
         // subsequent `stop_play_now()` never runs with swapped documents.
         game.shown_front();
@@ -3817,8 +3927,7 @@ impl Guest {
                     if dir.length_squared() > 1e-6 {
                         let dv = line_vel - vel.dot(dir);
                         let step = if force_limits {
-                            let lim = max_force * inv_mass_dt;
-                            dv.clamp(-lim, lim)
+                            within(dv, max_force * inv_mass_dt)
                         } else {
                             dv
                         };
@@ -3838,7 +3947,7 @@ impl Guest {
                         } else if force_limit_mode == 1 {
                             let l1 = max_planar[0] * inv_mass_dt;
                             let l2 = max_planar[1] * inv_mass_dt;
-                            (dv1.clamp(-l1, l1), dv2.clamp(-l2, l2))
+                            (within(dv1, l1), within(dv2, l2))
                         } else {
                             let lim = max_force * inv_mass_dt;
                             let mag = (dv1 * dv1 + dv2 * dv2).sqrt();
@@ -3858,9 +3967,9 @@ impl Guest {
                         let local_dv = rot.transpose() * dv;
                         let lim = max_axes * inv_mass_dt;
                         let clamped = Vec3::new(
-                            local_dv.x.clamp(-lim.x, lim.x),
-                            local_dv.y.clamp(-lim.y, lim.y),
-                            local_dv.z.clamp(-lim.z, lim.z),
+                            within(local_dv.x, lim.x),
+                            within(local_dv.y, lim.y),
+                            within(local_dv.z, lim.z),
                         );
                         vel += rot * clamped;
                     } else {
@@ -4449,6 +4558,20 @@ mod parallel_solo_parity_tests {
             guest_game.keep_game_settings = false;
             let guest = Guest::new_local(guest_link, "Client".to_string(), None);
             Self { host, peers, guest_game, guest }
+        }
+
+        /// A character that stands still: the place's own empty Animate stands
+        /// in for the default one, whose idle animation loads when it loads
+        /// and is picked at random.
+        fn without_idle() -> Self {
+            Self::new(|doc| {
+                let sp = doc.find_child(doc.dom.root_ref(), "StarterPlayer").unwrap();
+                let animate = InstanceBuilder::new("LocalScript").with_name("Animate");
+                match doc.find_child(sp, "StarterCharacterScripts") {
+                    Some(scripts) => doc.dom.insert(scripts, animate),
+                    None => doc.dom.insert(sp, InstanceBuilder::new("StarterCharacterScripts").with_child(animate)),
+                };
+            })
         }
 
         fn step(&mut self, kb: &PlayKeyboard) {
@@ -5702,7 +5825,7 @@ mod parallel_solo_parity_tests {
 
     #[test]
     fn parallel_solo_client_animation_poses_server_character() {
-        let mut pair = LocalSoloPair::new(|_| {});
+        let mut pair = LocalSoloPair::without_idle();
         pair.wait_character();
         let kb = PlayKeyboard::unfocused();
 
@@ -5768,8 +5891,8 @@ mod parallel_solo_parity_tests {
         );
         let after_stop_limb = limb_local_pos(&mut pair.host, Side::Server, srv_char);
         assert!(
-            (after_stop_limb - rest_limb).length() < 0.25,
-            "server limb Part.CFrame should return near rest pose after Stop (rest={rest_limb:?}, after={after_stop_limb:?})"
+            (after_stop_limb - rest_limb).length() < 0.05,
+            "server limb Part.CFrame should return to its rest pose after Stop (rest={rest_limb:?}, after={after_stop_limb:?})"
         );
     }
 
@@ -5924,7 +6047,7 @@ mod parallel_solo_parity_tests {
 
     #[test]
     fn parallel_solo_server_played_animation_poses_server_and_client() {
-        let mut pair = LocalSoloPair::new(|_| {});
+        let mut pair = LocalSoloPair::without_idle();
         pair.wait_character();
         let kb = PlayKeyboard::unfocused();
 
@@ -6487,7 +6610,7 @@ mod parallel_solo_parity_tests {
                     let (recv_t, host_t, xf) = host_events[next_ev];
                     next_ev += 1;
                     let ev_now = origin + Duration::from_secs_f64(recv_t);
-                    clock.observe(host_t, ev_now);
+                    clock.observe(host_t, host_dt, ev_now);
                     match entry.as_mut() {
                         Some(e) => {
                             let snapped = e.push(host_t, xf, ev_now);
@@ -6563,7 +6686,7 @@ mod parallel_solo_parity_tests {
                     pos: Vec3::new((host_t as f32) * speed, 5.0, 0.0),
                     rot: Mat3::IDENTITY,
                 };
-                clock.observe(host_t, ev_now);
+                clock.observe(host_t, host_dt, ev_now);
                 match entry.as_mut() {
                     Some(e) => {
                         let snapped = e.push(host_t, xf, ev_now);
@@ -6617,7 +6740,7 @@ mod parallel_solo_parity_tests {
             local_s += wall_step;
             host_t += sim_step;
             let now = origin + Duration::from_secs_f64(local_s);
-            clock.observe(host_t, now);
+            clock.observe(host_t, sim_step, now);
             let rt = clock.render_time(now).unwrap();
             // Playhead must never drift far ahead of the host and starve interpolation.
             assert!(
@@ -6625,6 +6748,186 @@ mod parallel_solo_parity_tests {
                 "render_t drifted too far ahead of clamped host: rt={rt:.3} host_t={host_t:.3}"
             );
         }
+    }
+
+    /// What a 144 Hz display shows of a host through `HostClockSync`, on
+    /// made-up time. `host` is the host's clock, `lag` how far the shown time
+    /// is behind it (smoothed).
+    struct Playout {
+        origin: Instant,
+        clock: HostClockSync,
+        wall: f64,
+        host: f64,
+        last_step: f64,
+        waiting: Vec<(f64, f64)>,
+        shown: Option<f64>,
+        lag: f64,
+    }
+
+    impl Playout {
+        fn new() -> Self {
+            let origin = Instant::now();
+            // (a session that has run for a while)
+            let clock = HostClockSync::new_at(origin, true);
+            Self { origin, clock, wall: 0.0, host: 50.0, last_step: 0.0, waiting: Vec::new(), shown: None, lag: 0.0 }
+        }
+
+        /// Runs for `seconds` with a host stepping every `step` (it tells of
+        /// a step only when `tells` says so); `is_open`: updates arrive, what
+        /// had to wait all at once.
+        fn run(&mut self, seconds: f64, step: f64, is_open: bool, tells: impl Fn(u64) -> bool) {
+            let end = self.wall + seconds;
+            let mut n = 0;
+            while self.wall < end {
+                self.wall += 1.0 / 144.0;
+                while self.last_step + step <= self.wall {
+                    self.last_step += step;
+                    self.host += step;
+                    n += 1;
+                    if tells(n) {
+                        self.waiting.push((self.host, step));
+                    }
+                }
+                let now = self.origin + Duration::from_secs_f64(self.wall);
+                if is_open {
+                    let late = self.waiting.clone();
+                    for (host, step) in self.waiting.drain(..) {
+                        self.clock.observe(host, step, now);
+                    }
+                    // Copies that took another way, the oldest last.
+                    for (host, step) in late.into_iter().rev() {
+                        self.clock.observe(host, step, now);
+                    }
+                }
+                let Some(t) = self.clock.render_time(now) else { continue };
+                assert!(t.is_finite() && t <= self.host, "shown {t}, the host is at {}", self.host);
+                assert!(self.shown.is_none_or(|before| t >= before), "went back from {:?} to {t}", self.shown);
+                self.shown = Some(t);
+                self.lag += (self.host - t - self.lag) * 0.03;
+            }
+        }
+    }
+
+    const TICK: f64 = 1.0 / 60.0;
+
+    /// Slow steps, stalls on the way and of the host itself, bursts, late
+    /// copies and values that are no number: the shown time never goes back
+    /// or past the host, and the lag is what it was soon after.
+    #[test]
+    fn host_clock_recovers_from_stalls_bursts_and_late_updates() {
+        let mut p = Playout::new();
+        p.run(2.0, TICK, true, |_| true);
+        let usual = p.lag;
+        assert!(usual < 0.03, "{usual}");
+        let settled = |p: &Playout, what: &str| assert!((p.lag - usual).abs() < 0.005, "{what}: {} for {usual}", p.lag);
+
+        // Steps longer than the longest delay there is.
+        p.run(2.0, 0.12, true, |_| true);
+        assert!(p.lag < HostClockSync::SLOW_HOST_MAX_DELAY_S, "{}", p.lag);
+        p.run(5.0, TICK, true, |_| true);
+        settled(&p, "after a slow host");
+
+        for stall in [0.1, 0.2, 2.0] {
+            p.run(stall, TICK, false, |_| true);
+            p.run(1.0, TICK, true, |_| true);
+            assert!(p.lag < usual + 0.05, "just after {stall} s: {}", p.lag);
+            p.run(8.0, TICK, true, |_| true);
+            settled(&p, "after updates stalled");
+            // The host's own clock stands still meanwhile.
+            p.wall += stall;
+            p.last_step = p.wall;
+            p.run(8.0, TICK, true, |_| true);
+            settled(&p, "after the host stalled");
+        }
+
+        let now = p.origin + Duration::from_secs_f64(p.wall);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            p.clock.observe(bad, TICK, now);
+            p.clock.observe(p.host + 1e-3, bad, now);
+        }
+        p.clock.observe(p.host + 2e-3, -1.0, now);
+        p.host += 2e-3;
+        p.run(3.0, TICK, true, |_| true);
+        settled(&p, "after values that are no number");
+    }
+
+    /// A host with little to tell sends an update now and then. It is not a
+    /// slow one: what moves next isn't shown any later.
+    #[test]
+    fn a_quiet_host_is_not_taken_for_a_slow_one() {
+        let mut p = Playout::new();
+        p.run(5.0, TICK, true, |n| n % 6 == 0);
+        assert!(p.clock.interp_delay_s < HostClockSync::LOCAL_MIN_DELAY_S + 0.005, "{}", p.clock.interp_delay_s);
+    }
+
+    /// The place's scripts wait for the CoreScripts' answers from the web and
+    /// for two frames without much work, but not forever.
+    #[test]
+    fn the_place_starts_when_the_core_scripts_are_done() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let ms = Duration::from_millis;
+        let mut start = CoreStart::new(t0);
+        assert!(!start.is_over(at(16), ms(3), true), "an answer is due");
+        assert!(!start.is_over(at(230), ms(200), false), "it made work");
+        assert!(!start.is_over(at(246), ms(3), false));
+        assert!(start.is_over(at(262), ms(3), false));
+        let mut start = CoreStart::new(t0);
+        assert!(!start.is_over(at(490), ms(100), true));
+        assert!(start.is_over(at(590), ms(100), true));
+    }
+
+    /// While the CoreScripts start nothing of the place runs; then
+    /// ReplicatedFirst's scripts, `game.Loaded` and the others, in this order.
+    #[test]
+    fn scripts_held_for_the_core_scripts_start_in_order() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let doc = &mut pair.guest_game.play.as_mut().unwrap().other_doc;
+        let doc = doc.as_mut().unwrap();
+        let root = doc.dom.root_ref();
+        let mut add = |service: &str, source: &str| {
+            let parent = doc.find_child(root, service).unwrap();
+            let script = InstanceBuilder::new("Script")
+                .with_property("Source", source.to_string())
+                .with_property("RunContext", rbx_dom_weak::types::Enum::from_u32(2));
+            doc.dom.insert(parent, script)
+        };
+        let other = add("ReplicatedStorage", "_G.order ..= ' other'");
+        let first = add("ReplicatedFirst", "_G.order ..= ' first' game.Loaded:Connect(function() _G.order ..= ' loaded' end)");
+        let check = |game: &mut Game, code: &str| assert_eq!(game.run_luau(Side::Client, code), None);
+        check(&mut pair.guest_game, "_G.order = ''");
+        pair.guest_game.with_side(Side::Client, |rt, _, _| {
+            {
+                let mut w = rt.world_mut().unwrap();
+                w.loading_scripts = Some(Vec::new());
+                w.core_starting = true;
+            }
+            for script in [other, first] {
+                rt.start_collected(script);
+            }
+            rt.dispatch();
+        });
+        check(&mut pair.guest_game, "assert(_G.order == '' and not game:IsLoaded(), _G.order)");
+        pair.guest_game.with_side(Side::Client, |rt, _, _| {
+            rt.finish_client_loading();
+            rt.dispatch();
+        });
+        check(&mut pair.guest_game, "assert(_G.order == ' first loaded other', _G.order)");
+    }
+
+    /// A kick is sent though nothing else changed on the server.
+    #[test]
+    fn a_kick_is_sent_on_its_own() {
+        let mut update = Update::empty();
+        assert!(update_is_empty(&update));
+        update.kicked = Some("Come back later".into());
+        assert!(!update_is_empty(&update));
+    }
+
+    #[test]
+    fn limits_that_are_no_number_limit_nothing() {
+        assert_eq!([within(5.0, 2.0), within(-5.0, 2.0), within(1.0, 2.0), within(5.0, f32::NAN)], [2.0, -2.0, 1.0, 5.0]);
     }
 
     #[test]

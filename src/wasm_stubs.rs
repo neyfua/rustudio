@@ -5801,7 +5801,9 @@ impl Editor {
         self.weld_place = None;
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
+        self.suspend_edit_tools();
         self.with_web_game_host(|game, host| game.start_play(mode, host, clear_output, live_ids));
+        self.sync_play_tools();
     }
 
     pub fn start_play_multi(&mut self, client_count: usize) {
@@ -5823,6 +5825,7 @@ impl Editor {
         self.plugins.stop_edit_audio_vm_state();
         let count = client_count.min(8);
         let default_hq = self.ui.play_clients_default_hq;
+        self.suspend_edit_tools();
         self.with_web_game_host(|game, host| {
             game.start_play_multi(count, host, clear_output, live_ids);
             if game.render_state.is_some() {
@@ -5840,6 +5843,7 @@ impl Editor {
                 }
             }
         });
+        self.sync_play_tools();
     }
 
     pub fn add_play_client(&mut self) -> Option<usize> {
@@ -5900,6 +5904,7 @@ impl Editor {
 
     pub fn stop_play(&mut self) {
         self.with_web_game_host(|game, host| game.stop_play(host));
+        self.sync_play_tools();
         self.flush_pending_asset_retries_for_play();
         self.weld_place = None;
         self.release_anim_editor_for_play();
@@ -5916,6 +5921,7 @@ impl Editor {
         let (no_ui, shift) = (self.harness.run.no_ui, self.harness.run.input.shift);
         self.with_web_game_host(|game, host| game.play_tick(ctx, dt, host, no_ui, shift));
         self.finish_close();
+        self.sync_play_tools();
         self.finish_stopped_plugin_playtest();
     }
 

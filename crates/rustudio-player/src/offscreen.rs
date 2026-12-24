@@ -390,6 +390,11 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
                 if !rustudio_render::gpu_caps::skip_depth_clip_control(&adapter_info) {
                     d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::DEPTH_CLIP_CONTROL;
                 }
+                // Texture formats and sampler modes ReShade effects ask for.
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+                {
+                    d.required_features |= adapter.features() & rustudio_render::reshade::WANTED_FEATURES;
+                }
                 // RUSTUDIO_GPU_TIMING: timestamp queries (gpu_timing.rs).
                 // Skipped on PowerVR Rogue / A/B-Series Vulkan drivers to avoid
                 // per-frame query resolves and `"gpu timing read"` map_async

@@ -746,7 +746,11 @@ impl Editor {
     /// otherwise rustudio's native drop-down matching Roblox Studio's Material
     /// Picker.
     pub fn material_quick_button(&mut self, ui: &mut egui::Ui, act: &mut Option<String>) {
-        if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::MaterialPicker) {
+        self.in_front_view(|ed| ed.material_quick_button_here(ui, act));
+    }
+
+    fn material_quick_button_here(&mut self, ui: &mut egui::Ui, act: &mut Option<String>) {
+        if self.roblox_material_picker() {
             let active = self.action_state("material").1 == Some(true);
             let r = self.rb(ui, "texture", "Material", "material", active, act);
             self.ui_rects.insert("home.material", r);
@@ -1427,6 +1431,12 @@ impl Editor {
 
     /// Draws the ribbon's BrickColor popup when open; applies the pick.
     pub fn ribbon_color_popup(&mut self, ctx: &egui::Context) {
+        if self.props.ribbon_brick.is_some() {
+            self.in_front_view(|ed| ed.ribbon_color_popup_here(ctx));
+        }
+    }
+
+    fn ribbon_color_popup_here(&mut self, ctx: &egui::Context) {
         use crate::color_editors::{brick_popup_ui, BrickPick};
         let Some(mut pop) = self.props.ribbon_brick.take() else {
             return;

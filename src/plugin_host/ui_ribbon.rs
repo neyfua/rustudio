@@ -725,11 +725,13 @@ impl Editor {
     /// plugin or rustudio's native `Tool`.
     pub fn trigger_dragger_or_native(&mut self, tool: Tool, stem: &str) {
         self.weld_place = None;
-        if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
+        if self.roblox_draggers() {
             self.tool = Tool::None;
             self.trigger_promoted_plugin_button(stem);
-        } else if self.native_tool_loaded(super::builtin_suite::DRAGGERS_ID) {
-            if let Some(id) = self.plugins.active_plugin() {
+        } else if self.native_draggers() {
+            // (during Play the edit DataModel's plugin keeps its state)
+            let active = if self.edit_tools.is_some() { None } else { self.plugins.active_plugin() };
+            if let Some(id) = active {
                 self.plugin_bar.saved_tool = None;
                 self.plugins.trigger(Trigger::Deactivate(id));
                 self.tool = tool;
@@ -816,37 +818,43 @@ impl Editor {
 
     /// A plugin activated: the ribbon tool is drawn unselected (kept for
     /// GetSelectedRibbonTool); deactivated: it comes back. The person
-    /// picking a ribbon tool deactivates the active plugin.
+    /// picking a ribbon tool deactivates the active plugin. All of it is
+    /// about the edit DataModel's tool: a playtest's own is left alone.
     fn plugin_activation_sync(&mut self) {
         let changed = self.plugins.take_activation_change();
         let active = self.plugins.active_plugin();
+        let tool = *self.edit_tool_mut();
         if changed {
             match active {
                 Some(_) => {
-                    if self.tool != Tool::None {
-                        self.plugin_bar.saved_tool = Some(self.tool);
+                    if tool != Tool::None {
+                        self.plugin_bar.saved_tool = Some(tool);
                     }
-                    self.tool = Tool::None;
+                    self.set_edit_tool(Tool::None);
                 }
                 None => {
                     if let Some(t) = self.plugin_bar.saved_tool.take() {
                         let native_ok = self.native_tool_loaded(super::builtin_suite::DRAGGERS_ID)
                             || !matches!(t, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate);
-                        if self.tool == Tool::None && native_ok {
-                            self.tool = t;
+                        if tool == Tool::None && native_ok {
+                            self.set_edit_tool(t);
                         }
                     }
                 }
             }
-        } else if active.is_some() && self.tool != Tool::None && self.plugin_bar.last_tool != Some(self.tool) {
+        } else if active.is_some() && tool != Tool::None && self.plugin_bar.last_tool != Some(tool) {
             // The person picked a ribbon tool.
             self.plugin_bar.saved_tool = None;
             if let Some(id) = active {
                 self.plugins.trigger(Trigger::Deactivate(id));
             }
         }
-        self.plugin_bar.last_tool = Some(self.tool);
-        let shown = if active.is_some() { self.plugin_bar.saved_tool.unwrap_or(self.tool) } else { self.tool };
+        self.plugin_bar.last_tool = Some(*self.edit_tool_mut());
+        let shown = if active.is_some() && self.edit_tools.is_none() {
+            self.plugin_bar.saved_tool.unwrap_or(self.tool)
+        } else {
+            self.tool
+        };
         crate::plugin_host::api::studio::set_ribbon_tool(ribbon_tool_name(shown));
     }
 

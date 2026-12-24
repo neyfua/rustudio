@@ -68,6 +68,7 @@ ALLOWED_FILES = {
     "src/toolbox/insert.rs",
     "src/plugin_store/watcher.rs",
     "src/plugin_host/tests_webstream.rs",
+    "crates/rustudio-core/src/android_adpf.rs",
     "crates/rustudio-core/src/android_telemetry.rs",
     "crates/rustudio-core/src/core_scripts.rs",
     "crates/rustudio-engine/src/audio.rs",

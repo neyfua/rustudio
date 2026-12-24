@@ -33,6 +33,11 @@ pub struct RunHarness {
     /// Studio playtest's do), not from program start.
     pub from_play: bool,
     pub play_started: Option<Instant>,
+    /// `--playtest-only`: the run ends when Play does (Leave or window close)
+    /// and fails when Play never started (tick_before_shot).
+    pub playtest_only: bool,
+    /// Play has been seen running in this `--playtest-only` run.
+    pub playtest_seen: bool,
     /// Play's simulated seconds since it started, when frames step a fixed dt
     /// (`--fixed-dt` / `RUSTUDIO_FIXED_DT`): then the harness clock is this one,
     /// kept in `f64` so long fixed-step runs do not accumulate `f32` rounding
@@ -109,6 +114,12 @@ pub fn resolve_show_core_gui(cli: Option<bool>, env: Option<&str>, headless: boo
 }
 
 impl RunHarness {
+    /// `--playtest-only`: Play ran and has ended (not the gap between a
+    /// teleport's two sessions).
+    pub fn playtest_over(&self, game: &Game) -> bool {
+        self.playtest_seen && !game.is_playing() && !game.is_play_starting()
+    }
+
     /// Whether StudioTestService:EndTest ends the whole run here (a --no-ui
     /// run, or any run with --result) rather than only stopping Play.
     pub fn ends_on_end_test(&self) -> bool {
@@ -161,10 +172,20 @@ impl RunHarness {
         self.finished = true;
         let errors = game.log.iter().filter(|l| l.level == Level::Error).count();
         let warnings = game.log.iter().filter(|l| l.level == Level::Warn).count();
-        let code = i32::from(self.fail_on_error && errors > 0);
-        if code != 0 {
+        let crash = game.play_failure.as_ref().filter(|_| self.playtest_only);
+        let reason = if crash.is_some() { "playtest-crashed" } else { reason };
+        let code = if let Some(what) = crash {
+            eprintln!("--playtest-only: {what}");
+            3
+        } else if reason == "playtest-failed" {
+            eprintln!("--playtest-only: Play did not start");
+            1
+        } else if self.fail_on_error && errors > 0 {
             eprintln!("--fail-on-error: {errors} error line(s) in the Output");
-        }
+            1
+        } else {
+            0
+        };
         EXIT_CODE.store(code, std::sync::atomic::Ordering::Relaxed);
         if reason != "shots" && reason != "bench" {
             if let Some(out) = &self.log_out {
@@ -357,6 +378,16 @@ impl RunHarness {
                 return Some("seconds");
             }
         }
+        // --playtest-only: the run ends once Play has (Leave or window close).
+        if self.playtest_only && self.play_started.is_some() {
+            self.playtest_seen |= game.is_playing();
+            if self.playtest_over(game) {
+                return Some("playtest-end");
+            }
+            if !self.playtest_seen && !game.is_play_starting() {
+                return Some("playtest-failed");
+            }
+        }
         // Timed Luau (`--luau`), once Play runs.
         let t = self.now()?;
         if game.is_playing() {
@@ -411,9 +442,7 @@ impl RunHarness {
             }
         };
         let path = if multi {
-            let t = self.shots[self.shot_next];
-            let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            path.with_file_name(format!("{stem}-{t}s.png"))
+            timed_shot_path(&path, self.shots[self.shot_next])
         } else {
             path
         };
@@ -604,6 +633,12 @@ impl RunHarness {
         }
         bench_done
     }
+}
+
+/// The actual filename for each --shots capture, also checked before Play.
+pub fn timed_shot_path(path: &std::path::Path, t: f32) -> PathBuf {
+    let stem = path.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default();
+    path.with_file_name(format!("{stem}-{t}s.png"))
 }
 
 impl RunHarness {
@@ -1221,6 +1256,8 @@ mod tests {
             shot_lines: Vec::new(),
             from_play: true,
             play_started: Some(rustudio_core::sim_clock::now()),
+            playtest_only: false,
+            playtest_seen: false,
             play_game_time: None,
             frame_ms: Vec::new(),
             last_frame: None,

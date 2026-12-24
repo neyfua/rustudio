@@ -7171,6 +7171,7 @@ fn scroll_geometry_now(w: &mut World, r: Ref, size: [f32; 2], scale: f32) -> Scr
 /// over its whole canvas and bars (U_full_offsets: 0 x 0 over a 200 x 400
 /// canvas takes up to 213 x 413).
 pub(crate) fn canvas_position_range(w: &mut World, r: Ref) -> [f32; 2] {
+    let _styled = crate::gui::enter_styled(w.d().id);
     let size = abs_now(w, r).size;
     let auto = rustudio_render::scene::enum_u32(w.d().prop(r, "AutomaticCanvasSize")).unwrap_or(0);
     let scale = layout_scale(w, r);
@@ -8670,7 +8671,8 @@ impl ReadLayout {
             };
             let mut ui_scale = false;
             let mut component = |r| {
-                match d.class_of(r).as_deref() {
+                // (a StyleSheet's `::UIPadding`, ... is not in the document)
+                match crate::gui::modifier_class(d, r).as_deref() {
                     Some("UIListLayout") => layout.list = true,
                     Some("UIGridLayout") => layout.grid = true,
                     Some("UIPageLayout" | "UITableLayout") => layout.drawn_only = true,
@@ -9383,6 +9385,7 @@ fn content_size_now(w: &mut World, r: Ref) -> [f32; 2] {
 /// `canvas` and `window` are its AbsoluteCellCount and AbsoluteCellSize.
 /// None for a layout with no parent.
 pub(crate) fn layout_box_now(w: &mut World, r: Ref) -> Option<crate::gui::GuiBox> {
+    let _styled = crate::gui::enter_styled(w.d().id);
     let (parent, _) = layout_parent_and_children(w.d(), r);
     if parent.is_none() {
         return None;

@@ -13,6 +13,8 @@
 pub mod quality;
 pub mod ui_blur;
 pub mod postfx;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+pub mod reshade;
 pub mod occlusion;
 pub mod render;
 pub mod render_thread;

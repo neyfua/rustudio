@@ -2276,9 +2276,32 @@ impl Editor {
         self.gui_gizmo.drag = Some(drag);
     }
 
+    /// Outlines the `selected` ScreenGui objects where the GUI was laid out.
+    fn draw_gui_selection(&self, painter: &Painter, rect: Rect, selected: &[Ref]) {
+        let mapper = CanvasMapper::from_editor(self, rect);
+        let thick = crate::studio_settings::selection_outline_px().clamp(1.0, 4.0);
+        let multi = selected.len() > 1;
+        for &r in selected {
+            let Some(&gb) = self.game.gui.layout.get(&r) else { continue };
+            let (_, _, _, corners) = box_frame(gb);
+            let pts: Vec<Pos2> = corners.iter().map(|&c| mapper.to_screen(c)).collect();
+            let col = if multi && Some(&r) == selected.last() {
+                crate::studio_settings::color("Studio", "Active Color", Color32::from_rgb(255, 128, 0))
+            } else {
+                theme::select()
+            };
+            let width = if multi { (thick * 0.8).max(1.0) } else { thick };
+            painter.add(Shape::closed_line(pts, Stroke::new(width, col)));
+        }
+    }
+
     /// Paints the 2D GUI gizmo overlays and inline text editor (when open).
     pub(crate) fn draw_gui_gizmos(&mut self, ctx: &egui::Context, painter: &Painter, rect: Rect, pointer: Option<Pos2>) {
         if !self.native_ui_editor_active() {
+            // (a running game's GUI has no handles, only its selection shown)
+            if self.game.is_playing() && self.ui.show_gui {
+                self.draw_gui_selection(&painter.with_clip_rect(rect), rect, &selected_screen_guis(self));
+            }
             return;
         }
 
@@ -2353,14 +2376,7 @@ impl Editor {
         }
 
         // 3. Selection outlines for all selected ScreenGui GuiObjects.
-        for &r in &selected {
-            let Some(&gb) = self.game.gui.layout.get(&r) else { continue };
-            let (_, _, _, corners) = box_frame(gb);
-            let pts: Vec<Pos2> = corners.iter().map(|&c| mapper.to_screen(c)).collect();
-            let col = if multi && Some(r) == primary_sel { active_sel_color } else { sel_color };
-            let width = if multi { (sel_thick * 0.8).max(1.0) } else { sel_thick };
-            clip_painter.add(Shape::closed_line(pts, Stroke::new(width, col)));
-        }
+        self.draw_gui_selection(&clip_painter, rect, &selected);
 
         // 4. Active gizmo box (single object or multi-select group box), handles & AnchorPoint.
         let (gizmo_box, layout_badge, allow_resize, allow_rotate, anchor_opt) = if selected.len() == 1 {

@@ -1394,7 +1394,8 @@ impl Editor {
             }
         }
         let title = self.place_caption("");
-        if title != self.cloud.window_title {
+        // (a playtest window keeps the place's name it opened with)
+        if title != self.cloud.window_title && !self.harness.run.playtest_only {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.cloud.window_title = title;
         }

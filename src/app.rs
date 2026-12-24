@@ -67,6 +67,8 @@ pub enum Tab {
     Drafts,
     /// Luau Bytecode inspector panel (Window > Script > Bytecode).
     Bytecode,
+    /// ReShade effects over the 3D view (Window > 3D > ReShade Effects).
+    ReShade,
     /// Studio's Avatar Settings (File > Avatar Settings).
     AvatarSettings,
     /// Studio's Terrain Editor (Home / View > Terrain Editor).
@@ -111,6 +113,7 @@ impl Tab {
             Tab::Output => "Output",
             Tab::Drafts => "Drafts",
             Tab::Bytecode => "Bytecode",
+            Tab::ReShade => "ReShade Effects",
             Tab::AvatarSettings => "Avatar Settings",
             Tab::TerrainEditor => "Terrain Editor",
             Tab::Toolbox => "Toolbox",
@@ -203,6 +206,8 @@ impl Harness {
                 shot_lines: Vec::new(),
                 from_play: false,
                 play_started: None,
+                playtest_only: false,
+                playtest_seen: false,
                 play_game_time: None,
                 frame_ms: Vec::new(),
                 last_frame: None,
@@ -269,6 +274,13 @@ pub struct Editor {
     pub(crate) lock_return_tool: Option<Tool>,
     /// Roblox dragger stem active before entering `Tool::Lock`, restored on exit.
     pub(crate) lock_return_dragger: Option<&'static str>,
+    /// The tools Edit had, while a playtest runs (src/play_tools.rs).
+    pub(crate) edit_tools: Option<crate::play_tools::EditTools>,
+    /// Each Play Client window's drag, hover and selection box, by client id.
+    pub(crate) client_tools: Vec<(u64, crate::play_tools::ToolView)>,
+    /// The client whose view is in place of the main one right now
+    /// (`Editor::in_client_view`).
+    pub(crate) in_client: Option<u64>,
     /// Native interactive Weld placement mode (matching Roblox Studio's
     /// `ConstraintTool.rbxm`): `None` = inactive, `Some(None)` = waiting for
     /// `Part0`, `Some(Some(part0))` = waiting for `Part1`.
@@ -467,6 +479,7 @@ pub struct Editor {
     pub part_comments: crate::part_comments::PartCommentsState,
     /// Luau Bytecode inspector panel state (src/bytecode_panel.rs).
     pub bytecode_panel: crate::bytecode_panel::BytecodePanelState,
+    pub reshade_panel: crate::reshade_panel::ReShadePanelState,
     /// Requests switching to the main viewport tab.
     pub switch_to_viewport: bool,
     /// Opt-in customizable touch-first Mobile Studio UI & Edit fly pad.
@@ -847,6 +860,10 @@ impl RustudioApp {
         // the per-frame sync snapped it back a frame later.
         egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         crate::editor_chrome::configure(egui_ctx);
+        // Ctrl+Q is the game's in a playtest window (egui closes the window on it).
+        if harness.run.playtest_only {
+            egui_ctx.options_mut(|o| o.quit_shortcuts.clear());
+        }
         rustudio_engine::mouse_lock::note_window(wayland);
         let builtin_tools = rustudio_core::rustudio_settings::BuiltinToolChoices::from_settings();
         let initial_tool = if builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
@@ -874,6 +891,9 @@ impl RustudioApp {
             tool: initial_tool,
             lock_return_tool: None,
             lock_return_dragger: None,
+            edit_tools: None,
+            client_tools: Vec::new(),
+            in_client: None,
             weld_place: None,
             collisions: mech::COLLISIONS_ON_BY_DEFAULT,
             join_surfaces: mech::JOIN_SURFACES_ON_BY_DEFAULT,
@@ -973,6 +993,7 @@ impl RustudioApp {
             drafts_panel: Default::default(),
             part_comments: Default::default(),
             bytecode_panel: Default::default(),
+            reshade_panel: Default::default(),
             switch_to_viewport: false,
             mobile_ui: crate::mobile_ui::MobileUiState::default(),
             virtual_mouse: crate::virtual_mouse::VirtualMousePad::new(),
@@ -1731,7 +1752,8 @@ impl Editor {
         let harness = self.harness.run.screenshot.is_some()
             || self.harness.selftest.is_some()
             || self.harness.run.bench.is_some()
-            || self.harness.ui_shots.is_some();
+            || self.harness.ui_shots.is_some()
+            || self.harness.run.playtest_only;
         if !harness && path.exists() {
             if let Some(old) = crate::studio_ui::remember_recent(&mut self.ui, &path) {
                 self.start.forget_file_preview(&old);
@@ -1820,6 +1842,11 @@ impl Editor {
                 self.info(format!("Opened {} ({n} instances)", path.display()));
             }
             Err(e) => {
+                // A playtest run has no editor to show the error in: report it on stderr and exit.
+                if self.harness.run.playtest_only {
+                    eprintln!("--playtest-only: could not open {}: {e}", path.display());
+                    std::process::exit(2);
+                }
                 #[cfg(any(target_os = "android", target_os = "ios"))]
                 if dropped_prev_for_ram {
                     self.set_document(Document::new_place());
@@ -2291,6 +2318,8 @@ impl Editor {
                 self.native_plugin_handle_file(&plugin_id, &tag, path)
             }
             Purpose::FileSyncProject => self.file_sync.pick = path.display().to_string(),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            Purpose::ReShade(what) => self.reshade_picked(what, path),
             Purpose::ProjectParent => {
                 if let Some(d) = self.project_export.as_mut() {
                     d.parent = path.display().to_string();
@@ -3520,35 +3549,13 @@ impl Editor {
     /// The selection info, brought up to date with the document, the scene
     /// and the selection first.
     fn selection_info_mut(&self) -> std::cell::RefMut<'_, SelectionInfo> {
-        let doc = &self.game.doc;
-        let scene = (doc.id, self.game.scene.doc_id, self.game.scene.parts.len());
-        let journal = doc.journal_end();
-        let mut info = self.selection_info.borrow_mut();
-        let same_parts = info.scene == Some(scene) && info.selection == doc.selection;
-        if !same_parts || (info.journal != journal && !self.only_camera_motion_since(info.journal)) {
-            *info = SelectionInfo {
-                scene: Some(scene),
-                selection: doc.selection.clone(),
-                parts: std::rc::Rc::new(self.walk_selected_parts()),
-                ..Default::default()
-            };
-        }
-        info.journal = journal;
-        info
+        SelectionInfo::current(&self.selection_info, &self.game.doc, &self.game.scene)
     }
 
     /// View-only edits leave selection membership, ribbon values and outline
     /// geometry intact. An expired journal falls back to re-reading the scene.
     pub(crate) fn only_camera_motion_since(&self, journal: u64) -> bool {
-        let doc = &self.game.doc;
-        doc.marks_since(journal).is_some_and(|marks| {
-            marks.iter().all(|mark| match mark {
-                doc::Mark::Prop(r, name) if matches!(name.as_str(), "CFrame" | "Focus" | "FieldOfView") => {
-                    doc.dom.get_by_ref(*r).is_some_and(|camera| camera.class == "Camera")
-                }
-                _ => false,
-            })
-        })
+        only_camera_motion(&self.game.doc, journal)
     }
 
     /// The selected parts (selected_parts) without copying them: the menu,
@@ -3582,17 +3589,6 @@ impl Editor {
         self.selection_set_shared().contains(&r)
     }
 
-    /// Whether every selected part has `prop` true (Lock / Anchor's checks).
-    pub(crate) fn selected_parts_all(&self, prop: &'static str) -> bool {
-        let mut info = self.selection_info_mut();
-        if let Some(&(_, v)) = info.all_true.iter().find(|(p, _)| *p == prop) {
-            return v;
-        }
-        let v = info.parts.iter().all(|r| matches!(self.game.doc.prop(*r, prop), Some(rbx_dom_weak::types::Variant::Bool(true))));
-        info.all_true.push((prop, v));
-        v
-    }
-
     /// The selection's material when every selected part shares one.
     pub(crate) fn selected_parts_material(&self) -> Option<u32> {
         let mut info = self.selection_info_mut();
@@ -3617,41 +3613,6 @@ impl Editor {
 
     pub fn selected_parts(&self) -> Vec<Ref> {
         (*self.selected_parts_shared()).clone()
-    }
-
-    fn walk_selected_parts(&self) -> Vec<Ref> {
-        let sel = &self.game.doc.selection;
-        if sel.is_empty() {
-            return Vec::new();
-        }
-        if sel.len() == 1 {
-            let r = sel[0];
-            let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
-                return Vec::new();
-            };
-            if inst.children().is_empty() {
-                return if self.game.scene.get(r).is_some() { vec![r] } else { Vec::new() };
-            }
-        }
-        let mut out = Vec::with_capacity(sel.len());
-        let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(sel.len(), Default::default());
-        for &r in sel {
-            let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
-                continue;
-            };
-            if self.game.scene.get(r).is_some() && seen.insert(r) {
-                out.push(r);
-            }
-            if !inst.children().is_empty() {
-                for d in self.game.doc.dom.descendants_of(r) {
-                    let dr = d.referent();
-                    if dr != r && self.game.scene.get(dr).is_some() && seen.insert(dr) {
-                        out.push(dr);
-                    }
-                }
-            }
-        }
-        out
     }
 
     /// Bounding box (min, max) of the selected parts and Attachments (an
@@ -3727,7 +3688,7 @@ impl Editor {
 
 impl Editor {
     /// Returns true when the clip needs first refusal on the default grid key.
-    fn shortcuts(&mut self, ctx: &egui::Context) -> bool {
+    pub(crate) fn shortcuts(&mut self, ctx: &egui::Context) -> bool {
         // Don't fire editor/play shortcuts while the Customize Shortcuts dialog is open.
         if self.plugin_bar.shortcuts.open {
             crate::anim_editor::shortcuts::block(ctx);
@@ -3825,17 +3786,25 @@ impl Editor {
         for a in std::mem::take(&mut self.harness.ui_due) {
             self.ui_action(ctx, &a);
         }
-        // When an in-app multi-client window owns keyboard focus, keep all
-        // non-global shortcuts (1/2/3/4 tools, F focus, Del, etc.) for that
-        // Client rather than firing Studio editor shortcuts on the Server.
-        if self.game.is_multi_window() && self.game.focused_play_client().is_some() {
+        // When an in-app multi-client window owns keyboard focus, its keys are
+        // the game's (1/2/3/4, F, …). Delete and Rename act on what is selected
+        // there while a tool is picked or the Explorer was used last.
+        let client = self.game.focused_play_client().filter(|_| self.game.is_multi_window());
+        let client_keys = client.is_some();
+        let typing = client
+            .and_then(|idx| self.game.play.as_ref()?.client_windows.get(idx))
+            .is_some_and(|w| w.gui.focus.is_some());
+        if client_keys && (typing || !(self.game.studio_tool || self.explorer.focused)) {
             crate::anim_editor::shortcuts::block(ctx);
             return false;
         }
 
         // Unified built-in shortcut pass (menus + viewport/editor/tools), ordered
         // most-modifiers-first so custom multi-modifier bindings always win.
-        let non_global = self.ui.shortcuts.non_global_bindings().to_vec();
+        let mut non_global = self.ui.shortcuts.non_global_bindings().to_vec();
+        if client_keys {
+            non_global.retain(|(_, a)| matches!(*a, "delete" | "rename"));
+        }
         let os_copy = self.ui.shortcuts.uses_os_clipboard_event("copy");
         let os_cut = self.ui.shortcuts.uses_os_clipboard_event("cut");
         let os_paste = self.ui.shortcuts.uses_os_clipboard_event("paste");
@@ -3857,6 +3826,7 @@ impl Editor {
         let viewport_busy = self.drag.is_some()
             || self.pinch_scale.is_some()
             || self.part_drag.is_some()
+            || self.client_tools.iter().any(|(_, v)| v.dragging())
             || ctx.input(|i| i.pointer.secondary_down() || i.pointer.middle_down());
         if viewport_busy || block_delete || self.ui.viewport_menu_pos.is_some() {
             crate::anim_editor::shortcuts::block(ctx);
@@ -3965,7 +3935,7 @@ impl Editor {
         }
 
         // Dispatch shortcuts registered by active programmable addons.
-        if !viewport_busy {
+        if !viewport_busy && !client_keys {
             let addon_cmds = self.ui.addon_host.commands();
             if !addon_cmds.is_empty() {
                 let addon_bindings = self.ui.shortcuts.addon_command_bindings(&addon_cmds);
@@ -4058,7 +4028,19 @@ impl Editor {
         }
     }
 
+    /// Runs an editor action; one about the selection runs on the DataModel in
+    /// front (src/play_tools.rs).
     pub fn run_action(&mut self, a: &str) {
+        if !crate::play_tools::acts_on_selection(a) {
+            return self.run_action_here(a);
+        }
+        if !self.act_view().supports(a) {
+            return self.warn("Not available for a client's instances");
+        }
+        self.in_front_view(|ed| ed.run_action_here(a));
+    }
+
+    fn run_action_here(&mut self, a: &str) {
         // A Terrain Editor Region tool has Copy, Cut, Paste, Duplicate and Delete.
         if self.native_tool_loaded(crate::plugin_host::builtin_suite::TERRAIN_EDITOR_ID)
             && self.terrain_ed.tool.is_some_and(crate::terrain_editor::Tool::is_region)
@@ -4153,7 +4135,7 @@ impl Editor {
         self.pinch_scale = None;
             self.part_drag = None;
             self.marquee = None;
-            if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
+            if self.roblox_draggers() {
                 self.lock_return_dragger = self.active_roblox_dragger_stem();
                 self.lock_return_tool = (self.tool != Tool::None).then_some(self.tool);
             } else {
@@ -4171,7 +4153,7 @@ impl Editor {
         }
         let prev_dragger = self.lock_return_dragger.take();
         let prev_tool = self.lock_return_tool.take();
-        if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
+        if self.roblox_draggers() {
             self.tool = prev_tool
                 .filter(|t| !matches!(t, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate | Tool::Lock))
                 .unwrap_or(Tool::None);
@@ -4181,7 +4163,7 @@ impl Editor {
                 }
             }
         } else {
-            let native_draggers = self.native_tool_loaded(crate::plugin_host::builtin_suite::DRAGGERS_ID);
+            let native_draggers = self.native_draggers();
             self.tool = match prev_tool {
                 Some(t)
                     if t != Tool::Lock
@@ -4260,6 +4242,7 @@ impl Editor {
                 self.flush_camera_state();
                 self.autosave.on_clean_exit();
                 self.disconnect_live_session();
+                self.game.close_effects();
                 crate::studio_settings::flush();
                 rustudio_core::rustudio_settings::flush();
                 #[cfg(target_arch = "wasm32")]
@@ -4288,6 +4271,7 @@ impl Editor {
         #[cfg(not(target_arch = "wasm32"))]
         self.flush_clip_scene();
         self.flush_camera_state();
+        self.game.close_effects();
         self.autosave.on_clean_exit();
         #[cfg(target_arch = "wasm32")]
         {
@@ -4342,14 +4326,12 @@ impl Editor {
     fn status_details(&mut self, ui: &mut egui::Ui) {
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             self.live_status_ui(ui);
-            let sel = self.game.doc.selection.len();
+            let sel = self.inspected_doc().selection.len();
             if let Some(s) = self.game.play_status() {
                 ui.label(RichText::new(format!("● {s}")).color(theme::error()).strong());
                 ui.separator();
             }
-            let tool_label = if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers)
-                && self.tool == Tool::None
-            {
+            let tool_label = if self.roblox_draggers() && self.tool == Tool::None {
                 self.active_roblox_dragger_label().unwrap_or(self.tool.label())
             } else {
                 self.tool.label()
@@ -4502,6 +4484,18 @@ impl Editor {
     }
 
     fn confirm_ui(&mut self, ctx: &egui::Context) {
+        if let Some(what) = &self.game.play_failure {
+            let mut is_read = false;
+            egui::Modal::new(egui::Id::new("play_failure")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(RichText::new("The playtest crashed").strong());
+                ui.label(what);
+                is_read = ui.button("OK").clicked();
+            });
+            if is_read {
+                self.game.play_failure = None;
+            }
+        }
         if let Some(pending) = self.confirm_saving.clone() {
             let still_waiting = match pending.kind {
                 WaitSaveKind::CloudUpload => self.cloud_upload_pending(),
@@ -4656,6 +4650,13 @@ impl Editor {
             }
         }
     }
+}
+
+/// Draws a client's tab as in a panel window of its own.
+#[cfg(test)]
+pub(crate) fn draw_popped_client(ed: &mut Editor, ui: &mut egui::Ui, client_id: u64) {
+    let mut viewer = Viewer { ed, window: Some("client"), single_leaf: true, windows: &[] };
+    viewer.ui(ui, &mut Tab::PlayClient(client_id));
 }
 
 struct Viewer<'a> {
@@ -4891,14 +4892,7 @@ impl TabViewer for Viewer<'_> {
                         d.insert_temp(key, zones);
                     });
                 }
-                self.ed.game.render_client_window_opts(
-                    ui,
-                    idx,
-                    self.ed.harness.run.started,
-                    self.ed.ui.play_client_frame_dt,
-                    is_focused,
-                    in_app,
-                );
+                self.ed.client_view_ui(ui, idx, is_focused, in_app);
             }
             Tab::Explorer if self.window.is_none() => self.ed.docked_panel(ui, *tab, Editor::explorer_ui),
             Tab::Explorer => self.ed.explorer_ui(ui),
@@ -4908,6 +4902,7 @@ impl TabViewer for Viewer<'_> {
             Tab::Output => self.ed.output_ui(ui),
             Tab::Drafts => self.ed.drafts_panel_ui(ui),
             Tab::Bytecode => self.ed.bytecode_panel_ui(ui),
+            Tab::ReShade => self.ed.reshade_panel_ui(ui),
             Tab::AvatarSettings => self.ed.avatar_settings_ui(ui),
             Tab::TerrainEditor => self.ed.terrain_editor_ui(ui),
             Tab::Plugin(n) => self.ed.plugin_widget_ui(ui, *n),
@@ -6065,6 +6060,8 @@ impl eframe::App for RustudioApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.ed.playtest_close(ctx);
         // eframe can run logic without a UI pass when the root is hidden.
         if ctx.input(|i| i.viewport().visible() == Some(false)) {
             Self::tick_plugins(&mut self.ed, &mut self.last_plugin_tick, Instant::now());
@@ -6383,6 +6380,18 @@ impl RustudioApp {
         }
     }
 
+    /// `--playtest-only`, and Play ended while the window was hidden (closed
+    /// from the taskbar): no frame comes to end the run.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn hidden_playtest_over(&mut self) -> bool {
+        let ed = &mut self.ed;
+        let over = ed.harness.run.playtest_over(&ed.game);
+        if let Some(ctx) = self.egui_ctx.as_ref().filter(|_| over) {
+            ed.finish_run(ctx, "playtest-end");
+        }
+        over
+    }
+
     /// The simulation part of a frame, with nothing drawn: Play steps with no
     /// keys held (the window lost focus), Team Create applies what arrived.
     fn hidden_tick(&mut self, now: Instant) -> Option<Instant> {
@@ -6679,7 +6688,8 @@ impl RustudioApp {
                     .dropped_files
                     .iter()
                     .map(|f| f.path().to_path_buf())
-                    .filter(|p| !p.as_os_str().is_empty())
+                    // (a playtest window opens and imports nothing)
+                    .filter(|p| !p.as_os_str().is_empty() && !ed.harness.run.playtest_only)
                     .collect()
             });
             let drop_pos = (!dropped.is_empty()).then(|| crate::wayland_dnd::drop_cursor_pos(&ctx)).flatten();
@@ -6721,6 +6731,7 @@ impl RustudioApp {
         }
         ed.hud = HudStats::default();
         ed.game.poll_assets();
+        ed.tick_effects(&ctx);
         ed.poll_pending_decal_replaces();
         ed.flush_output_changes();
         self.watchdog.stage("asset polling", "Play tick: scripts/physics");
@@ -6728,6 +6739,7 @@ impl RustudioApp {
         if play_starting {
             ctx.request_repaint();
         }
+        ed.sync_play_tools();
         if ed.game.play.is_some() && !rustudio_core::profiler::pixel_inspect::freeze_frame() {
             ed.game.pre_capture_focused_client_input(&ctx);
             let step = ed.game.play_step(dt);
@@ -6826,7 +6838,7 @@ impl RustudioApp {
                 ed.project_choice = None;
             }
         }
-        ed.sync_explorer_to_selection();
+        ed.in_inspected_view(Editor::sync_explorer_to_selection);
         {
             let _p = rustudio_core::bench::scope("scene_sync");
             ed.game.scene.sync(&mut ed.game.doc);
@@ -6856,7 +6868,7 @@ impl RustudioApp {
             for t in popped {
                 if self.dock.find_tab(&t).is_none()
                     && native_tab_enabled(t, &self.ed)
-                    && !matches!(t, Tab::AvatarSettings | Tab::TerrainEditor | Tab::Toolbox | Tab::AssetManager | Tab::FileSync | Tab::Assistant | Tab::Generator | Tab::ControllerEmulator | Tab::Bytecode)
+                    && !matches!(t, Tab::AvatarSettings | Tab::TerrainEditor | Tab::Toolbox | Tab::AssetManager | Tab::FileSync | Tab::Assistant | Tab::Generator | Tab::ControllerEmulator | Tab::Bytecode | Tab::ReShade)
                 {
                     crate::panels::place(&mut self.dock, t, &self.panels.homes);
                 }
@@ -7334,6 +7346,7 @@ impl RustudioApp {
             (Tab::Output, "Output"),
             (Tab::Drafts, "Drafts"),
             (Tab::Bytecode, "Bytecode"),
+            (Tab::ReShade, "ReShade Effects"),
             (Tab::AvatarSettings, "Avatar Settings"),
             (Tab::TerrainEditor, "Terrain Editor"),
             (Tab::Toolbox, "Toolbox"),
@@ -7407,8 +7420,10 @@ impl RustudioApp {
         ed.finish_grid_shortcut(&ctx, deferred_grid);
         ed.draw_edit_fly_pad(&ctx);
         ed.ui.space.settings_ui(&ctx);
-        ed.number_sequence_editor_ui(&ctx);
-        ed.color_sequence_editor_ui(&ctx);
+        ed.in_inspected_view(|ed| {
+            ed.number_sequence_editor_ui(&ctx);
+            ed.color_sequence_editor_ui(&ctx);
+        });
         ed.insert_popup_ui(&ctx);
         ed.script_global_find_ui(&ctx);
         ed.about_ui(&ctx);
@@ -7849,7 +7864,7 @@ impl RustudioApp {
         #[cfg(not(target_arch = "wasm32"))]
         ed.export_jobs.modal(&ctx, rustudio_core::rustudio_settings::mobile_ui());
         finish_mobile_ime_and_clipboard(&ctx);
-        if ed.game.is_play_starting() {
+        if ed.game.is_play_starting() && !ed.harness.run.no_ui {
             let screen = ctx.content_rect();
             let mobile = rustudio_core::rustudio_settings::mobile_ui();
             let compact = mobile && screen.height() > screen.width();
@@ -8125,7 +8140,13 @@ impl RustudioApp {
             .frame(egui::Frame::new().fill(theme::bg()))
             .show(ui, |ui| {
                 let _p = rustudio_core::bench::scope("viewport");
-                ed.viewport_ui(ui);
+                // --playtest-only shows the game alone: a plain frame, not the
+                // edit view, before Play starts and once it has ended.
+                if ed.harness.run.playtest_only && ed.game.play.is_none() {
+                    ed.game.viewport_rect = ui.available_rect_before_wrap();
+                } else {
+                    ed.viewport_ui(ui);
+                }
             });
         // Open plugin widgets as fixed panels over the view (no dock here).
         if ed.game.play.is_none() {
@@ -8179,7 +8200,7 @@ impl Editor {
                         self.ui.server_client_count = n.min(8) as u8;
                         self.start_play_multi(n);
                     } else {
-                        let clients = rustudio_core::rustudio_settings::clients();
+                        let clients = if self.harness.run.playtest_only { 1 } else { rustudio_core::rustudio_settings::clients() };
                         if clients > 1 {
                             self.ui.run_type = crate::studio_ui::RunType::ServerClients;
                             self.ui.server_client_count = clients.min(8) as u8;
@@ -8291,6 +8312,94 @@ pub struct SelectionInfo {
     material: Option<Option<u32>>,
     /// Cached world AABB of the selection while not playing.
     bounds: Option<Option<(Vec3, Vec3)>>,
+}
+
+impl SelectionInfo {
+    /// `cell` brought up to date with the document, its scene and its
+    /// selection first.
+    pub(crate) fn current<'a>(
+        cell: &'a std::cell::RefCell<Self>,
+        doc: &Document,
+        scene: &rustudio_render::scene::Scene,
+    ) -> std::cell::RefMut<'a, Self> {
+        let key = (doc.id, scene.doc_id, scene.parts.len());
+        let journal = doc.journal_end();
+        let mut info = cell.borrow_mut();
+        let same_parts = info.scene == Some(key) && info.selection == doc.selection;
+        if !same_parts || (info.journal != journal && !only_camera_motion(doc, info.journal)) {
+            *info = Self {
+                scene: Some(key),
+                selection: doc.selection.clone(),
+                parts: std::rc::Rc::new(walk_selected_parts(doc, scene)),
+                ..Default::default()
+            };
+        }
+        info.journal = journal;
+        info
+    }
+
+    pub(crate) fn parts(&self) -> std::rc::Rc<Vec<Ref>> {
+        self.parts.clone()
+    }
+
+    /// Whether every selected part has `prop` true (Lock / Anchor's checks).
+    pub(crate) fn all(&mut self, doc: &Document, prop: &'static str) -> bool {
+        if let Some(&(_, v)) = self.all_true.iter().find(|(p, _)| *p == prop) {
+            return v;
+        }
+        let v = self
+            .parts
+            .iter()
+            .all(|r| matches!(doc.prop(*r, prop), Some(rbx_dom_weak::types::Variant::Bool(true))));
+        self.all_true.push((prop, v));
+        v
+    }
+}
+
+fn only_camera_motion(doc: &Document, journal: u64) -> bool {
+    doc.marks_since(journal).is_some_and(|marks| {
+        marks.iter().all(|mark| match mark {
+            doc::Mark::Prop(r, name) if matches!(name.as_str(), "CFrame" | "Focus" | "FieldOfView") => {
+                doc.dom.get_by_ref(*r).is_some_and(|camera| camera.class == "Camera")
+            }
+            _ => false,
+        })
+    })
+}
+
+fn walk_selected_parts(doc: &Document, scene: &rustudio_render::scene::Scene) -> Vec<Ref> {
+    let sel = &doc.selection;
+    if sel.is_empty() {
+        return Vec::new();
+    }
+    if sel.len() == 1 {
+        let r = sel[0];
+        let Some(inst) = doc.dom.get_by_ref(r) else {
+            return Vec::new();
+        };
+        if inst.children().is_empty() {
+            return if scene.get(r).is_some() { vec![r] } else { Vec::new() };
+        }
+    }
+    let mut out = Vec::with_capacity(sel.len());
+    let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(sel.len(), Default::default());
+    for &r in sel {
+        let Some(inst) = doc.dom.get_by_ref(r) else {
+            continue;
+        };
+        if scene.get(r).is_some() && seen.insert(r) {
+            out.push(r);
+        }
+        if !inst.children().is_empty() {
+            for d in doc.dom.descendants_of(r) {
+                let dr = d.referent();
+                if dr != r && scene.get(dr).is_some() && seen.insert(dr) {
+                    out.push(dr);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Studio's Insert Object / UI-tab default properties for GUI classes and UI

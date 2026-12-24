@@ -7030,10 +7030,10 @@ mod tests {
 
     #[test]
     fn needed_downloads_go_before_preloads_which_keep_slots_free() {
-        let scheduler = Scheduler {
+        let scheduler = Arc::new(Scheduler {
             state: Mutex::new(Queues::default()),
             changed: Condvar::new(),
-        };
+        });
         let order = Arc::new(Mutex::new(Vec::new()));
         let note = |what: &'static str| {
             let order = order.clone();
@@ -7054,26 +7054,25 @@ mod tests {
             assert_eq!(priority, Priority::Preload);
             job();
         }
-        std::thread::scope(|scope| {
-            let (send, receive) = channel();
-            let scheduler = &scheduler;
-            scope.spawn(move || {
-                let (job, priority) = scheduler.next();
+        // (The one worker from here on: with two, either may get a job.)
+        let (send, receive) = channel();
+        let worker = scheduler.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (job, priority) = worker.next();
                 job();
                 send.send(priority).unwrap();
-            });
-            assert!(
-                receive.recv_timeout(Duration::from_millis(200)).is_err(),
-                "a fifth preload started while four were running"
-            );
-            // A needed download still goes through at once.
-            scheduler.push(Priority::Needed, note("needed-late"));
-            let (job, priority) = scheduler.next();
-            assert_eq!(priority, Priority::Needed);
-            job();
-            scheduler.finished(Priority::Preload);
-            assert_eq!(receive.recv_timeout(Duration::from_secs(5)).unwrap(), Priority::Preload);
+            }
         });
+        assert!(
+            receive.recv_timeout(Duration::from_millis(200)).is_err(),
+            "one more preload started while {MAX_PRELOAD_DOWNLOADS} were running"
+        );
+        // A needed download still goes through at once.
+        scheduler.push(Priority::Needed, note("needed-late"));
+        assert_eq!(receive.recv_timeout(Duration::from_secs(5)).unwrap(), Priority::Needed);
+        scheduler.finished(Priority::Preload);
+        assert_eq!(receive.recv_timeout(Duration::from_secs(5)).unwrap(), Priority::Preload);
         assert_eq!(order.lock().unwrap().len(), MAX_PRELOAD_DOWNLOADS + 3);
     }
 

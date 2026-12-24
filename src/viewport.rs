@@ -33,6 +33,10 @@ pub(crate) fn gizmo_color(axis: usize) -> Color32 {
 
 const HOVER_COLOR: Color32 = Color32::from_rgb(255, 214, 92);
 
+fn color_rgba(c: Color32) -> [f32; 4] {
+    [c.r(), c.g(), c.b(), c.a()].map(|v| v as f32 / 255.0)
+}
+
 fn selection_sig(sel: &[Ref]) -> (usize, u64) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -660,15 +664,19 @@ impl Editor {
         }
         let r = self.game.gui.object_at(p)?;
         let doc = &self.game.doc;
+        let mut in_screen_gui = false;
         let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
         while let Some(a) = cur.filter(|a| a.is_some()) {
             let inst = doc.dom.get_by_ref(a)?;
-            if inst.class == "ScreenGui" {
-                return Some(r);
+            match inst.class.as_str() {
+                "ScreenGui" => in_screen_gui = true,
+                // Roblox's own interface over a running client is not the place's.
+                "CoreGui" => return None,
+                _ => {}
             }
             cur = Some(inst.parent());
         }
-        None
+        in_screen_gui.then_some(r)
     }
 
     /// Fly speed multiplier over the base step, Studio's rule:
@@ -843,7 +851,7 @@ impl Editor {
         Some(next_locked)
     }
 
-    fn hover_pick(&mut self, ctx: &egui::Context, rect: Rect, point: Pos2, raw: bool) -> Option<Ref> {
+    pub(crate) fn hover_pick(&mut self, ctx: &egui::Context, rect: Rect, point: Pos2, raw: bool) -> Option<Ref> {
         let lock_tool = self.tool == Tool::Lock;
         let key = HoverKey {
             mesh_generation: rustudio_core::assets::mesh_generation(),
@@ -955,7 +963,7 @@ impl Editor {
     /// Screen-space handle shapes for the active tool, sorted back-to-front by
     /// camera-space depth so closer handles always paint on top of farther ones
     /// (never drawing a back-facing up/down handle over a closer horizontal handle).
-    fn handles(&self, rect: Rect) -> Vec<(Handle, Vec<Pos2>)> {
+    pub(crate) fn handles(&self, rect: Rect) -> Vec<(Handle, Vec<Pos2>)> {
         let mut with_depth = if self.tool == Tool::Transform {
             [Tool::Move, Tool::Scale, Tool::Rotate]
                 .into_iter()
@@ -1050,7 +1058,7 @@ impl Editor {
         out
     }
 
-    fn handle_at(&self, rect: Rect, handles: &[(Handle, Vec<Pos2>)], p: Pos2) -> Option<Handle> {
+    pub(crate) fn handle_at(&self, rect: Rect, handles: &[(Handle, Vec<Pos2>)], p: Pos2) -> Option<Handle> {
         self.handle_at_excluding(rect, handles, p, None)
     }
 
@@ -2364,8 +2372,11 @@ impl Editor {
         };
         self.game.viewport_rect = rect;
         self.game.native_safe_insets = crate::android_bridge::play_safe_insets_for(ui.ctx());
-        if self.game.play.is_some() && !self.game.is_multi_window() {
-            self.game.drain_play_clients_for_render(None);
+        if self.game.play.is_some() {
+            if !self.game.is_multi_window() {
+                self.game.drain_play_clients_for_render(None);
+            }
+            self.prune_play_selection();
         }
         rustudio_render::grass_temporal::tick(&mut self.game.cam, ui.ctx());
         let selector = self.view_selector_rect(ui.ctx(), rect);
@@ -2505,6 +2516,9 @@ impl Editor {
         // While playing (the client's view), the mouse and keys belong to the
         // game: its camera scripts turn and zoom the view.
         let driving = self.game.play_game_input();
+        // A tool picked while the client is shown has the left button there;
+        // the keyboard, the wheel and the right button stay the game's.
+        let tool_in_play = driving && !immersive && !inspecting_pixel && self.game.studio_tool_active(None);
         let wheel = crate::game_view::wheel_events(&ctx);
         let notches: f32 = wheel.iter().sum();
         if !driving && (self.game.game_grab.is_some() || self.game.game_cursor_hidden) {
@@ -2743,6 +2757,9 @@ impl Editor {
                 self.game.cam.pitch.to_bits(),
             )
         });
+        if tool_in_play {
+            cam_rotating = ctx.input(|i| i.pointer.secondary_down());
+        }
         let hover_handle = if self.drag.is_none() && !cam_rotating {
             pointer.and_then(|p| self.handle_at(rect, &handles, p))
         } else {
@@ -2752,7 +2769,7 @@ impl Editor {
         // while rotating/orbiting the camera, nor on touchscreens where fingers
         // don't hover and dragging the camera would otherwise flash hover
         // highlights over every part under the thumb.)
-        let in_play = driving;
+        let in_play = driving && !tool_in_play;
         let touch_ui = cfg!(any(target_os = "android", target_os = "ios"))
             || rustudio_core::rustudio_settings::mobile_ui()
             || rustudio_core::rustudio_settings::touch_device();
@@ -2937,13 +2954,7 @@ impl Editor {
         if !held && !pressed {
             self.plugin_ui.press_taken = false;
         }
-        // Gizmo handles on a part selected in Explorer stay usable even in
-        // Client Play view (including Alt+Scale), without sending a game click underneath them.
-        let over_handle = self.drag.is_some()
-            || (self.tool != Tool::None
-                && self.weld_place.is_none()
-                && pointer.is_some_and(|p| self.handle_at(rect, &handles, p).is_some()));
-        let in_game = self.game.game_viewport(ui, rect, &resp, gui_took || over_handle) || plugin_took;
+        let in_game = (self.game.game_viewport(ui, rect, &resp, gui_took) && !tool_in_play) || plugin_took;
         if let Some(Some(p0)) = self.weld_place {
             let valid = self.game.doc.exists(p0)
                 && self
@@ -3049,18 +3060,7 @@ impl Editor {
             && self.terrain_brush_ui(&ctx, rect, &resp, pointer, &painter);
         let brushing = native_plugin_blocked || terrain_brushing;
 
-        if self.part_drag.is_some() {
-            for (key, tilt) in [(egui::Key::R, false), (egui::Key::T, true)] {
-                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
-                    self.rotate_part_drag(tilt);
-                }
-            }
-        }
-        if self.part_drag.is_some() || self.drag.is_some() {
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::H)) {
-                crate::part_drag::HOTKEY_HELP_HIDDEN.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
+        self.drag_keys(&ctx);
         // Studio Shift+C toggles Snap to Parts; Shift+X toggles Grid Snap;
         // plain C toggles Comment Cursor (Roblox Studio's Toggle Comment Cursor).
         if !ctx.egui_wants_keyboard_input() && !self.plugin_ui.has_text_focus() && !driving {
@@ -3260,6 +3260,7 @@ impl Editor {
         if pressed
             && !has_raw_touch
             && resp.is_pointer_button_down_on()
+            && !in_play
             && !customizing
             && !gui_gizmo_took
             && !matches!(self.tool, Tool::None | Tool::Lock)
@@ -3281,6 +3282,7 @@ impl Editor {
             }
         }
         if resp.drag_started_by(PointerButton::Primary)
+            && !in_play
             && !customizing
             && !gui_gizmo_took
             && !matches!(self.tool, Tool::None | Tool::Lock)
@@ -3327,19 +3329,8 @@ impl Editor {
                         self.mobile_ui.long_press = None;
                         crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
                     }
-                } else if self.screen_gui_at(p).is_some() {
-                    // A ScreenGui object under the pointer blocks 3D part drag /
-                    // 3D marquee (UIEditor handles GUI dragging when active).
-                    // SurfaceGuis / BillboardGuis on parts don't: the part under
-                    // them still drags and hovers.
-                } else if matches!(self.tool, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate | Tool::Transform)
-                    && self.start_part_drag(rect, p, ctrl || shift)
-                {
-                    // Studio: pressing on a part and dragging moves it (src/part_drag.rs).
                 } else {
-                    self.marquee = Some(p);
-                    self.marquee_base = if ctrl || shift { self.game.doc.selection.clone() } else { Vec::new() };
-                    self.marquee_centres.begin_drag(&self.marquee_base);
+                    self.begin_body_drag(rect, p, ctrl || shift);
                 }
             }
         }
@@ -3352,21 +3343,7 @@ impl Editor {
                 .or_else(|| ctx.input(|i| i.pointer.interact_pos()))
                 .or_else(|| self.drag.as_ref().map(|d| d.primary_last_pos));
             if let Some(p) = drag_pos {
-                if self.drag.as_ref().is_some_and(|d| d.primary_touch.is_none()) {
-                    self.update_drag_with_modifiers(rect, p, ctrl, alt, shift);
-                } else if let Some(d) = self.part_drag.as_mut() {
-                    // Shift held: no grid snapping (DraggerContext.shouldGridSnap).
-                    d.shift = shift;
-                    // Alt held: keep the starting orientation (no Align Dragged Objects).
-                    d.alt = alt;
-                    self.update_part_drag(rect, p);
-                } else if let Some(start) = self.marquee {
-                    // Studio highlights what the box holds while it is dragged.
-                    // From 3 px of mouse travel (DragSelector.updateDrag).
-                    if (p - start).length() >= mech::DRAG_SELECT_MIN_PX {
-                        self.marquee_pick_live(rect, Rect::from_two_pos(start, p));
-                    }
-                }
+                self.drag_tools_to(rect, p, ctrl, alt, shift);
             }
         }
         let mut suppress_click_after_long_press = false;
@@ -3887,22 +3864,11 @@ impl Editor {
         // camera rotation while holding LMB can fire `drag_stopped_by(Primary)` in
         // egui even though LMB is still held down).
         if !primary_down && (mouse_drag_active || self.marquee.is_some() || self.part_drag.is_some()) {
-            if mouse_drag_active {
-                self.finish_drag();
+            if self.part_drag.is_some() && !self.mobile_ui.viewport_touches.is_empty() {
+                self.mobile_ui.suppress_look_until_no_touches = true;
+                self.mobile_ui.look_touch = None;
             }
-            if self.part_drag.is_some() {
-                self.finish_part_drag();
-                if !self.mobile_ui.viewport_touches.is_empty() {
-                    self.mobile_ui.suppress_look_until_no_touches = true;
-                    self.mobile_ui.look_touch = None;
-                }
-            }
-            if let Some(start) = self.marquee.take() {
-                self.marquee_centres.clear_live_query();
-                if let Some(end) = ctx.input(|i| i.pointer.interact_pos()) {
-                    self.marquee_select(rect, Rect::from_two_pos(start, end));
-                }
-            }
+            self.release_tools(rect, ctx.input(|i| i.pointer.interact_pos()));
         }
         let primary_clicked = resp.clicked_by(PointerButton::Primary);
         let click_pointer = if touch_look_mode {
@@ -4043,29 +4009,7 @@ impl Editor {
             if let Some(p) = click_pointer {
                 self.mobile_ui.context_popover = None;
                 self.mobile_ui.open_dropdown = None;
-                // A ScreenGui object under the cursor is picked first, as in Studio.
-                // SurfaceGuis / BillboardGuis on parts fall through to 3D part selection.
-                // Alt+Click over overlapping ScreenGui objects cycles through the stack.
-                let gui_hit = if self.ui.show_gui {
-                    if alt {
-                        let stack = self.screen_guis_at(p);
-                        if stack.len() > 1 {
-                            let cur = self.game.doc.selection.last().copied();
-                            let next = cur
-                                .and_then(|c| stack.iter().position(|&r| r == c))
-                                .map(|i| stack[(i + 1) % stack.len()])
-                                .unwrap_or(stack[0]);
-                            Some(next)
-                        } else {
-                            self.screen_gui_at(p)
-                        }
-                    } else {
-                        self.screen_gui_at(p)
-                    }
-                } else {
-                    None
-                };
-                let hit = gui_hit.or_else(|| self.pick(rect, p, alt));
+                let hit = self.click_target(rect, p, alt);
                 let add_mode = ctrl
                     || shift
                     || (touch_look_mode
@@ -4082,27 +4026,13 @@ impl Editor {
                 if touch_look_mode {
                     self.mobile_ui.last_tap = Some((rustudio_core::time::Instant::now(), p, hit));
                 }
-                match (hit, add_mode) {
-                    (Some(r), true) => {
-                        if let Some(pos) = self.game.doc.selection.iter().position(|s| *s == r) {
-                            self.game.doc.selection.remove(pos);
-                        } else {
-                            self.game.doc.selection.push(r);
-                        }
-                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
-                    }
-                    (Some(r), false) => {
-                        self.select(vec![r]);
-                        if is_double_tap {
-                            self.focus_selection();
-                            self.mobile_ui.last_tap = None;
-                            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
-                        } else {
-                            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
-                        }
-                    }
-                    (None, false) => self.game.doc.selection.clear(),
-                    (None, true) => {}
+                self.select_clicked(hit, add_mode);
+                if is_double_tap && !add_mode && !tool_in_play {
+                    self.focus_selection();
+                    self.mobile_ui.last_tap = None;
+                    crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
+                } else if hit.is_some() {
+                    crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
                 }
             }
         }
@@ -4112,6 +4042,7 @@ impl Editor {
         // in Desktop UI mode, egui's desktop context menu handles RMB.
         if mobile_on {
             if resp.clicked_by(PointerButton::Secondary)
+                && !driving
                 && self.game.look_grab.is_none()
                 && !self.game.look_grab_ended
                 && !customizing
@@ -4145,33 +4076,15 @@ impl Editor {
         // ------------------------------------------------------- overlays
         self.game.scene.sync(&mut self.game.doc);
         let _overlays = rustudio_core::bench::scope("viewport_overlays");
-        let gpu_px_per_pt = self
-            .game
-            .renderer
-            .as_ref()
-            .and_then(|r| r.display_size())
-            .filter(|_| self.game.render_state.is_some())
-            .map(|size| size[0] as f32 / rect.width().max(1.0));
+        let gpu_px_per_pt = self.gpu_px_per_pt(rect, None);
         let mut gpu_sel: Option<(std::rc::Rc<Vec<Ref>>, [f32; 4], f32)> = None;
         let mut gpu_hover: Option<([f32; 4], f32)> = None;
-        let color_rgba = |c: Color32| [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, c.a() as f32 / 255.0];
         // Comparison captures show the scene alone (clean_view).
         // When a hosted native plugin draws its own per-part/joint selection
         // adornments (e.g. Animation Editor), suppress Studio's whole-model outline.
         let suppress_studio_selection = self.native_plugins_suppress_selection();
         if !self.clean_view && !suppress_studio_selection {
-            let _s = rustudio_core::bench::scope("vp_selection_outline");
-            if let Some(px_per_pt) = gpu_px_per_pt {
-                let refs = self.selected_parts_shared();
-                let stroke_px = crate::studio_settings::selection_outline_px();
-                if stroke_px > 0.0 && !refs.is_empty() {
-                    let col = crate::studio_settings::color("Studio", "Select Color", theme::select());
-                    gpu_sel = Some((refs, color_rgba(col), (stroke_px * px_per_pt).max(0.5)));
-                }
-                self.draw_primary_part_boxes(&painter, rect);
-            } else {
-                self.draw_selection(&painter, rect);
-            }
+            gpu_sel = self.draw_selection_outline(&painter, rect, gpu_px_per_pt);
         }
         if let Some(pick) = self.props.ref_pick.as_ref() {
             let msg = if cfg!(any(target_os = "android", target_os = "ios")) || rustudio_core::rustudio_settings::mobile_ui() {
@@ -4286,90 +4199,18 @@ impl Editor {
                     || suppress_studio_selection
                     || !self.selection_contains(h))
         }) {
-            let _s = rustudio_core::bench::scope("vp_hover_outline");
-            self.sync_hover_refs(h);
-            let stroke_color = if self.tool == Tool::Lock {
-                if self.is_lock_target_locked(h) {
-                    Color32::from_rgb(245, 130, 56)
-                } else {
-                    Color32::from_rgb(66, 170, 255)
-                }
-            } else if weld_pick {
-                Color32::from_rgb(80, 196, 255)
-            } else {
-                crate::studio_settings::color("Studio", "Hover Over Color", theme::hover_3d())
-            };
-            let stroke_px = if self.tool == Tool::Lock || weld_pick {
-                crate::studio_settings::hover_outline_px().max(2.0)
-            } else {
-                crate::studio_settings::hover_outline_px()
-            };
-            if let Some(px_per_pt) = gpu_px_per_pt {
-                if stroke_px > 0.0 && !self.hover_outline_refs.1.is_empty() {
-                    gpu_hover = Some((color_rgba(stroke_color), (stroke_px * px_per_pt).max(0.5)));
-                }
-            } else {
-                const HOVER_OUTLINE_MAX_PARTS: usize = 256;
-                let stroke = Stroke::new(stroke_px, stroke_color);
-                if self.hover_outline_refs.1.len() > HOVER_OUTLINE_MAX_PARTS {
-                    let mut lo = Vec3::splat(f32::INFINITY);
-                    let mut hi = Vec3::splat(f32::NEG_INFINITY);
-                    let mut found = false;
-                    for &r in &self.hover_outline_refs.1 {
-                        if let Some(p) = self.game.scene.get(r) {
-                            let (mn, mx) = part_aabb(p);
-                            lo = lo.min(mn);
-                            hi = hi.max(mx);
-                            found = true;
-                        }
-                    }
-                    if found {
-                        let xf = Xform { pos: (lo + hi) * 0.5, rot: Mat3::IDENTITY };
-                        self.draw_box(&painter, rect, &xf, hi - lo, stroke);
-                    }
-                } else {
-                    let refs = std::mem::take(&mut self.hover_outline_refs.1);
-                    self.draw_outline_union(&painter, rect, &refs, stroke, false);
-                    self.hover_outline_refs.1 = refs;
-                }
-            }
+            gpu_hover = self.draw_hover(&painter, rect, h, weld_pick, gpu_px_per_pt);
         }
-        if gpu_sel.is_some() || gpu_hover.is_some() || gpu_weld_p0.is_some() {
-            let mut gpu_outlines: Vec<rustudio_render::highlight::HighlightDrawRef<'_>> = Vec::with_capacity(3);
-            if let Some((ref refs, outline, outline_px)) = gpu_sel {
-                gpu_outlines.push(rustudio_render::highlight::HighlightDrawRef {
-                    items: refs,
-                    fill: [0.0; 4],
-                    outline,
-                    on_top: true,
-                    outline_px,
-                    include_invisible: true,
-                });
-            }
-            if let Some((ref refs, outline, outline_px)) = gpu_weld_p0 {
-                gpu_outlines.push(rustudio_render::highlight::HighlightDrawRef {
-                    items: refs,
-                    fill: [0.0; 4],
-                    outline,
-                    on_top: true,
-                    outline_px,
-                    include_invisible: true,
-                });
-            }
-            if let Some((outline, outline_px)) = gpu_hover {
-                gpu_outlines.push(rustudio_render::highlight::HighlightDrawRef {
-                    items: &self.hover_outline_refs.1,
-                    fill: [0.0; 4],
-                    outline,
-                    on_top: true,
-                    outline_px,
-                    include_invisible: true,
-                });
-            }
-            if let (Some(r), Some(rs)) = (self.game.renderer.as_mut(), self.game.render_state.as_ref()) {
-                r.draw_highlights_borrowed(rs, &gpu_outlines);
-            }
-        }
+        let hover_refs = std::mem::take(&mut self.hover_outline_refs.1);
+        self.draw_gpu_outlines(
+            None,
+            [
+                gpu_sel.as_ref().map(|(refs, c, px)| (refs.as_slice(), *c, *px)),
+                gpu_weld_p0.as_ref().map(|(refs, c, px)| (refs.as_slice(), *c, *px)),
+                gpu_hover.map(|(c, px)| (hover_refs.as_slice(), c, px)),
+            ],
+        );
+        self.hover_outline_refs.1 = hover_refs;
         self.game.finish_pixel_inspect();
         self.game.poll_pixel_inspect(&ctx);
         // A free drag hides the handles (Studio draws only the pivot then).
@@ -4395,6 +4236,359 @@ impl Editor {
         } else {
             self.handles(rect)
         };
+        self.draw_tool_handles(&painter, rect, &handles, hover_handle, shift);
+        // Roblox Studio-style Lock Tool padlock cursor badge: closed padlock
+        // over locked parts (click to unlock), open padlock over unlocked parts
+        // (click to lock), neutral padlock over empty viewport space.
+        if self.tool == Tool::Lock
+            && !self.clean_view
+            && !in_game
+            && !picking_ref
+            && !customizing
+            && (!touch_ui || vm_active)
+            && !plugin_owns_viewport
+            && resp.hovered()
+        {
+            if let Some(p) = pointer {
+                self.draw_lock_badge(&ctx, &painter, rect, p);
+            }
+        }
+        // Native 2D GUI gizmos (hover/selection outlines, single & multi-select
+        // handles, rotation handle, AnchorPoint, snap/gap guides, rulers, and inline text).
+        if !self.clean_view {
+            self.draw_gui_gizmos(&ctx, &painter, rect, pointer);
+        }
+        if !self.clean_view && self.ui.addon_host.has_viewport_overlays() {
+            if self.game.play.is_some() || self.game.is_play_starting() {
+                self.ui.addon_host.render_viewport_overlays(
+                    &painter,
+                    rect,
+                    &self.game.cam,
+                    &self.game.scene,
+                );
+            } else {
+                self.ui.addon_host.with_doc(&self.game.doc, |h| {
+                    h.render_viewport_overlays(
+                        &painter,
+                        rect,
+                        &self.game.cam,
+                        &self.game.scene,
+                    );
+                });
+            }
+            self.apply_addon_doc_commands();
+        }
+        if !self.clean_view {
+            self.draw_marquee(&painter, pointer);
+            self.draw_drag_overlays(&painter, rect);
+        }
+        // Studio's Client Play view shows the game alone: no tool readout, axis
+        // compass or border; Server view and Run mode keep editing overlays.
+        if !driving && !self.clean_view {
+            let _s = rustudio_core::bench::scope("vp_view_selector");
+            self.draw_viewport_hud(ui, rect);
+            let author_name = self
+                .game
+                .account
+                .names()
+                .map(|(u, _)| u)
+                .unwrap_or_else(|| "Local".to_string());
+            let author_id = self.game.account.user_id().unwrap_or(0);
+            let is_live_tc = self.is_live_annotations_active();
+            if let Some(clicked_ref) = self.part_comments.draw_viewport_overlay(
+                ui,
+                rect,
+                &mut self.game.doc,
+                &self.game.cam,
+                &author_name,
+                author_id,
+                is_live_tc,
+            ) {
+                self.select(vec![clicked_ref]);
+            }
+            self.flush_annotation_rpcs();
+        }
+        if !self.clean_view {
+            self.draw_drag_hotkeys(&painter, rect);
+        }
+        // Paint CoreGui 2D ScreenGuis (floating plugin windows, dialogs, menus)
+        // above Studio's 3D gizmos, selection boxes, and ViewCube, matching
+        // Roblox Studio's layer order.
+        if !immersive && !playing && show_gui {
+            self.plugin_ui.flush_core_gui(&painter);
+        }
+        self.game.draw_pixel_inspect_overlay(&ctx, &painter, rect, pointer);
+        // A Toolbox card dragged here: preview and drop (src/toolbox/glue.rs).
+        if !driving
+            && self.native_tool_loaded(crate::plugin_host::builtin_suite::TOOLBOX_ID)
+        {
+            self.toolbox_viewport_drop(ui, rect, &resp);
+        }
+    }
+
+    /// The keys a running drag takes: R / T turn and tilt what a free drag
+    /// carries, H hides the key hints.
+    pub(crate) fn drag_keys(&mut self, ctx: &egui::Context) {
+        if self.part_drag.is_some() {
+            for (key, tilt) in [(egui::Key::R, false), (egui::Key::T, true)] {
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
+                    self.rotate_part_drag(tilt);
+                }
+            }
+        }
+        if (self.part_drag.is_some() || self.drag.is_some())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::H))
+        {
+            crate::part_drag::HOTKEY_HELP_HIDDEN.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// A left drag that began off the handles: the part under `p` is carried
+    /// along (src/part_drag.rs), else a selection box starts. `add` keeps
+    /// what is selected.
+    pub(crate) fn begin_body_drag(&mut self, rect: Rect, p: Pos2, add: bool) {
+        // A ScreenGui object under the pointer blocks 3D part drag /
+        // 3D marquee (UIEditor handles GUI dragging when active).
+        // SurfaceGuis / BillboardGuis on parts don't: the part under
+        // them still drags and hovers.
+        if self.screen_gui_at(p).is_some() {
+            return;
+        }
+        if matches!(self.tool, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate | Tool::Transform)
+            && self.start_part_drag(rect, p, add)
+        {
+            return;
+        }
+        self.marquee = Some(p);
+        self.marquee_base = if add { self.game.doc.selection.clone() } else { Vec::new() };
+        self.marquee_centres.begin_drag(&self.marquee_base);
+    }
+
+    /// The held mouse is at `p`: moves the running handle drag, free drag or
+    /// selection box.
+    pub(crate) fn drag_tools_to(&mut self, rect: Rect, p: Pos2, ctrl: bool, alt: bool, shift: bool) {
+        if self.drag.as_ref().is_some_and(|d| d.primary_touch.is_none()) {
+            self.update_drag_with_modifiers(rect, p, ctrl, alt, shift);
+        } else if let Some(d) = self.part_drag.as_mut() {
+            // Shift held: no grid snapping (DraggerContext.shouldGridSnap).
+            d.shift = shift;
+            // Alt held: keep the starting orientation (no Align Dragged Objects).
+            d.alt = alt;
+            self.update_part_drag(rect, p);
+        } else if let Some(start) = self.marquee {
+            // Studio highlights what the box holds while it is dragged.
+            // From 3 px of mouse travel (DragSelector.updateDrag).
+            if (p - start).length() >= mech::DRAG_SELECT_MIN_PX {
+                self.marquee_pick_live(rect, Rect::from_two_pos(start, p));
+            }
+        }
+    }
+
+    /// The left button came up (at `end`, when known): ends whatever mouse
+    /// drag runs.
+    pub(crate) fn release_tools(&mut self, rect: Rect, end: Option<Pos2>) {
+        if self.drag.as_ref().is_some_and(|d| d.primary_touch.is_none()) {
+            self.finish_drag();
+        }
+        if self.part_drag.is_some() {
+            self.finish_part_drag();
+        }
+        if let Some(start) = self.marquee.take() {
+            self.marquee_centres.clear_live_query();
+            if let Some(end) = end {
+                self.marquee_select(rect, Rect::from_two_pos(start, end));
+            }
+        }
+    }
+
+    /// What a click at `p` selects. A ScreenGui object under the cursor is
+    /// picked first, as in Studio; SurfaceGuis / BillboardGuis on parts fall
+    /// through to 3D part selection. Alt+Click over overlapping ScreenGui
+    /// objects cycles through the stack.
+    pub(crate) fn click_target(&self, rect: Rect, p: Pos2, alt: bool) -> Option<Ref> {
+        let gui = self.screen_gui_at(p);
+        let gui = if alt && gui.is_some() {
+            let stack = self.screen_guis_at(p);
+            let cur = self.game.doc.selection.last().copied();
+            cur.and_then(|c| stack.iter().position(|&r| r == c))
+                .map(|i| stack[(i + 1) % stack.len()])
+                .or(gui)
+        } else {
+            gui
+        };
+        gui.or_else(|| self.pick(rect, p, alt))
+    }
+
+    /// A click on `hit` (None: empty space); `add` toggles it in the selection.
+    pub(crate) fn select_clicked(&mut self, hit: Option<Ref>, add: bool) {
+        let selection = &mut self.game.doc.selection;
+        match (hit, add) {
+            (Some(r), true) => match selection.iter().position(|s| *s == r) {
+                Some(at) => {
+                    selection.remove(at);
+                }
+                None => selection.push(r),
+            },
+            (Some(r), false) => self.select(vec![r]),
+            (None, false) => selection.clear(),
+            (None, true) => {}
+        }
+    }
+
+    pub(crate) fn draw_marquee(&self, painter: &egui::Painter, pointer: Option<Pos2>) {
+        let (Some(start), Some(end)) = (self.marquee, pointer) else { return };
+        if (end - start).length() <= mech::DRAG_SELECT_MIN_PX {
+            return;
+        }
+        let r = Rect::from_two_pos(start, end);
+        painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(90, 170, 255, 30));
+        painter.rect_stroke(
+            r,
+            0.0,
+            Stroke::new(1.0, Color32::from_rgb(90, 170, 255)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    /// Display pixels per point of the view last rendered over `rect` (the
+    /// main view, or Client window `client`), None without a GPU target.
+    pub(crate) fn gpu_px_per_pt(&self, rect: Rect, client: Option<u64>) -> Option<f32> {
+        self.game.render_state.as_ref()?;
+        let r = self.game.renderer.as_ref()?;
+        let size = match client {
+            Some(slot) => r.extra_viewport_size(slot),
+            None => r.display_size(),
+        }?;
+        Some(size[0] as f32 / rect.width().max(1.0))
+    }
+
+    /// The selection's outline. With a GPU target (`px_per_pt`) it returns the
+    /// parts, colour and width for `draw_gpu_outlines`, else it is painted here.
+    pub(crate) fn draw_selection_outline(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        px_per_pt: Option<f32>,
+    ) -> Option<(std::rc::Rc<Vec<Ref>>, [f32; 4], f32)> {
+        let _s = rustudio_core::bench::scope("vp_selection_outline");
+        let Some(px_per_pt) = px_per_pt else {
+            self.draw_selection(painter, rect);
+            return None;
+        };
+        self.draw_primary_part_boxes(painter, rect);
+        let refs = self.selected_parts_shared();
+        let stroke_px = crate::studio_settings::selection_outline_px();
+        (stroke_px > 0.0 && !refs.is_empty()).then(|| {
+            let col = crate::studio_settings::color("Studio", "Select Color", theme::select());
+            (refs, color_rgba(col), (stroke_px * px_per_pt).max(0.5))
+        })
+    }
+
+    /// Draws outlines (parts, colour, width in display pixels) into the
+    /// picture the view was last rendered to: the main view's, or Client
+    /// window `client`'s.
+    pub(crate) fn draw_gpu_outlines(
+        &mut self,
+        client: Option<u64>,
+        outlines: [Option<(&[Ref], [f32; 4], f32)>; 3],
+    ) {
+        let list: Vec<rustudio_render::highlight::HighlightDrawRef<'_>> = outlines
+            .into_iter()
+            .flatten()
+            .map(|(items, outline, outline_px)| rustudio_render::highlight::HighlightDrawRef {
+                items,
+                fill: [0.0; 4],
+                outline,
+                on_top: true,
+                outline_px,
+                include_invisible: true,
+            })
+            .collect();
+        if list.is_empty() {
+            return;
+        }
+        if let (Some(r), Some(rs)) = (self.game.renderer.as_mut(), self.game.render_state.as_ref()) {
+            if let Some(slot) = client {
+                r.begin_extra_viewport(&rs.device, slot);
+            }
+            r.draw_highlights_borrowed(rs, &list);
+            if let Some(slot) = client {
+                r.end_extra_viewport(slot);
+            }
+        }
+    }
+
+    /// Studio's hover outline on `h`. With a GPU target (`px_per_pt`) it returns
+    /// the colour and width for `draw_gpu_outlines`, else it is painted here.
+    pub(crate) fn draw_hover(
+        &mut self,
+        painter: &egui::Painter,
+        rect: Rect,
+        h: Ref,
+        weld_pick: bool,
+        px_per_pt: Option<f32>,
+    ) -> Option<([f32; 4], f32)> {
+        let mut gpu_hover = None;
+        let _s = rustudio_core::bench::scope("vp_hover_outline");
+        self.sync_hover_refs(h);
+        let stroke_color = if self.tool == Tool::Lock {
+            if self.is_lock_target_locked(h) {
+                Color32::from_rgb(245, 130, 56)
+            } else {
+                Color32::from_rgb(66, 170, 255)
+            }
+        } else if weld_pick {
+            Color32::from_rgb(80, 196, 255)
+        } else {
+            crate::studio_settings::color("Studio", "Hover Over Color", theme::hover_3d())
+        };
+        let stroke_px = if self.tool == Tool::Lock || weld_pick {
+            crate::studio_settings::hover_outline_px().max(2.0)
+        } else {
+            crate::studio_settings::hover_outline_px()
+        };
+        if let Some(px_per_pt) = px_per_pt {
+            if stroke_px > 0.0 && !self.hover_outline_refs.1.is_empty() {
+                gpu_hover = Some((color_rgba(stroke_color), (stroke_px * px_per_pt).max(0.5)));
+            }
+        } else {
+            const HOVER_OUTLINE_MAX_PARTS: usize = 256;
+            let stroke = Stroke::new(stroke_px, stroke_color);
+            if self.hover_outline_refs.1.len() > HOVER_OUTLINE_MAX_PARTS {
+                let mut lo = Vec3::splat(f32::INFINITY);
+                let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                let mut found = false;
+                for &r in &self.hover_outline_refs.1 {
+                    if let Some(p) = self.game.scene.get(r) {
+                        let (mn, mx) = part_aabb(p);
+                        lo = lo.min(mn);
+                        hi = hi.max(mx);
+                        found = true;
+                    }
+                }
+                if found {
+                    let xf = Xform { pos: (lo + hi) * 0.5, rot: Mat3::IDENTITY };
+                    self.draw_box(&painter, rect, &xf, hi - lo, stroke);
+                }
+            } else {
+                let refs = std::mem::take(&mut self.hover_outline_refs.1);
+                self.draw_outline_union(&painter, rect, &refs, stroke, false);
+                self.hover_outline_refs.1 = refs;
+            }
+        }
+        gpu_hover
+    }
+
+    /// The selected tool's handles, what a running handle drag shows (guide
+    /// line, protractor, distance pill) and the pivot dot.
+    pub(crate) fn draw_tool_handles(
+        &mut self,
+        painter: &egui::Painter,
+        rect: Rect,
+        handles: &[(Handle, Vec<Pos2>)],
+        hover_handle: Option<Handle>,
+        shift: bool,
+    ) {
         // A grab point per handle: arrow/handle tips, and 45° along each ring
         // (where no other ring crosses it).
         self.gizmo_points = handles
@@ -4635,128 +4829,39 @@ impl Editor {
                 painter.circle_filled(c, 4.0, Color32::WHITE);
             }
         }
-        // Roblox Studio-style Lock Tool padlock cursor badge: closed padlock
-        // over locked parts (click to unlock), open padlock over unlocked parts
-        // (click to lock), neutral padlock over empty viewport space.
-        if self.tool == Tool::Lock
-            && !self.clean_view
-            && !in_game
-            && !picking_ref
-            && !customizing
-            && (!touch_ui || vm_active)
-            && !plugin_owns_viewport
-            && resp.hovered()
-        {
-            if let Some(p) = pointer {
-                let target_locked = self.hover.map(|h| self.is_lock_target_locked(h));
-                let (icon_name, accent, border) = match target_locked {
-                    Some(true) => (
-                        "lock",
-                        Color32::from_rgb(255, 162, 82),
-                        Color32::from_rgb(245, 130, 56),
-                    ),
-                    Some(false) => (
-                        "lock-open",
-                        Color32::from_rgb(100, 195, 255),
-                        Color32::from_rgb(66, 170, 255),
-                    ),
-                    None => (
-                        "lock",
-                        Color32::from_rgb(215, 220, 232),
-                        Color32::from_rgba_unmultiplied(180, 188, 204, 180),
-                    ),
-                };
-                if target_locked.is_some() {
-                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                let center = egui::pos2(
-                    (p.x + 16.0).clamp(rect.min.x + 13.0, rect.max.x - 13.0),
-                    (p.y + 18.0).clamp(rect.min.y + 13.0, rect.max.y - 13.0),
-                );
-                let badge = Rect::from_center_size(center, Vec2::splat(22.0));
-                painter.rect_filled(badge, 5.0, Color32::from_rgba_unmultiplied(22, 25, 32, 225));
-                painter.rect_stroke(badge, 5.0, Stroke::new(1.25, border), egui::StrokeKind::Inside);
-                rustudio_engine::ti::paint(&painter, Rect::from_center_size(center, Vec2::splat(15.0)), icon_name, accent);
-            }
+    }
+
+    /// The Lock Tool's padlock beside the pointer at `p`.
+    pub(crate) fn draw_lock_badge(&self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect, p: Pos2) {
+        let target_locked = self.hover.map(|h| self.is_lock_target_locked(h));
+        let (icon_name, accent, border) = match target_locked {
+            Some(true) => (
+                "lock",
+                Color32::from_rgb(255, 162, 82),
+                Color32::from_rgb(245, 130, 56),
+            ),
+            Some(false) => (
+                "lock-open",
+                Color32::from_rgb(100, 195, 255),
+                Color32::from_rgb(66, 170, 255),
+            ),
+            None => (
+                "lock",
+                Color32::from_rgb(215, 220, 232),
+                Color32::from_rgba_unmultiplied(180, 188, 204, 180),
+            ),
+        };
+        if target_locked.is_some() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        // Native 2D GUI gizmos (hover/selection outlines, single & multi-select
-        // handles, rotation handle, AnchorPoint, snap/gap guides, rulers, and inline text).
-        if !self.clean_view {
-            self.draw_gui_gizmos(&ctx, &painter, rect, pointer);
-        }
-        if !self.clean_view && self.ui.addon_host.has_viewport_overlays() {
-            if self.game.play.is_some() || self.game.is_play_starting() {
-                self.ui.addon_host.render_viewport_overlays(
-                    &painter,
-                    rect,
-                    &self.game.cam,
-                    &self.game.scene,
-                );
-            } else {
-                self.ui.addon_host.with_doc(&self.game.doc, |h| {
-                    h.render_viewport_overlays(
-                        &painter,
-                        rect,
-                        &self.game.cam,
-                        &self.game.scene,
-                    );
-                });
-            }
-            self.apply_addon_doc_commands();
-        }
-        if let (Some(start), Some(end), false) = (self.marquee, pointer, self.clean_view) {
-            if (end - start).length() > mech::DRAG_SELECT_MIN_PX {
-                let r = Rect::from_two_pos(start, end);
-                painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(90, 170, 255, 30));
-                painter.rect_stroke(
-                    r,
-                    0.0,
-                    Stroke::new(1.0, Color32::from_rgb(90, 170, 255)),
-                    egui::StrokeKind::Inside,
-                );
-            }
-        }
-        // Studio's Client Play view shows the game alone: no tool readout, axis
-        // compass or border; Server view and Run mode keep editing overlays.
-        if !driving && !self.clean_view {
-            let _s = rustudio_core::bench::scope("vp_view_selector");
-            self.draw_drag_overlays(&painter, rect);
-            self.draw_viewport_hud(ui, rect);
-            self.draw_drag_hotkeys(&painter, rect);
-            let author_name = self
-                .game
-                .account
-                .names()
-                .map(|(u, _)| u)
-                .unwrap_or_else(|| "Local".to_string());
-            let author_id = self.game.account.user_id().unwrap_or(0);
-            let is_live_tc = self.is_live_annotations_active();
-            if let Some(clicked_ref) = self.part_comments.draw_viewport_overlay(
-                ui,
-                rect,
-                &mut self.game.doc,
-                &self.game.cam,
-                &author_name,
-                author_id,
-                is_live_tc,
-            ) {
-                self.select(vec![clicked_ref]);
-            }
-            self.flush_annotation_rpcs();
-        }
-        // Paint CoreGui 2D ScreenGuis (floating plugin windows, dialogs, menus)
-        // above Studio's 3D gizmos, selection boxes, and ViewCube, matching
-        // Roblox Studio's layer order.
-        if !immersive && !playing && show_gui {
-            self.plugin_ui.flush_core_gui(&painter);
-        }
-        self.game.draw_pixel_inspect_overlay(&ctx, &painter, rect, pointer);
-        // A Toolbox card dragged here: preview and drop (src/toolbox/glue.rs).
-        if !driving
-            && self.native_tool_loaded(crate::plugin_host::builtin_suite::TOOLBOX_ID)
-        {
-            self.toolbox_viewport_drop(ui, rect, &resp);
-        }
+        let center = egui::pos2(
+            (p.x + 16.0).clamp(rect.min.x + 13.0, rect.max.x - 13.0),
+            (p.y + 18.0).clamp(rect.min.y + 13.0, rect.max.y - 13.0),
+        );
+        let badge = Rect::from_center_size(center, Vec2::splat(22.0));
+        painter.rect_filled(badge, 5.0, Color32::from_rgba_unmultiplied(22, 25, 32, 225));
+        painter.rect_stroke(badge, 5.0, Stroke::new(1.25, border), egui::StrokeKind::Inside);
+        rustudio_engine::ti::paint(&painter, Rect::from_center_size(center, Vec2::splat(15.0)), icon_name, accent);
     }
 
     pub(crate) fn draw_box(

@@ -42,7 +42,13 @@ pub struct Game {
     pub play: Option<crate::play::PlaySession>,
     /// Edit-mode on-demand Sound loading and preview playback.
     pub edit_audio: crate::edit_audio::EditAudio,
+    /// The user's ReShade effects over the 3D views.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    pub reshade: crate::reshade::Effects,
     pub(crate) play_thread: Option<crate::play_worker::ThreadedPlay>,
+    /// Play lost its server or a client to a crash: what happened, until the
+    /// editor's message about it is closed or Play starts again.
+    pub play_failure: Option<String>,
     /// Non-blocking Play bootstrap in progress on a background worker thread.
     pub(crate) play_starting: Option<crate::play_worker::PendingPlayStart>,
     /// True on the worker-owned `Game` inside `PlayWorker` (so `start_play`
@@ -70,6 +76,10 @@ pub struct Game {
     /// tabs/OS windows while keeping the main viewport on Server. Disabled in
     /// single-viewport hosts (`rustudio-player` and `--no-ui`).
     pub allow_multi_window: bool,
+    /// The editor has a tool selected (Select, Move, …): the left button over
+    /// a client's view is the tool's and never reaches the game. Set each
+    /// frame before input is captured.
+    pub studio_tool: bool,
     pub game_cursor_hidden: bool,
     /// Client ID that hid the main OS window cursor from an in-app `Tab::PlayClient`.
     pub client_main_cursor_hidden: Option<u64>,
@@ -459,6 +469,21 @@ impl Game {
         }
     }
 
+    /// The user's effects follow their settings; before the frame's views.
+    pub fn tick_effects(&mut self, ctx: &egui::Context) {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        self.reshade.tick(ctx, self.renderer.as_deref_mut(), self.render_state.as_ref());
+        #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+        let _ = ctx;
+    }
+
+    /// Before the process ends without dropping the game: what the effects
+    /// have to save is written, and the note that they were starting goes.
+    pub fn close_effects(&mut self) {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        drop(std::mem::take(&mut self.reshade));
+    }
+
     pub fn new(render_state: Option<egui_wgpu::RenderState>) -> Self {
         let mut gpu_name: Option<String> = None;
         let renderer = render_state.as_ref().map(|rs| {
@@ -493,7 +518,10 @@ impl Game {
             account: crate::account::Account::new(),
             play: None,
             edit_audio: Default::default(),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            reshade: Default::default(),
             play_thread: None,
+            play_failure: None,
             play_starting: None,
             is_play_worker_game: false,
             teleport_job: None,
@@ -505,6 +533,7 @@ impl Game {
             play_rig: None,
             play_shows_client: true,
             allow_multi_window: true,
+            studio_tool: false,
             game_cursor_hidden: false,
             client_main_cursor_hidden: None,
             client_main_grab: None,

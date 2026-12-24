@@ -1613,31 +1613,7 @@ impl Editor {
     }
 
     pub fn properties_ui(&mut self, ui: &mut egui::Ui) {
-        let inspected = self
-            .game
-            .play
-            .as_ref()
-            .filter(|p| p.multi_window)
-            .and_then(|p| p.inspected_client)
-            .filter(|&idx| {
-                self.game
-                    .play
-                    .as_ref()
-                    .is_some_and(|p| idx < p.client_windows.len())
-            });
-        if let Some(idx) = inspected {
-            if let Some(p) = self.game.play.as_mut() {
-                std::mem::swap(&mut self.game.doc, &mut p.client_windows[idx].doc);
-            }
-        }
-        self.properties_ui_inner(ui);
-        if let Some(idx) = inspected {
-            if let Some(p) = self.game.play.as_mut() {
-                if idx < p.client_windows.len() {
-                    std::mem::swap(&mut self.game.doc, &mut p.client_windows[idx].doc);
-                }
-            }
-        }
+        self.in_inspected_view(|ed| ed.properties_ui_inner(ui));
     }
 
     fn properties_ui_inner(&mut self, ui: &mut egui::Ui) {

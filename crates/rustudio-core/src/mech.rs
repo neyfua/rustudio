@@ -520,6 +520,12 @@ pub const SA_MISPREDICT_ROT_SCALE: f32 = 0.5; // 0.5f in |a-b| > (|a|+1)*tol*0.5
 pub const SA_SERVER_INPUT_CAPACITY: usize = 4 * 2;
 pub const SA_HISTORY_FRAMES: usize = 128; // predicted state / input history ring buffer depth
 pub const SA_MAX_RESIM_FRAMES: u32 = 30; // cap on forward resimulation steps per rollback (~0.5 s)
+// ReShade effects (rustudio-render/src/reshade): what a set of effects may ask of the GPU. Estimates, well above what published effects use.
+pub const RESHADE_TEXTURE_BYTES: u64 = 512 << 20; // textures of all effects of a view
+pub const RESHADE_VRAM_SHARE: u64 = 8; // ... and at most one part in this many of the GPU's memory
+pub const RESHADE_MAX_PASSES: usize = 256; // passes of a technique
+pub const RESHADE_MAX_VERTICES: u32 = 16 << 20; // vertices of a pass (effects that scatter points draw a few per pixel)
+pub const RESHADE_MAX_GROUPS: u64 = 1 << 20; // compute groups of a pass
 pub const PROJECT_DEBOUNCE_MS: u64 = 150; // a project folder's disk changes are applied once the folder has been quiet this long (well inside the 1 s promise)
 pub const SEAT_COOLDOWN_S: f32 = 1.0; // after leaving a seat the humanoid doesn't sit again for this long (estimated; Roblox debounces re-sitting)
 

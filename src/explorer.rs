@@ -441,31 +441,7 @@ fn flatten(doc: &Document, st: &ExplorerState) -> (Vec<(Ref, usize)>, HashSet<Re
 
 impl Editor {
     pub fn explorer_ui(&mut self, ui: &mut egui::Ui) {
-        let inspected = self
-            .game
-            .play
-            .as_ref()
-            .filter(|p| p.multi_window)
-            .and_then(|p| p.inspected_client)
-            .filter(|&idx| {
-                self.game
-                    .play
-                    .as_ref()
-                    .is_some_and(|p| idx < p.client_windows.len())
-            });
-        if let Some(idx) = inspected {
-            if let Some(p) = self.game.play.as_mut() {
-                std::mem::swap(&mut self.game.doc, &mut p.client_windows[idx].doc);
-            }
-        }
-        self.explorer_ui_inner(ui);
-        if let Some(idx) = inspected {
-            if let Some(p) = self.game.play.as_mut() {
-                if idx < p.client_windows.len() {
-                    std::mem::swap(&mut self.game.doc, &mut p.client_windows[idx].doc);
-                }
-            }
-        }
+        self.in_inspected_view(|ed| ed.explorer_ui_inner(ui));
     }
 
     fn explorer_ui_inner(&mut self, ui: &mut egui::Ui) {
@@ -1709,6 +1685,9 @@ impl Editor {
                 actions.push(RowAction::Click(r, false, false));
             }
             let item = |ui: &mut egui::Ui, label: &str, enabled: bool| ui.add_enabled(enabled, egui::Button::new(label)).clicked();
+            // What works on files, script tabs, comments or the camera is the
+            // main document's: off for a Client window's instances.
+            let own = self.in_client.is_none();
             if item(ui, "Cut", true) {
                 actions.push(RowAction::Action("cut"));
                 ui.close();
@@ -1795,7 +1774,7 @@ impl Editor {
                     actions.push(RowAction::InsertDialog(r, at));
                     ui.close();
                 }
-                if item(ui, "Import Roblox Model", true) {
+                if item(ui, "Import Roblox Model", own) {
                     actions.push(RowAction::ImportModel(r));
                     ui.close();
                 }
@@ -1807,11 +1786,11 @@ impl Editor {
                 }
             });
             ui.separator();
-            if item(ui, "Zoom to", true) {
+            if item(ui, "Zoom to", own) {
                 actions.push(RowAction::Action("focus"));
                 ui.close();
             }
-            if item(ui, "Add Comment…", true) {
+            if item(ui, "Add Comment…", own) {
                 actions.push(RowAction::OpenComments(r));
                 ui.close();
             }
@@ -1819,16 +1798,16 @@ impl Editor {
             ui.separator();
             item(ui, "Convert to Package", false);
             if touch {
-                if item(ui, "Save to Roblox…", true) {
+                if item(ui, "Save to Roblox…", own) {
                     actions.push(RowAction::SaveSelectionToRoblox);
                     ui.close();
                 }
-                if item(ui, "Re-upload Animations…", true) {
+                if item(ui, "Re-upload Animations…", own) {
                     actions.push(RowAction::ReuploadAnimations);
                     ui.close();
                 }
             }
-            ui.menu_button("Save / Export", |ui| {
+            ui.add_enabled_ui(own, |ui| ui.menu_button("Save / Export", |ui| {
                 if item(ui, "Save to Roblox…", true) {
                     actions.push(RowAction::SaveSelectionToRoblox);
                     ui.close();
@@ -1864,14 +1843,14 @@ impl Editor {
                     actions.push(RowAction::PublishAsPlugin);
                     ui.close();
                 }
-            });
+            }));
             if script {
                 ui.separator();
-                if item(ui, "Edit Source", true) {
+                if item(ui, "Edit Source", own) {
                     actions.push(RowAction::OpenScript(r));
                     ui.close();
                 }
-                if item(ui, "View Bytecode", true) {
+                if item(ui, "View Bytecode", own) {
                     actions.push(RowAction::ViewBytecode(r));
                     ui.close();
                 }
@@ -2052,6 +2031,9 @@ impl Editor {
                 self.game.doc.selection = kids;
             }
             RowAction::OpenScript(r) => {
+                if self.in_client.is_some() {
+                    return self.warn("Open the script from the Server view: script tabs show the server's");
+                }
                 self.open_script.push(r);
             }
             RowAction::ViewBytecode(r) => {
