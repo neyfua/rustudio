@@ -445,17 +445,17 @@ fn shape_extent(size: Vec3, shape: Shape) -> Vec3 {
 struct Sig {
     anchored: bool,
     collide: bool,
+    inactive: bool,
     size: Vec3,
     /// 0 block, 1 ball, 2 cylinder, 3 wedge, 4 corner wedge.
     kind: u8,
     /// A MeshPart's mesh and its Enum.CollisionFidelity.
     mesh: Option<std::sync::Arc<str>>,
     fidelity: u32,
-    /// A moving MeshPart's stored collision pieces (physics_mesh registry
-    /// id, 0 = none) and their stretch (Size / InitialSize).
-    pieces: u32,
+    /// Stored collision pieces and their stretch (Size / InitialSize).
+    pieces: Option<std::sync::Arc<crate::physics_mesh::Pieces>>,
     piece_scale: Vec3,
-    /// Local-space collider center offset when `pieces == 0` (off-center
+    /// Local-space collider center offset without stored pieces (off-center
     /// EditableMesh Box / flat fallback).
     box_offset: Vec3,
     /// The part's own friction and elasticity (its material's or its
@@ -648,10 +648,15 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
     };
     let anchored = matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
     let collide = !matches!(doc.prop(r, "CanCollide"), Some(Variant::Bool(false)));
-    let mut pieces = 0;
+    // Retain the fixed part for welds and surface velocity, but it can
+    // neither push nor report touches. Spatial queries use their own geometry.
+    let inactive = anchored && !collide && matches!(doc.prop(r, "CanTouch"), Some(Variant::Bool(false)));
+    let mut pieces = None;
     let mut piece_scale = Vec3::ONE;
     let mut box_offset = Vec3::ZERO;
-    let (mesh, fidelity) = if class == "MeshPart" {
+    let (mesh, fidelity) = if inactive {
+        (None, crate::collision::FIDELITY_BOX)
+    } else if class == "MeshPart" {
         let id = match doc.prop(r, "MeshId") {
             Some(Variant::ContentId(c)) => c.as_str().to_string(),
             Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
@@ -672,13 +677,13 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
             .or_else(|| vec3_of(doc.prop(r, "MeshSize")))
             .filter(|v| v.max_element() > 0.0)
             .unwrap_or(size);
-        if let Some((crate::physics_mesh::Geometry::Pieces(p), pid)) = crate::physics_mesh::of_part_id(doc, r) {
-            if p.fidelity == fid && pid != 0 {
-                pieces = pid;
+        if let Some(crate::physics_mesh::Geometry::Pieces(p)) = crate::physics_mesh::of_part(doc, r) {
+            if p.fidelity == fid {
+                pieces = Some(p);
                 piece_scale = crate::physics_mesh::scale(initial, size);
             }
         }
-        if pieces == 0 && rustudio_core::editable_source::is_raw_local_mesh(&id) {
+        if pieces.is_none() && rustudio_core::editable_source::is_raw_local_mesh(&id) {
             let cofm = vec3_of(doc.prop(r, "UnscaledCofm")).unwrap_or(Vec3::ZERO);
             if cofm.is_finite() && cofm.length_squared() > 1e-10 {
                 box_offset = cofm * crate::physics_mesh::scale(initial, size);
@@ -698,9 +703,9 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
         // into one convex blob 63 studs across, on which its loose stones
         // never came to rest.
         let fid = crate::physics_mesh::fidelity(doc, r).unwrap_or(crate::collision::FIDELITY_DEFAULT);
-        if let Some((crate::physics_mesh::Geometry::Pieces(p), pid)) = crate::physics_mesh::of_part_id(doc, r) {
-            if p.fidelity == fid && pid != 0 {
-                pieces = pid;
+        if let Some(crate::physics_mesh::Geometry::Pieces(p)) = crate::physics_mesh::of_part(doc, r) {
+            if p.fidelity == fid {
+                pieces = Some(p);
                 let initial = vec3_of(doc.prop(r, "InitialSize")).unwrap_or(size);
                 piece_scale = crate::physics_mesh::scale(initial, size);
             }
@@ -720,6 +725,7 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
         Sig {
             anchored,
             collide,
+            inactive,
             size,
             kind,
             mesh,
@@ -756,8 +762,7 @@ pub fn clear_caches() {
     crate::physics_mesh::clear_shape_caches();
 }
 
-/// Drops all physics/collision caches including decoded `PhysicalConfigData` pieces
-/// once no live `Physics` world exists (on Play stop).
+/// Drops all physics/collision caches, including decoded `PhysicalConfigData` pieces.
 pub fn clear_all_caches() {
     if let Some(m) = MESH_SHAPES.get() {
         if let Ok(mut g) = m.write() {
@@ -878,7 +883,7 @@ fn rounded_cylinders() -> bool {
     })
 }
 
-type MeshKey<'a> = (u32, [u32; 3], &'a str, u32, [u32; 3], bool, bool);
+type MeshKey<'a> = (u64, [u32; 3], &'a str, u32, [u32; 3], bool, bool);
 type PreparedMeshes<'a> = HashMap<MeshKey<'a>, (&'a Sig, Option<rp::SharedShape>)>;
 
 fn mesh_key(sig: &Sig) -> Option<MeshKey<'_>> {
@@ -889,7 +894,7 @@ fn mesh_key(sig: &Sig) -> Option<MeshKey<'_>> {
         return None;
     }
     Some((
-        sig.pieces,
+        sig.pieces.as_ref().map_or(0, |p| p.id),
         sig.piece_scale.to_array().map(f32::to_bits),
         id,
         sig.fidelity,
@@ -913,11 +918,11 @@ fn collider_mesh(sig: &Sig) -> Option<(rp::SharedShape, bool)> {
     if cfg!(any(target_os = "ios", target_os = "android")) && !sig.collide {
         None
     } else {
-        let stored = (sig.pieces != 0 && sig.mesh.is_some() && sig.fidelity != crate::collision::FIDELITY_BOX)
-            .then(|| crate::physics_mesh::collider_shape(sig.pieces, sig.piece_scale, !sig.collide, sig.anchored))
-            .flatten();
+        let stored = sig.pieces.as_ref()
+            .filter(|_| sig.mesh.is_some() && sig.fidelity != crate::collision::FIDELITY_BOX)
+            .and_then(|p| crate::physics_mesh::collider_shape(p, sig.piece_scale, !sig.collide, sig.anchored));
         if let Some(s) = stored {
-            Some((if sig.collide { s } else { crate::collision::touch_hull(&s) }, false))
+            Some((s, false))
         } else if !sig.collide
             && !sig.anchored
             && sig.mesh.is_some()
@@ -996,10 +1001,10 @@ fn collider_with_mesh(sig: &Sig, mesh: Option<(rp::SharedShape, bool)>) -> (rp::
     };
     // An off-centre union or EditableMesh Box/flat collider: its shape sits
     // where its geometry is. (Stored pieces are already placed about CFrame.)
-    let off = if sig.pieces == 0 && sig.box_offset != Vec3::ZERO {
+    let off = if sig.pieces.is_none() && sig.box_offset != Vec3::ZERO {
         sig.box_offset
     } else {
-        sig.mesh.as_deref().filter(|_| sig.pieces == 0).map(rustudio_core::mesh_bvh::union_offset).unwrap_or(Vec3::ZERO) * sig.size
+        sig.mesh.as_deref().filter(|_| sig.pieces.is_none()).map(rustudio_core::mesh_bvh::union_offset).unwrap_or(Vec3::ZERO) * sig.size
     };
     if off != Vec3::ZERO {
         offset = rp::Pose::from_parts(rp::Vector::new(off.x, off.y, off.z), rp::Rotation::IDENTITY);
@@ -1010,6 +1015,7 @@ fn collider_with_mesh(sig: &Sig, mesh: Option<(rp::SharedShape, bool)>) -> (rp::
         .user_data(hum_body::weights_data(sig.friction_weight, sig.elasticity_weight))
         .density(mech::PART_DENSITY)
         .sensor(!sig.collide)
+        .enabled(!sig.inactive)
         .active_events(rp::ActiveEvents::COLLISION_EVENTS);
     (b, offset, pending)
 }
@@ -3957,7 +3963,11 @@ impl Physics {
                     {
                         terrain = true;
                     }
-                    if structural(name.as_str()) {
+                    if structural(name.as_str())
+                        || (name == "CanTouch"
+                            && matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)))
+                            && matches!(doc.prop(r, "CanCollide"), Some(Variant::Bool(false))))
+                    {
                         if name == "Anchored" {
                             if let Some(am) = self.anchored_marks.as_mut() {
                                 am.push(r);
@@ -11534,6 +11544,29 @@ mod tests {
     }
 
     #[test]
+    fn inactive_mesh_part_restores_sensor_and_solid_geometry_on_live_edits() {
+        use rbx_dom_weak::types::{ContentId, SharedString};
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let r = doc.dom.insert(ws, InstanceBuilder::new("MeshPart")
+            .with_property("Anchored", true)
+            .with_property("CanCollide", false)
+            .with_property("CanTouch", false)
+            .with_property("MeshId", ContentId::from("rbxtemp://rustudio/test/inactive"))
+            .with_property("PhysicalConfigData", SharedString::new(crate::physics_mesh::cube_blob())));
+        let mut p = Physics::new(&mut doc);
+        assert!(!p.world.colliders[p.parts[&r].collider].is_enabled());
+        for (key, on) in [("CanTouch", true), ("CanTouch", false), ("CanCollide", true)] {
+            doc.set_prop_live(r, ustr(key), Variant::Bool(on));
+            p.sync(&mut doc);
+            let co = &p.world.colliders[p.parts[&r].collider];
+            assert_eq!(co.is_enabled(), on);
+            assert_eq!(co.is_sensor(), key != "CanCollide");
+            assert_eq!(co.shape().as_convex_polyhedron().is_some(), on);
+        }
+    }
+
+    #[test]
     fn batch_mesh_colliders_keep_each_parts_scale_and_material() {
         use rbx_dom_weak::types::{ContentId, SharedString};
         let mut doc = Document::new_place();
@@ -11595,7 +11628,7 @@ mod tests {
         let part = doc.dom.insert(ws, builder);
         let (_, sig) = part_sig(&doc, part).unwrap();
         assert_eq!(sig.fidelity, crate::collision::FIDELITY_PRECISE);
-        assert_ne!(sig.pieces, 0, "anchored MeshPart must use stored PhysicalConfigData pieces");
+        assert!(sig.pieces.is_some(), "anchored MeshPart must use stored PhysicalConfigData pieces");
         let ball = floating(&mut doc, Vec3::new(12.0, 5.5, 0.0));
         let mut p = Physics::new(&mut doc);
         run(&mut p, &mut doc, 240);

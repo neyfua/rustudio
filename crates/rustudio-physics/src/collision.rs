@@ -639,7 +639,7 @@ pub fn touch_hull(s: &rp::SharedShape) -> rp::SharedShape {
     out
 }
 
-fn touch_hull_uncached(s: &rp::SharedShape) -> rp::SharedShape {
+pub(crate) fn touch_hull_uncached(s: &rp::SharedShape) -> rp::SharedShape {
     let Some(c) = s.as_convex_polyhedron() else { return s.clone() };
     let pts = c.points();
     if pts.len() <= 50 {

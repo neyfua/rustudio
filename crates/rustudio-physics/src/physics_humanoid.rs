@@ -1021,7 +1021,7 @@ impl Physics {
                 continue;
             }
             // Stored pieces (PhysicalConfigData) and a Box fidelity don't wait.
-            if sig.pieces != 0 || sig.fidelity == col::FIDELITY_BOX {
+            if sig.pieces.is_some() || sig.fidelity == col::FIDELITY_BOX {
                 continue;
             }
             if inst.class != "MeshPart" {

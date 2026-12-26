@@ -306,11 +306,11 @@ pub fn world_ray(d: &rustudio_core::doc::Document, scene: &rustudio_render::scen
         let mesh_class = class == "MeshPart" || rustudio_core::doc::is_a(&class, "PartOperation");
         let t = if mesh_class {
             let fidelity = rustudio_physics::physics_mesh::fidelity(d, sp.r);
-            let pieces = match rustudio_physics::physics_mesh::of_part_id(d, sp.r) {
-                Some((rustudio_physics::physics_mesh::Geometry::Pieces(_), id)) if fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX) => Some(id),
+            let pieces = match rustudio_physics::physics_mesh::of_part(d, sp.r) {
+                Some(rustudio_physics::physics_mesh::Geometry::Pieces(p)) if fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX) => Some(p),
                 _ => None,
             };
-            if let Some(id) = pieces {
+            if let Some(p) = pieces {
                 let initial = rustudio_render::scene::vec3_of(d.prop(sp.r, "InitialSize"))
                     .or_else(|| rustudio_render::scene::vec3_of(d.prop(sp.r, "MeshSize")))
                     .filter(|v| v.max_element() > 0.0)
@@ -319,7 +319,7 @@ pub fn world_ray(d: &rustudio_core::doc::Document, scene: &rustudio_render::scen
                 if ray.hit_obb(&xf, size).is_none() {
                     return cur_max_t;
                 }
-                rustudio_physics::physics_mesh::pieces(id).and_then(|p| rustudio_physics::physics_mesh::ray(&p, &xf, scale, o, dir, len)).map(|h| h.0)
+                rustudio_physics::physics_mesh::ray(&p, &xf, scale, o, dir, len).map(|h| h.0)
             } else {
                 let id = if class == "MeshPart" {
                     rustudio_render::scene::content_string(d.prop(sp.r, "MeshId"))

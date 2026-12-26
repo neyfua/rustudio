@@ -261,7 +261,7 @@ fn build_parry_shape(kind: u8, size: Vec3) -> (rp::SharedShape, Mat3) {
 }
 
 fn part_mesh_pieces(doc: &Document, r: Ref, size: Vec3) -> Vec<rp::SharedShape> {
-    let Some((physics_mesh::Geometry::Pieces(_), id)) = physics_mesh::of_part_id(doc, r) else {
+    let Some(physics_mesh::Geometry::Pieces(p)) = physics_mesh::of_part(doc, r) else {
         return Vec::new();
     };
     let init = match doc.prop(r, "InitialSize") {
@@ -269,7 +269,7 @@ fn part_mesh_pieces(doc: &Document, r: Ref, size: Vec3) -> Vec<rp::SharedShape> 
         _ => size.max(Vec3::splat(1e-4)),
     };
     let scale = size / init;
-    physics_mesh::shapes(id, scale, size)
+    physics_mesh::shapes(&p, scale, size)
         .map(|s| (*s).clone())
         .unwrap_or_default()
 }

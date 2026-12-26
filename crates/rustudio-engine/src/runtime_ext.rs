@@ -1723,7 +1723,7 @@ fn cframe_value(lua: &Lua, xf: Xform) -> mlua::Result<Value> {
 // ------------------------------------------------------------- world queries
 
 /// A Workspace part for queries: (ref, CFrame, size, CanCollide, CanQuery).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct QPart {
     r: Ref,
     xf: Xform,
@@ -1739,9 +1739,8 @@ struct QPart {
     /// query_shapes::BOX / BALL / CYLINDER / WEDGE / CORNER_WEDGE: rays,
     /// sweeps and GetPartsInPart test the true shape.
     shape: u8,
-    /// Studio's stored collision pieces (physics_mesh registry id, 0 none):
-    /// rays and sweeps test these instead of the mesh or the box.
-    cvx: u32,
+    /// Rays and sweeps test stored collision pieces instead of the mesh or the box.
+    cvx: Option<std::sync::Arc<rustudio_physics::physics_mesh::Pieces>>,
     /// InitialSize, the space the pieces are stored in.
     initial: Vec3,
 }
@@ -1757,10 +1756,7 @@ impl QPart {
     }
 }
 
-fn cvx_box_offset(cvx: u32, initial: Vec3, size: Vec3) -> Vec3 {
-    let Some(pieces) = rustudio_physics::physics_mesh::pieces(cvx) else {
-        return Vec3::ZERO;
-    };
+fn cvx_box_offset(pieces: &rustudio_physics::physics_mesh::Pieces, initial: Vec3, size: Vec3) -> Vec3 {
     let Some((lo, hi)) = pieces.bounds() else {
         return Vec3::ZERO;
     };
@@ -2543,8 +2539,8 @@ fn part_extents_local(d: &Document, r: Ref, class: &str, size: Vec3) -> (Vec3, V
     let phys_scale = rustudio_physics::physics_mesh::scale(initial, size);
     let fidelity = rustudio_physics::physics_mesh::fidelity(d, r);
     if fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX) {
-        if let Some((rustudio_physics::physics_mesh::Geometry::Pieces(p), _)) =
-            rustudio_physics::physics_mesh::of_part_id(d, r)
+        if let Some(rustudio_physics::physics_mesh::Geometry::Pieces(p)) =
+            rustudio_physics::physics_mesh::of_part(d, r)
         {
             if let Some((lo, hi)) = p.bounds() {
                 return (((lo + hi) * 0.5) * phys_scale, (hi - lo) * phys_scale);
@@ -2623,7 +2619,7 @@ fn world_root_part(d: &Document, r: Ref, class: &str) -> Option<QPart> {
     // Studio's own collision pieces (PhysicalConfigData), which also say the
     // CollisionFidelity: the file has no such property for these classes.
     let geo = if mesh_class {
-        rustudio_physics::physics_mesh::of_part_id(d, r)
+        rustudio_physics::physics_mesh::of_part(d, r)
     } else {
         None
     };
@@ -2632,22 +2628,22 @@ fn world_root_part(d: &Document, r: Ref, class: &str) -> Option<QPart> {
     } else {
         None
     };
-    let cvx = match &geo {
-        Some((rustudio_physics::physics_mesh::Geometry::Pieces(_), id)) if fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX) => *id,
-        _ => 0,
+    let cvx = match geo {
+        Some(rustudio_physics::physics_mesh::Geometry::Pieces(p)) if fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX) => Some(p),
+        _ => None,
     };
     let initial = rustudio_render::scene::vec3_of(d.prop(r, "InitialSize"))
         .or_else(|| rustudio_render::scene::vec3_of(d.prop(r, "MeshSize")))
         .filter(|v| v.max_element() > 0.0)
         .unwrap_or(size);
     // The pieces sit around the part's CFrame; otherwise the drawn mesh's box.
-    let (xf, box_offset) = if cvx != 0 {
-        (xf, cvx_box_offset(cvx, initial, size))
+    let (xf, box_offset) = if let Some(pieces) = &cvx {
+        (xf, cvx_box_offset(pieces, initial, size))
     } else {
         (geometry_box(d, r, class, xf, size), Vec3::ZERO)
     };
     // CollisionFidelity: Default 0, Hull 1, Box 2, PreciseConvexDecomposition 3.
-    let mesh = mesh_class && cvx == 0 && fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX);
+    let mesh = mesh_class && cvx.is_none() && fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX);
     let shape = rustudio_physics::query_shapes::kind_of(d, r, class);
     Some(QPart {
         r,
@@ -3176,13 +3172,13 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                         continue;
                     };
                     p.xf = xf.orthonormalized();
-                    need_geom_box = p.cvx == 0
+                    need_geom_box = p.cvx.is_none()
                         && (inst.class.as_str() == "MeshPart" || doc::is_a(inst.class.as_str(), "PartOperation"));
                 }
                 if bits & 2 != 0 {
                     p.size = rustudio_render::scene::vec3_of(get(k_size)).unwrap_or(Vec3::ONE);
-                    if p.cvx != 0 {
-                        p.box_offset = cvx_box_offset(p.cvx, p.initial, p.size);
+                    if let Some(pieces) = &p.cvx {
+                        p.box_offset = cvx_box_offset(pieces, p.initial, p.size);
                     } else if inst.class.as_str() == "MeshPart" || doc::is_a(inst.class.as_str(), "PartOperation") {
                         need_geom_box = true;
                     }
@@ -3833,11 +3829,11 @@ fn cast_swept_once(
         // wheels' casts) cost a convex sweep for nothing. None: not asked yet.
         let mut passes: Option<bool> = None;
         let mut filtered = |r: Ref| !*passes.get_or_insert_with(|| filter.passes(d, r));
-        let t = if p.cvx != 0 {
+        let t = if let Some(pieces) = &p.cvx {
             // Studio's collision pieces: the grown box only narrows down (a
             // probe may start inside the box yet outside every piece).
             let bxf = p.box_xf();
-            if ray.hit_obb(&bxf, p.size + grow * 2.0).is_none_or(|t| best.is_some_and(|(bt, ..)| t >= bt)) {
+            if ray.hit_obb(&bxf, p.size + grow * 2.0).is_none_or(|t| best.as_ref().is_some_and(|(bt, ..)| t >= *bt)) {
                 return;
             }
             if filtered(p.r) {
@@ -3846,7 +3842,7 @@ fn cast_swept_once(
             let scale = rustudio_physics::physics_mesh::scale(p.initial, p.size);
             if swept {
                 let Some((kind, size, rot)) = probe else { return };
-                let Some(shapes) = rustudio_physics::physics_mesh::shapes(p.cvx, scale, p.size) else { return };
+                let Some(shapes) = rustudio_physics::physics_mesh::shapes(pieces, scale, p.size) else { return };
                 let start = rustudio_core::math::Xform { pos: ray.origin, rot };
                 let Some((t, at, n)) =
                     rustudio_physics::query_shapes::sweep_pieces(
@@ -3865,8 +3861,7 @@ fn cast_swept_once(
                 touch = Some(at);
                 t
             } else {
-                let Some(pieces) = rustudio_physics::physics_mesh::pieces(p.cvx) else { return };
-                let Some((t, n)) = rustudio_physics::physics_mesh::ray(&pieces, &p.xf, scale, ray.origin, ray.dir, len) else {
+                let Some((t, n)) = rustudio_physics::physics_mesh::ray(pieces, &p.xf, scale, ray.origin, ray.dir, len) else {
                     return;
                 };
                 normal = Some(n);
@@ -3880,7 +3875,7 @@ fn cast_swept_once(
             };
             match probe {
                 Some((kind, size, rot)) => {
-                    if best.is_some_and(|(bt, ..)| t >= bt) || filtered(p.r) {
+                    if best.as_ref().is_some_and(|(bt, ..)| t >= *bt) || filtered(p.r) {
                         return;
                     }
                     let start = rustudio_core::math::Xform { pos: ray.origin, rot };
@@ -3989,7 +3984,7 @@ fn cast_swept_once(
         if t < 0.0 || t >= len {
             return;
         }
-        if let Some((bt, bp, ..)) = *best {
+        if let Some((bt, ref bp, ..)) = *best {
             // An exact tie: a ray takes the part filed at the lower grid
             // level (a client's ray walks the levels from the bottom up); a
             // shape's cast the first its walk meets (REE grid_order "ties, A
@@ -4000,7 +3995,7 @@ fn cast_swept_once(
             }
         }
         if !filtered(p.r) {
-            *best = Some((t, *p, normal, touch));
+            *best = Some((t, p.clone(), normal, touch));
         }
     };
     // Along the ray a few grid cells at a time; stop once a hit is nearer
@@ -4096,7 +4091,7 @@ fn cast_swept_once(
                         }
                         scanned_all = true;
                     }
-                    if best.is_some_and(|(bt, ..)| bt <= t1) || t1 <= t0 {
+                    if best.as_ref().is_some_and(|(bt, ..)| *bt <= t1) || t1 <= t0 {
                         break;
                     }
                     t0 = t1;
@@ -4343,7 +4338,7 @@ fn candidates(lua: &Lua, filter: &Filter) -> mlua::Result<std::rc::Rc<Vec<QPart>
             for i in d.dom.descendants_of(root) {
                 let r = i.referent();
                 match c.as_ref().and_then(|c| c.index.get(&r)).and_then(|k| all.get(*k)) {
-                    Some(p) if p.r == r => out.push(*p),
+                    Some(p) if p.r == r => out.push(p.clone()),
                     _ => {
                         if let Some(p) = qpart(d, r) {
                             out.push(p);
@@ -11731,7 +11726,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 query: true,
                 mesh: false,
                 shape: kind,
-                cvx: 0,
+                cvx: None,
                 initial: Vec3::ONE,
             };
             let (lo, hi) = part_aabb(&probe_part);
@@ -11756,7 +11751,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         let q = if is_ws {
                             cache
                                 .as_ref()
-                                .and_then(|c| c.index.get(&r).and_then(|&i| c.parts.get(i)).copied())
+                                .and_then(|c| c.index.get(&r).and_then(|&i| c.parts.get(i)).cloned())
                         } else {
                             d.class_of(r).and_then(|cls| world_root_part(d, r, &cls))
                         };
@@ -11764,14 +11759,11 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         if !q.collide && !has_ti {
                             return false;
                         }
-                        if q.cvx != 0 {
+                        if let Some(q_pieces) = &q.cvx {
                             let scale = rustudio_physics::physics_mesh::scale(q.initial, q.size);
-                            if let (Some(q_pieces), Some(q_hulls)) = (
-                                rustudio_physics::physics_mesh::pieces(q.cvx),
-                                rustudio_physics::physics_mesh::overlap_hull_shapes(q.cvx, scale),
-                            ) {
+                            if let Some(q_hulls) = rustudio_physics::physics_mesh::overlap_hull_shapes(q_pieces, scale) {
                                 return rustudio_physics::query_shapes::part_pieces(
-                                    &xf, size, kind, &q.xf, scale, &q_pieces, &q_hulls,
+                                    &xf, size, kind, &q.xf, scale, q_pieces, &q_hulls,
                                 );
                             }
                         }
@@ -12573,15 +12565,15 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 let probe_cvx = if class == "MeshPart" || doc::is_a(&class, "PartOperation") {
                     let fidelity = rustudio_physics::physics_mesh::fidelity(d, p);
                     if fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX) {
-                        rustudio_physics::physics_mesh::of_part_id(d, p).and_then(|(geo, id)| {
+                        rustudio_physics::physics_mesh::of_part(d, p).and_then(|geo| {
                             match geo {
-                                rustudio_physics::physics_mesh::Geometry::Pieces(pieces) if id != 0 => {
+                                rustudio_physics::physics_mesh::Geometry::Pieces(pieces) => {
                                     let initial = rustudio_render::scene::vec3_of(d.prop(p, "InitialSize"))
                                         .or_else(|| rustudio_render::scene::vec3_of(d.prop(p, "MeshSize")))
                                         .filter(|v| v.max_element() > 0.0)
                                         .unwrap_or(size);
                                     let scale = rustudio_physics::physics_mesh::scale(initial, size);
-                                    let hulls = rustudio_physics::physics_mesh::overlap_hull_shapes(id, scale)?;
+                                    let hulls = rustudio_physics::physics_mesh::overlap_hull_shapes(&pieces, scale)?;
                                     Some((scale, pieces, hulls))
                                 }
                                 _ => None,
@@ -12614,7 +12606,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 query: true,
                 mesh: false,
                 shape: 0,
-                cvx: 0,
+                cvx: None,
                 initial: Vec3::ONE,
             };
             // The walk's box: the part's world box grown by 0.01 studs a side
@@ -12636,7 +12628,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 let cache = lua.app_data_ref::<QueryCache>();
                 refs.into_iter().filter_map(|r| {
                     let c = cache.as_ref()?;
-                    c.index.get(&r).and_then(|i| c.parts.get(*i)).copied()
+                    c.index.get(&r).and_then(|i| c.parts.get(*i)).cloned()
                 }).collect::<Vec<_>>()
             } else {
                 let w = world(lua)?;
@@ -12664,14 +12656,11 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         return false;
                     }
                     if let Some((p_scale, p_pieces, p_hulls)) = &probe_cvx {
-                        if q.cvx != 0 {
+                        if let Some(q_pieces) = &q.cvx {
                             let scale = rustudio_physics::physics_mesh::scale(q.initial, q.size);
-                            if let (Some(q_pieces), Some(q_hulls)) = (
-                                rustudio_physics::physics_mesh::pieces(q.cvx),
-                                rustudio_physics::physics_mesh::overlap_hull_shapes(q.cvx, scale),
-                            ) {
+                            if let Some(q_hulls) = rustudio_physics::physics_mesh::overlap_hull_shapes(q_pieces, scale) {
                                 return rustudio_physics::query_shapes::pieces_pieces_tol(
-                                    &xf, *p_scale, p_pieces, p_hulls, &q.xf, scale, &q_pieces, &q_hulls, tol,
+                                    &xf, *p_scale, p_pieces, p_hulls, &q.xf, scale, q_pieces, &q_hulls, tol,
                                 );
                             }
                         }
@@ -12679,14 +12668,11 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             &q.xf, q.size, q.shape, &xf, *p_scale, p_pieces, p_hulls, tol,
                         );
                     }
-                    if q.cvx != 0 {
+                    if let Some(q_pieces) = &q.cvx {
                         let scale = rustudio_physics::physics_mesh::scale(q.initial, q.size);
-                        if let (Some(q_pieces), Some(q_hulls)) = (
-                            rustudio_physics::physics_mesh::pieces(q.cvx),
-                            rustudio_physics::physics_mesh::overlap_hull_shapes(q.cvx, scale),
-                        ) {
+                        if let Some(q_hulls) = rustudio_physics::physics_mesh::overlap_hull_shapes(q_pieces, scale) {
                             return rustudio_physics::query_shapes::part_pieces_tol(
-                                &xf, size, probe_kind, &q.xf, scale, &q_pieces, &q_hulls, tol,
+                                &xf, size, probe_kind, &q.xf, scale, q_pieces, &q_hulls, tol,
                             );
                         }
                     }

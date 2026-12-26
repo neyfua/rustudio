@@ -13,6 +13,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use glam::{DVec3, Vec3};
+use rapier3d::parry::{
+    bounding_volume::{Aabb, BoundingSphere},
+    mass_properties::MassProperties,
+    math::{Pose, Vector},
+    query::{PointProjection, PointQuery, Ray, RayCast, RayIntersection},
+    shape::{CompositeShape, FeatureId, Shape, ShapeType, SharedShape, TypedShape},
+};
 use rbx_dom_weak::types::{Ref, SharedString, Variant, Vector3};
 use rbx_dom_weak::ustr;
 
@@ -263,6 +270,8 @@ impl PieceBvh {
 /// A part's decoded collision geometry.
 #[derive(Debug)]
 pub struct Pieces {
+    /// Shape cache keys must not alias a live world's geometry after a place change.
+    pub(super) id: u64,
     /// Enum.CollisionFidelity the blob was made for.
     pub fidelity: u32,
     /// The data's own mass, for a part without `Unscaled*` properties (None:
@@ -273,6 +282,12 @@ pub struct Pieces {
     pub tris: Vec<[Vec3; 3]>,
     pub hull_bvh: PieceBvh,
     pub tri_bvh: PieceBvh,
+}
+
+impl PartialEq for Pieces {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
 }
 
 impl Pieces {
@@ -476,22 +491,24 @@ pub fn decode(blob: &[u8]) -> Result<Geometry, String> {
         .collect();
     let hull_bvh = PieceBvh::build(&hull_bounds);
     let tri_bvh = PieceBvh::build(&tri_bounds);
-    Ok(Geometry::Pieces(Arc::new(Pieces { fidelity, mass, hulls, tris, hull_bvh, tri_bvh })))
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(Geometry::Pieces(Arc::new(Pieces { id, fidelity, mass, hulls, tris, hull_bvh, tri_bvh })))
 }
 
 #[derive(Default)]
 struct Registry {
-    /// Blob hash (or CSGK key) → its geometry and registry id (0 for Box).
-    by_blob: HashMap<Vec<u8>, (Geometry, u32)>,
+    /// Blob hash → decoded geometry.
+    by_blob: HashMap<Vec<u8>, Geometry>,
     /// (Document, part) → the same for a part that has PhysicsData, which has
     /// no hash of its own, and the `physics_data_revision` it was found at.
-    by_part: HashMap<(u64, Ref), (u64, (Geometry, u32))>,
-    /// Id − 1 → pieces.
-    pieces: Vec<Arc<Pieces>>,
+    by_part: HashMap<(u64, Ref), (u64, Geometry)>,
     /// (id, Size / InitialSize bits, Size bits) → the sweep shapes.
-    shapes: HashMap<(u32, [u32; 3], [u32; 3]), Arc<Vec<rapier3d::prelude::SharedShape>>>,
+    shapes: HashMap<(u64, [u32; 3], [u32; 3]), Arc<Vec<rapier3d::prelude::SharedShape>>>,
     /// (id, Size / InitialSize bits) → unshrunk per-hull SharedShapes (1:1 with `Pieces.hulls`) for GetPartsInPart overlaps.
-    overlap_hulls: HashMap<(u32, [u32; 3]), Arc<Vec<Option<rapier3d::prelude::SharedShape>>>>,
+    overlap_hulls: HashMap<(u64, [u32; 3]), Arc<Vec<Option<rapier3d::prelude::SharedShape>>>>,
+    /// Keep sizes of a live mesh sharing one template even when the size cache rolls over.
+    fixed_compounds: HashMap<u64, std::sync::Weak<FixedCompound>>,
 }
 
 fn registry() -> &'static Mutex<Registry> {
@@ -501,7 +518,7 @@ fn registry() -> &'static Mutex<Registry> {
 
 impl Registry {
     /// The geometry of `data`, read once per `key`.
-    fn read(&mut self, key: &[u8], data: &[u8], name: &str) -> (Geometry, u32) {
+    fn read(&mut self, key: &[u8], data: &[u8], name: &str) -> Geometry {
         if let Some(found) = self.by_blob.get(key) {
             return found.clone();
         }
@@ -510,25 +527,18 @@ impl Registry {
             rustudio_core::studio_content::post(false, text);
             Geometry::Block
         });
-        let id = match &g {
-            Geometry::Pieces(p) => {
-                self.pieces.push(p.clone());
-                self.pieces.len() as u32
-            }
-            Geometry::Block => 0,
-        };
-        self.by_blob.insert(key.to_vec(), (g.clone(), id));
-        (g, id)
+        self.by_blob.insert(key.to_vec(), g.clone());
+        g
     }
 }
 
 /// A part's collision geometry from its stored data (decoded once per
-/// distinct blob) and its registry id for `pieces` / `shapes` (0: none), or
+/// distinct blob), or
 /// None when it has no data (or is no MeshPart or union). As in Studio the
 /// data is PhysicalConfigData, else an older file's PhysicsData, which can be
 /// a key into CSGDictionaryService; a part whose data can't be read collides
 /// as its box. Cheap enough to ask per ray or step.
-pub fn of_part_id(d: &Document, r: Ref) -> Option<(Geometry, u32)> {
+pub fn of_part(d: &Document, r: Ref) -> Option<Geometry> {
     let inst = d.dom.get_by_ref(r)?;
     if let Some(Variant::SharedString(s)) = inst.properties.get(&rustudio_core::ukey!("PhysicalConfigData")) {
         if !s.data().is_empty() {
@@ -542,7 +552,7 @@ pub fn of_part_id(d: &Document, r: Ref) -> Option<(Geometry, u32)> {
     if data.is_empty() {
         // Not stored: the class default, a box. Stored empty: no data.
         return match d.prop(r, "PhysicalConfigData")? {
-            Variant::SharedString(s) if !s.data().is_empty() => Some((Geometry::Block, 0)),
+            Variant::SharedString(s) if !s.data().is_empty() => Some(Geometry::Block),
             _ => None,
         };
     }
@@ -559,7 +569,7 @@ pub fn of_part_id(d: &Document, r: Ref) -> Option<(Geometry, u32)> {
                 reg.read(s.hash().as_bytes(), s.data(), &inst.name)
             }
             // A client can still get it.
-            None => (Geometry::Block, 0),
+            None => Geometry::Block,
         }
     } else {
         let s = rbx_dom_weak::types::SharedString::new(data.to_vec());
@@ -569,26 +579,15 @@ pub fn of_part_id(d: &Document, r: Ref) -> Option<(Geometry, u32)> {
     Some(found)
 }
 
-pub fn of_part(d: &Document, r: Ref) -> Option<Geometry> {
-    of_part_id(d, r).map(|(g, _)| g)
-}
-
-/// The pieces registered under `id` (from `of_part_id`).
-pub fn pieces(id: u32) -> Option<Arc<Pieces>> {
-    let reg = registry().lock().ok()?;
-    reg.pieces.get((id as usize).checked_sub(1)?).cloned()
-}
-
-/// The pieces of `id` stretched by `scale` (to a part of `size`) and pulled
+/// The pieces stretched by `scale` (to a part of `size`) and pulled
 /// in by SWEEP_SHRINK, as parry shapes (convex hulls, then the explicit
 /// triangles) in the part's space, for sweeps; cached.
-pub fn shapes(id: u32, scale: Vec3, size: Vec3) -> Option<Arc<Vec<rapier3d::prelude::SharedShape>>> {
+pub fn shapes(p: &Pieces, scale: Vec3, size: Vec3) -> Option<Arc<Vec<rapier3d::prelude::SharedShape>>> {
     use rapier3d::prelude::{SharedShape, Vector};
-    let key = (id, scale.to_array().map(f32::to_bits), size.to_array().map(f32::to_bits));
+    let key = (p.id, scale.to_array().map(f32::to_bits), size.to_array().map(f32::to_bits));
     if let Some(s) = registry().lock().ok()?.shapes.get(&key) {
         return Some(s.clone());
     }
-    let p = pieces(id)?;
     let half = size * 0.5;
     let pull = Vec3::select(half.cmpgt(Vec3::splat(SWEEP_SHRINK)), (half - SWEEP_SHRINK) / half, Vec3::ZERO);
     let k = scale * pull;
@@ -610,7 +609,15 @@ pub fn shapes(id: u32, scale: Vec3, size: Vec3) -> Option<Arc<Vec<rapier3d::prel
     Some(out)
 }
 
-type ColliderShapeKey = (u32, [u32; 3], bool, bool);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ColliderKind {
+    Moving,
+    Fixed,
+    Touch,
+    TouchTemplate,
+}
+
+type ColliderShapeKey = (u64, [u32; 3], ColliderKind);
 static COLLIDER_SHAPES: OnceLock<Mutex<HashMap<ColliderShapeKey, Option<rapier3d::prelude::SharedShape>>>> =
     OnceLock::new();
 
@@ -629,7 +636,7 @@ pub fn clear_shape_caches() {
 }
 
 /// Drops all `PhysicalConfigData` caches including decoded convex pieces.
-/// Safe to call only when no live `Physics` world references registry ids (e.g. after Play stops).
+/// Live worlds and queries hold their own references to the pieces they use.
 pub fn clear_all_caches() {
     if let Some(cache) = COLLIDER_SHAPES.get() {
         if let Ok(mut c) = cache.lock() {
@@ -637,27 +644,22 @@ pub fn clear_all_caches() {
         }
     }
     if let Ok(mut reg) = registry().lock() {
-        reg.shapes.clear();
-        reg.overlap_hulls.clear();
-        reg.by_blob.clear();
-        reg.by_part.clear();
-        reg.pieces.clear();
+        *reg = Registry::default();
     }
 }
 
 /// Cached unshrunk parry convex-hull shapes stretched by `scale`, indexed 1:1
 /// with `Pieces.hulls`, for BVH-accelerated overlap queries (`GetPartsInPart`).
 pub fn overlap_hull_shapes(
-    id: u32,
+    p: &Pieces,
     scale: Vec3,
 ) -> Option<Arc<Vec<Option<rapier3d::prelude::SharedShape>>>> {
     use rapier3d::prelude::{SharedShape, Vector};
     let s = scale.abs().max(Vec3::splat(1e-6));
-    let key = (id, s.to_array().map(f32::to_bits));
+    let key = (p.id, s.to_array().map(f32::to_bits));
     if let Some(cached) = registry().lock().ok()?.overlap_hulls.get(&key) {
         return Some(cached.clone());
     }
-    let p = pieces(id)?;
     let v = |q: Vec3| Vector::new(q.x * s.x, q.y * s.y, q.z * s.z);
     let out: Vec<Option<SharedShape>> = p
         .hulls
@@ -823,22 +825,172 @@ pub fn ray(p: &Pieces, xf: &rustudio_core::math::Xform, scale: Vec3, o: Vec3, di
     best
 }
 
-/// Physics' collider from the pieces registered under `id`, stretched by
+// Validate each hull once per asset, but keep only its bounds until a detailed
+// query needs the topology. A thin hull may only succeed after stretching.
+struct FixedCompound {
+    pieces: Arc<Pieces>,
+    bounds: OnceLock<Option<Aabb>>,
+    unit: OnceLock<SharedShape>,
+}
+
+impl FixedCompound {
+    fn hulls(&self) -> impl Iterator<Item = Option<rapier3d::parry::shape::ConvexPolyhedron>> + '_ {
+        self.pieces.hulls.iter().filter(|h| !h.flat && h.points.len() >= 4).map(|h| {
+            let points: Vec<_> = h.points.iter().map(|v| Vector::new(v.x, v.y, v.z)).collect();
+            crate::collision::convex_piece(&points)
+        })
+    }
+
+    fn bounds(&self) -> Option<Aabb> {
+        *self.bounds.get_or_init(|| {
+            let mut bounds = Aabb::new_invalid();
+            let mut solids = 0;
+            for hull in self.hulls() {
+                let aabb = hull?.local_aabb();
+                bounds.take_point(aabb.mins);
+                bounds.take_point(aabb.maxs);
+                solids += 1;
+            }
+            if solids == 0 || solids + self.pieces.tris.len() < 2 {
+                return None;
+            }
+            for v in self.pieces.tris.iter().flatten() {
+                bounds.take_point(Vector::new(v.x, v.y, v.z));
+            }
+            Some(bounds)
+        })
+    }
+
+    fn unit(&self) -> &SharedShape {
+        self.unit.get_or_init(|| {
+            let hulls = self.hulls().map(|h| SharedShape::new(h.expect("validated fixed hull")));
+            let tris = self.pieces.tris.iter().map(|t| {
+                let [a, b, c] = t.map(|v| Vector::new(v.x, v.y, v.z));
+                SharedShape::triangle(a, b, c)
+            });
+            SharedShape::compound(hulls.chain(tris).map(|s| (Pose::IDENTITY, s)).collect())
+        })
+    }
+}
+
+#[derive(Clone)]
+struct ScaledCompound {
+    source: Arc<FixedCompound>,
+    bounds: Aabb,
+    scale: Vector,
+    scaled: OnceLock<SharedShape>,
+}
+
+impl ScaledCompound {
+    fn for_mesh(pieces: &Arc<Pieces>, scale: Vector) -> Option<SharedShape> {
+        let source = {
+            let mut reg = registry().lock().ok()?;
+            let slot = reg.fixed_compounds.entry(pieces.id).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let source = Arc::new(FixedCompound {
+                    pieces: pieces.clone(),
+                    bounds: OnceLock::new(),
+                    unit: OnceLock::new(),
+                });
+                *slot = Arc::downgrade(&source);
+                source
+            })
+        };
+        let bounds = source.bounds()?.scaled(scale);
+        Some(SharedShape::new(Self { source, bounds, scale, scaled: OnceLock::new() }))
+    }
+
+    fn resolve(&self) -> &dyn Shape {
+        if self.scale == Vector::ONE {
+            return self.source.unit().as_ref();
+        }
+        self.scaled.get_or_init(|| {
+            // Only convex polyhedra and triangles, both exactly scalable.
+            SharedShape(self.source.unit().scale_dyn(self.scale, 0).expect("scalable stored compound").into())
+        }).as_ref()
+    }
+}
+
+impl Shape for ScaledCompound {
+    fn compute_local_aabb(&self) -> Aabb {
+        self.bounds
+    }
+
+    fn compute_local_bounding_sphere(&self) -> BoundingSphere {
+        self.compute_local_aabb().bounding_sphere()
+    }
+
+    fn clone_dyn(&self) -> Box<dyn Shape> {
+        Box::new(self.clone())
+    }
+
+    fn scale_dyn(&self, scale: Vector, subdivisions: u32) -> Option<Box<dyn Shape>> {
+        self.resolve().scale_dyn(scale, subdivisions)
+    }
+
+    fn mass_properties(&self, density: f32) -> MassProperties {
+        self.resolve().mass_properties(density)
+    }
+
+    fn shape_type(&self) -> ShapeType {
+        ShapeType::Compound
+    }
+
+    fn as_typed_shape(&self) -> TypedShape<'_> {
+        self.resolve().as_typed_shape()
+    }
+
+    fn as_composite_shape(&self) -> Option<&(dyn CompositeShape + Sync)> {
+        self.resolve().as_composite_shape()
+    }
+
+    fn ccd_thickness(&self) -> f32 {
+        self.resolve().ccd_thickness()
+    }
+
+    fn ccd_angular_thickness(&self) -> f32 {
+        self.resolve().ccd_angular_thickness()
+    }
+}
+
+impl RayCast for ScaledCompound {
+    fn cast_local_ray_and_get_normal(&self, ray: &Ray, max: f32, solid: bool) -> Option<RayIntersection> {
+        self.resolve().cast_local_ray_and_get_normal(ray, max, solid)
+    }
+}
+
+impl PointQuery for ScaledCompound {
+    fn project_local_point(&self, point: Vector, solid: bool) -> PointProjection {
+        self.resolve().project_local_point(point, solid)
+    }
+
+    fn project_local_point_and_get_feature(&self, point: Vector) -> (PointProjection, FeatureId) {
+        self.resolve().project_local_point_and_get_feature(point)
+    }
+
+    fn contains_local_point(&self, point: Vector) -> bool {
+        self.resolve().contains_local_point(point)
+    }
+}
+
+/// Physics' collider from the stored pieces, stretched by
 /// `scale` (Size / InitialSize): Studio's own convex pieces (its physics
 /// collides with these, not with a decomposition of the render mesh), as a
 /// compound; flat pieces and the explicit triangles are left out of a
 /// moving part (they hold no volume), an anchored one (`fixed`) keeps the
 /// triangles (a union's thin skins are stored that way: a test place's graveyard island
-/// ground has some). With `touch_only`, one hull around every piece (a
-/// moving CanCollide=false part only reports touches). Cached.
-pub fn collider_shape(id: u32, scale: Vec3, touch_only: bool, fixed: bool) -> Option<rapier3d::prelude::SharedShape> {
-    use rapier3d::prelude::{Pose, SharedShape, Vector};
-    let key: ColliderShapeKey = (id, scale.to_array().map(f32::to_bits), touch_only, fixed);
+/// ground has some). With `touch_only`, one reduced hull for touch events. Cached.
+pub fn collider_shape(p: &Arc<Pieces>, scale: Vec3, touch_only: bool, fixed: bool) -> Option<rapier3d::prelude::SharedShape> {
+    let kind = if touch_only { ColliderKind::Touch } else if fixed { ColliderKind::Fixed } else { ColliderKind::Moving };
+    cached_collider(p, scale, kind)
+}
+
+fn cached_collider(p: &Arc<Pieces>, scale: Vec3, kind: ColliderKind) -> Option<SharedShape> {
+    let key = (p.id, scale.to_array().map(f32::to_bits), kind);
     let cache = COLLIDER_SHAPES.get_or_init(Default::default);
     if let Some(s) = cache.lock().ok()?.get(&key) {
         return s.clone();
     }
-    let p = pieces(id)?;
     let s = Vector::new(scale.x, scale.y, scale.z);
     let v = |q: &Vec3| Vector::new(q.x, q.y, q.z) * s;
     let solid = p.hulls.iter().enumerate().filter(|(_, h)| !h.flat && h.points.len() >= 4);
@@ -846,14 +998,29 @@ pub fn collider_shape(id: u32, scale: Vec3, touch_only: bool, fixed: bool) -> Op
     // across part sizes, but retry on scaled points if a thin hull failed there.
     let stretch = scale != Vec3::ONE && scale.is_finite() && scale.min_element() > 0.0;
     let scaled = |unit: &SharedShape| unit.as_convex_polyhedron()?.clone().scaled(s).map(SharedShape::new);
-    let shape = if touch_only {
-        let unit = if stretch { collider_shape(id, Vec3::ONE, true, fixed) } else { None };
-        unit.as_ref().and_then(scaled).or_else(|| {
+    let fixed = kind == ColliderKind::Fixed;
+    let deferred = if fixed && (stretch || scale == Vec3::ONE) && !p.hulls.is_empty() && p.hulls.len() + p.tris.len() > 1 {
+        ScaledCompound::for_mesh(p, s)
+    } else {
+        None
+    };
+    let shape = if matches!(kind, ColliderKind::Touch | ColliderKind::TouchTemplate) {
+        // Reduce after stretching: a nonuniform scale changes which vertices
+        // are extreme. Only the reusable template needs the full hull.
+        let unit = if stretch { cached_collider(p, Vec3::ONE, ColliderKind::TouchTemplate) } else { None };
+        let hull = unit.as_ref().and_then(scaled).or_else(|| {
             let all: Vec<Vector> = solid.flat_map(|(_, h)| h.points.iter().map(v)).collect();
             crate::collision::convex_piece(&all).map(SharedShape::new)
-        })
+        });
+        if kind == ColliderKind::Touch {
+            hull.as_ref().map(crate::collision::touch_hull_uncached)
+        } else {
+            hull
+        }
+    } else if deferred.is_some() {
+        deferred
     } else {
-        let unit = if stretch && !p.hulls.is_empty() { overlap_hull_shapes(id, Vec3::ONE) } else { None };
+        let unit = if stretch && !p.hulls.is_empty() { overlap_hull_shapes(p, Vec3::ONE) } else { None };
         let mut parts: Vec<(Pose, SharedShape)> = solid
             .filter_map(|(i, h)| {
                 unit.as_ref().and_then(|shapes| shapes[i].as_ref()).and_then(scaled)
@@ -1621,6 +1788,21 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn resetting_the_registry_keeps_live_queries_on_their_own_geometry() {
+        let mut reg = Registry::default();
+        let Geometry::Pieces(old) = reg.read(b"cube", &cube_blob(), "cube") else { panic!("block") };
+        let weak = Arc::downgrade(&old);
+        reg = Registry::default();
+        let tetra = encode_hulls(FIDELITY_HULL, &[vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z]]).unwrap();
+        let Geometry::Pieces(new) = reg.read(b"tetra", &tetra, "tetra") else { panic!("block") };
+        let point = Vector::splat(-0.5);
+        assert!(!collider_shape(&new, Vec3::ONE, false, true).unwrap().contains_local_point(point));
+        assert!(collider_shape(&old, Vec3::ONE, false, true).unwrap().contains_local_point(point));
+        drop(old);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
     fn decodes_a_one_hull_blob() {
         let Geometry::Pieces(p) = decode(&cube_blob()).unwrap() else { panic!("block") };
         assert_eq!(p.fidelity, FIDELITY_DEFAULT);
@@ -1631,8 +1813,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn stored_touch_hull_keeps_the_extremes_of_the_stretched_mesh() {
+        let mut points = Vec::new();
+        for i in 0..64 {
+            let (y, x) = (std::f32::consts::TAU * i as f32 / 64.0).sin_cos();
+            points.extend([Vec3::new(x, y, -1.0), Vec3::new(x, y, 1.0)]);
+        }
+        let expected = points.iter().map(|p| 4.0 * p.x + p.y).fold(f32::MIN, f32::max);
+        let blob = encode_hulls(FIDELITY_HULL, &[points]).unwrap();
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("MeshPart")
+            .with_property("PhysicalConfigData", SharedString::new(blob)));
+        let Geometry::Pieces(p) = of_part(&doc, part).unwrap() else { panic!("block") };
+        let _unit = collider_shape(&p, Vec3::ONE, true, true).unwrap();
+        let shape = collider_shape(&p, Vec3::new(4.0, 1.0, 1.0), true, true).unwrap();
+        let pts = shape.as_convex_polyhedron().unwrap().points();
+        assert!(pts.len() <= 50);
+        let extent = pts.iter().map(|p| p.x + p.y).fold(f32::MIN, f32::max);
+        assert!((extent - expected).abs() < 1e-5);
+    }
+
+    #[test]
     fn stretched_stored_hulls_keep_slopes_and_only_bridge_gaps_for_touch() {
-        use rapier3d::prelude::{Ray, Vector};
+        use rapier3d::parry::{math::Pose, query::intersection_test, shape::Cuboid};
         let left = vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
         let right = left.iter().map(|p| *p + Vec3::X * 3.0).collect();
         let blob = encode_hulls(FIDELITY_PRECISE, &[left, right]).unwrap();
@@ -1640,16 +1844,31 @@ pub(crate) mod tests {
         let ws = doc.workspace().unwrap();
         let part = doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("MeshPart")
             .with_property("PhysicalConfigData", SharedString::new(blob)));
-        let (_, id) = of_part_id(&doc, part).unwrap();
-        for size in [Vec3::new(4.0, 2.0, 1.0), Vec3::new(0.5, 3.0, 2.0)] {
-            let shape = collider_shape(id, size, false, true).unwrap();
+        let Geometry::Pieces(p) = of_part(&doc, part).unwrap() else { panic!("block") };
+        let mut template = None;
+        for size in [Vec3::ONE, Vec3::new(4.0, 2.0, 1.0), Vec3::new(0.5, 3.0, 2.0)] {
+            let shape = collider_shape(&p, size, false, true).unwrap();
+            let lazy = shape.as_shape::<ScaledCompound>().unwrap();
+            if let Some(first) = &template {
+                assert!(Arc::ptr_eq(first, &lazy.source));
+            } else {
+                assert!(lazy.source.unit.get().is_none());
+            }
+            template = Some(lazy.source.clone());
+            let bounds = shape.compute_aabb(&Pose::IDENTITY);
+            assert_eq!(bounds.maxs, Vector::new(4.0 * size.x, size.y, size.z));
+            assert!(lazy.scaled.get().is_none());
+            let probe = Cuboid::new(Vector::splat(0.01));
+            let inside = Pose::from_parts(Vector::new(size.x * 3.1, size.y * 0.1, size.z * 0.1), Default::default());
+            assert!(intersection_test(&Pose::IDENTITY, &*shape, &inside, &probe).unwrap().intersecting);
+            assert_eq!(bounds, lazy.resolve().compute_local_aabb());
             let ray = Ray::new(Vector::new(size.x * 0.25, size.y, size.z * 0.25), -Vector::Y);
             let hit = shape.cast_local_ray_and_get_normal(&ray, 10.0, true).unwrap();
             assert!((hit.time_of_impact - size.y * 0.5).abs() < 1e-5);
             assert!(hit.normal.dot(Vector::new(1.0 / size.x, 1.0 / size.y, 1.0 / size.z).normalize()) > 0.9999);
             let gap = Vector::new(size.x * 2.0, size.y * 0.1, size.z * 0.1);
             assert!(!shape.contains_local_point(gap));
-            assert!(collider_shape(id, size, true, true).unwrap().contains_local_point(gap));
+            assert!(collider_shape(&p, size, true, true).unwrap().contains_local_point(gap));
         }
     }
 
@@ -1880,6 +2099,7 @@ pub(crate) mod tests {
         let hull = hull_of(pts).expect("stair ramp hull");
         let hull_bvh = PieceBvh::build(&[(hull.lo, hull.hi)]);
         let pieces = Pieces {
+            id: 0,
             fidelity: FIDELITY_DEFAULT,
             mass: None,
             hulls: vec![hull],
