@@ -687,16 +687,20 @@ impl WindowState {
 
     /// Pointer has left the top-level.
     pub fn pointer_left(&mut self, removed: Weak<ThemedPointer<WinitPointerData>>) {
-        let mut new_pointers = Vec::new();
-        for pointer in self.pointers.drain(..) {
-            if let Some(pointer) = pointer.upgrade() {
-                if pointer.pointer() != removed.upgrade().unwrap().pointer() {
-                    new_pointers.push(Arc::downgrade(&pointer));
-                }
+        // rustudio: a persistent constraint outlives pointer leave. Destroy it
+        // before losing the pointer, even if keyboard focus leaves later.
+        if let Some(pointer) = removed.upgrade() {
+            let data = pointer.pointer().winit_data();
+            match self.cursor_grab_mode.current_grab_mode {
+                CursorGrabMode::Locked => data.unlock_pointer(),
+                CursorGrabMode::Confined => data.unconfine_pointer(),
+                CursorGrabMode::None => (),
             }
         }
-
-        self.pointers = new_pointers;
+        self.pointers.retain(|p| !p.ptr_eq(&removed) && p.strong_count() != 0);
+        if self.pointers.is_empty() {
+            self.cursor_grab_mode.current_grab_mode = CursorGrabMode::None;
+        }
     }
 
     /// Refresh the decorations frame if it's present returning whether the client should redraw.
@@ -927,6 +931,8 @@ impl WindowState {
 
     /// Set the cursor grabbing state on the top-level.
     pub fn set_cursor_grab(&mut self, mode: CursorGrabMode) -> Result<(), ExternalError> {
+        // rustudio: a late Play frame must not arm a grab on a background window.
+        let mode = if self.has_focus() { mode } else { CursorGrabMode::None };
         if self.cursor_grab_mode.user_grab_mode == mode {
             return Ok(());
         }
@@ -1030,6 +1036,7 @@ impl WindowState {
 
     /// Set the visibility state of the cursor.
     pub fn set_cursor_visible(&mut self, cursor_visible: bool) {
+        let cursor_visible = cursor_visible || !self.has_focus();
         self.cursor_visible = cursor_visible;
 
         if self.cursor_visible {
@@ -1080,7 +1087,13 @@ impl WindowState {
     /// Remove seat focus from the window.
     #[inline]
     pub fn remove_seat_focus(&mut self, seat: &ObjectId) {
-        self.seat_focus.remove(seat);
+        // rustudio: a hidden window may not get another redraw to release the mouse.
+        if self.seat_focus.remove(seat) && !self.has_focus() {
+            let _ = self.set_cursor_grab(CursorGrabMode::None);
+            if !self.cursor_visible {
+                self.set_cursor_visible(true);
+            }
+        }
     }
 
     /// Returns `true` if the requested state was applied.

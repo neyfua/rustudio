@@ -2758,6 +2758,18 @@ fn active_client_keeps_high_quality_when_os_unfocused_but_releases_input() {
     let ctx = egui::Context::default();
     let started = rustudio_core::sim_clock::now();
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let win = &mut game.play.as_mut().unwrap().client_windows[0];
+    win.mouse_behavior = 1;
+    win.grab_use_confined = true;
+    ctx.run_ui(egui::RawInput {
+        screen_rect: Some(screen),
+        events: vec![egui::Event::PointerMoved(screen.center())],
+        ..Default::default()
+    }, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, true, true);
+        });
+    }).textures_delta.clear();
     let raw_focused = egui::RawInput {
         focused: true,
         screen_rect: Some(screen),
@@ -2778,6 +2790,7 @@ fn active_client_keeps_high_quality_when_os_unfocused_but_releases_input() {
     out.textures_delta.clear();
     assert!(game.play.as_ref().unwrap().client_windows[0].phys.iter().any(|k| k == egui::Key::W));
     assert!(game.play.as_ref().unwrap().client_windows[0].pending_keyboard.is_some());
+    assert!(game.client_main_grab.is_some());
 
     let raw_unfocused = egui::RawInput {
         focused: false,
@@ -2791,6 +2804,10 @@ fn active_client_keeps_high_quality_when_os_unfocused_but_releases_input() {
         });
     });
     out.textures_delta.clear();
+    let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(cmds.iter().any(|c| matches!(c, egui::ViewportCommand::CursorGrab(egui::viewport::CursorGrab::None))));
+    assert!(!cmds.iter().any(|c| matches!(c, egui::ViewportCommand::CursorPosition(_))));
+    assert!(game.client_main_grab.is_none() && game.client_main_cursor_hidden.is_none());
     let win0 = &game.play.as_ref().unwrap().client_windows[0];
     assert!(win0.phys.iter().next().is_none(), "unfocused window must release physical keys");
     assert!(win0.pending_keyboard.is_none(), "unfocused window must clear pending keyboard");

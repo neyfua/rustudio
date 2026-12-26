@@ -324,8 +324,8 @@ impl WinitPointerData {
     }
 
     pub fn unconfine_pointer(&self) {
-        let inner = self.inner.lock().unwrap();
-        if let Some(confined_pointer) = inner.confined_pointer.as_ref() {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(confined_pointer) = inner.confined_pointer.take() {
             confined_pointer.destroy();
         }
     }

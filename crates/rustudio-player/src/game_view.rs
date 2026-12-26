@@ -629,6 +629,12 @@ pub(crate) fn web_release_any_pointer_lock() {
     rustudio_core::studio_vfs::set_cursor_visible(true);
 }
 
+// Alt-Tab out and back can arrive in one redraw. The native grab was lost
+// even if the window has focus again by the end of the frame.
+fn cursor_focused(input: &egui::InputState) -> bool {
+    input.focused && !input.raw.events.contains(&egui::Event::WindowFocused(false))
+}
+
 // Touch generates a synthetic pointer jump to the new finger. Touch look
 // already receives that finger's motion, so never feed it to mouse look.
 fn locked_mouse_motion(events: &[egui::Event], pointer_delta: Vec2) -> Vec2 {
@@ -682,6 +688,41 @@ fn release_game_mouse_releases_main_window_play_client_grab_and_cursor() {
     assert!(game.client_main_cursor_hidden.is_none());
     assert!(game.cursor_log.iter().any(|s| s == "client-main-grab:none"));
     assert!(game.cursor_log.iter().any(|s| s == "client-main-cursor:show"));
+}
+
+#[test]
+fn play_focus_switch_releases_without_warping_or_regrabbing_in_the_same_frame() {
+    use egui::{Event, ViewportCommand as V, viewport::CursorGrab};
+    let mut game = Game::new(None);
+    game.start_play_joined();
+    game.show_core_gui = false;
+    let ctx = egui::Context::default();
+    let at = Pos2::new(120.0, 100.0);
+    let frame = |game: &mut Game, focused, events| {
+        let mut out = ctx.run_ui(egui::RawInput { focused, events, ..Default::default() }, |ui| {
+            let resp = ui.allocate_rect(ui.max_rect(), egui::Sense::click_and_drag());
+            game.update_game_mouse(&ctx, &resp, Vec2::ZERO, &[]);
+        });
+        out.textures_delta.clear();
+        out.viewport_output.remove(&egui::ViewportId::ROOT).unwrap().commands
+    };
+    let play = game.play.as_mut().unwrap();
+    play.mouse_behavior = 1;
+    play.mouse_icon = false;
+    let cmds = frame(&mut game, false, vec![Event::WindowFocused(false), Event::PointerMoved(at)]);
+    assert!(!cmds.iter().any(|c| matches!(c, V::CursorGrab(_) | V::CursorVisible(false) | V::CursorPosition(_))));
+    for confined in [false, true] {
+        game.grab_use_confined = confined;
+        frame(&mut game, true, vec![Event::WindowFocused(true), Event::PointerMoved(at)]);
+        assert!(game.lock_center_held());
+        let cmds = frame(&mut game, true, vec![
+            Event::WindowFocused(false), Event::WindowFocused(true), Event::PointerMoved(at),
+        ]);
+        assert!(cmds.iter().any(|c| matches!(c, V::CursorGrab(CursorGrab::None))));
+        assert!(cmds.iter().any(|c| matches!(c, V::CursorVisible(true))));
+        assert!(!cmds.iter().any(|c| matches!(c, V::CursorPosition(_))));
+        assert!(!game.lock_center_held());
+    }
 }
 
 /// Sum of raw (unaccelerated, unclamped) mouse motion this frame.
@@ -823,7 +864,7 @@ impl Game {
     fn release_game_grab(&mut self, ctx: &egui::Context, g: &LookGrab, label: &str) {
         use egui::viewport::CursorGrab;
         use egui::ViewportCommand as V;
-        for c in rustudio_engine::mouse_lock::release(g.start, g.confined) {
+        for c in rustudio_engine::mouse_lock::release(g.start, g.confined && ctx.input(cursor_focused)) {
             match c {
                 rustudio_engine::mouse_lock::Cmd::Release => self.cursor_cmd(ctx, V::CursorGrab(CursorGrab::None), label),
                 rustudio_engine::mouse_lock::Cmd::MoveTo(p) => {
@@ -846,6 +887,10 @@ impl Game {
         use egui::viewport::CursorGrab;
         use egui::ViewportCommand as V;
         self.look_grab_ended = false;
+        if !ctx.input(cursor_focused) {
+            self.release_look_grab(ctx);
+            return None;
+        }
         let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some()
             || egui::Popup::is_any_open(ctx)
             || ctx.data(|d| d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false));
@@ -1001,6 +1046,12 @@ impl Game {
                 ctx.send_viewport_cmd(V::Fullscreen(on));
             }
         }
+        if !ctx.input(cursor_focused) {
+            self.right_pan = false;
+            self.grab_use_confined = !rustudio_engine::mouse_lock::platform_locks();
+            self.release_game_mouse(ctx);
+            return;
+        }
         let Some((behavior, icon, menu, kicked)) = self
             .play
             .as_ref()
@@ -1066,22 +1117,9 @@ impl Game {
         // LockCenter holds whatever the pointer is over, as Roblox does; it
         // only needs the pointer inside the game view to begin. A window that
         // lost focus has lost its grab too, so take it again on return.
-        let (focused, inside) = ctx.input(|i| {
-            (
-                i.focused,
-                i.pointer.latest_pos().is_some_and(|p| resp.rect.contains(p)),
-            )
-        });
-        if !focused {
-            // Ask for a real lock again on return; a confine fallback found
-            // earlier is re-detected if the platform still can't lock.
-            self.grab_use_confined = !rustudio_engine::mouse_lock::platform_locks();
-            if let Some(g) = self.game_grab.take() {
-                self.release_game_grab(ctx, &g, "game-grab:unfocused");
-            }
-        }
+        let inside = ctx.input(|i| i.pointer.latest_pos().is_some_and(|p| resp.rect.contains(p)));
         let begin = if behavior == 1 { inside } else { resp.hovered() };
-        let want = focused && behavior != 0 && (begin || self.game_grab.is_some());
+        let want = behavior != 0 && (begin || self.game_grab.is_some());
         if want && self.game_grab.is_none() {
             let start = ctx
                 .input(|i| i.pointer.latest_pos())
@@ -1224,7 +1262,7 @@ impl Game {
         if self.play.is_none() {
             return;
         }
-        let os_focused = ctx.input(|i| i.focused);
+        let os_focused = ctx.input(cursor_focused);
         let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some()
             || egui::Popup::is_any_open(ctx)
             || ctx.data(|d| d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false));
@@ -1513,7 +1551,7 @@ impl Game {
             // (a Locked cursor never moved; a Confined one goes back after
             // the release: mouse_lock::release)
             self.cursor_cmd(ctx, V::CursorGrab(CursorGrab::None), "grab:none");
-            if grab.confined {
+            if grab.confined && ctx.input(cursor_focused) {
                 self.cursor_cmd(ctx, V::CursorPosition(grab.start), "restore-position");
             }
             self.cursor_cmd(ctx, V::CursorVisible(true), "show");
@@ -7083,7 +7121,8 @@ impl Game {
         let ctx = ui.ctx().clone();
         let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
-        let focused = window_focused && ctx.input(|i| i.focused);
+        let os_focused = ctx.input(cursor_focused);
+        let focused = window_focused && os_focused;
         let pointer_delta = ctx.input(|i| i.pointer.delta());
         let wheel = wheel_events(&ctx);
         // The in-game menu belongs to the focused Client (Play Solo: its only
@@ -7238,7 +7277,7 @@ impl Game {
                 win.grab_use_confined = !rustudio_engine::mouse_lock::platform_locks();
                 if let Some(g) = win.game_grab.take() {
                     #[cfg(not(target_arch = "wasm32"))]
-                    for c in rustudio_engine::mouse_lock::release(g.start, g.confined) {
+                    for c in rustudio_engine::mouse_lock::release(g.start, g.confined && os_focused) {
                         match c {
                             rustudio_engine::mouse_lock::Cmd::Release => ctx.send_viewport_cmd(V::CursorGrab(CursorGrab::None)),
                             rustudio_engine::mouse_lock::Cmd::MoveTo(p) => ctx.send_viewport_cmd(V::CursorPosition(p)),
