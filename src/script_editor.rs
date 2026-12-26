@@ -4152,7 +4152,6 @@ impl Editor {
                     let caret_line = Some(buf.last_cursor.0);
                     let ppp_bits = ui.ctx().pixels_per_point().to_bits();
                     let atlas_gen = ui.ctx().fonts(|f| f.font_atlas_generation());
-                    let font_pack_rev = rustudio_engine::ti::font_pack_rev();
                     let gutter_key = {
                         use std::hash::{Hash, Hasher};
                         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -4161,7 +4160,6 @@ impl Editor {
                         font.size.to_bits().hash(&mut h);
                         ppp_bits.hash(&mut h);
                         atlas_gen.hash(&mut h);
-                        font_pack_rev.hash(&mut h);
                         script_theme.gutter_fg.to_array().hash(&mut h);
                         script_theme.gutter_active_fg.to_array().hash(&mut h);
                         script_theme.error.to_array().hash(&mut h);
@@ -4271,7 +4269,6 @@ impl Editor {
                         font.size.to_bits().hash(&mut h);
                         ppp_bits.hash(&mut h);
                         atlas_gen.hash(&mut h);
-                        font_pack_rev.hash(&mut h);
                         swatch_slot_w.to_bits().hash(&mut h);
                         script_theme.background.to_array().hash(&mut h);
                         let mut palette = script_theme;
@@ -7959,7 +7956,8 @@ mod tests {
             .map(|(k, g)| (*k, Arc::clone(g)))
             .expect("cached_gutter populated");
 
-        // Second unchanged frame reuses both cached galleys.
+        // Installing fonts in another context must not invalidate this atlas.
+        rustudio_engine::ti::install(&egui::Context::default());
         draw_frame(&mut app);
         let (galley_k2, galley_2) = app
             .ed
