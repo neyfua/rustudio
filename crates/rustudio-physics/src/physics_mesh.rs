@@ -838,15 +838,26 @@ pub fn collider_shape(id: u32, scale: Vec3, touch_only: bool, fixed: bool) -> Op
         return s.clone();
     }
     let p = pieces(id)?;
-    let v = |q: &Vec3| Vector::new(q.x * scale.x, q.y * scale.y, q.z * scale.z);
-    let solid: Vec<&Hull> = p.hulls.iter().filter(|h| !h.flat && h.points.len() >= 4).collect();
+    let s = Vector::new(scale.x, scale.y, scale.z);
+    let v = |q: &Vec3| Vector::new(q.x, q.y, q.z) * s;
+    let solid = p.hulls.iter().enumerate().filter(|(_, h)| !h.flat && h.points.len() >= 4);
+    // A positive stretch preserves hull topology. Reuse the InitialSize hulls
+    // across part sizes, but retry on scaled points if a thin hull failed there.
+    let stretch = scale != Vec3::ONE && scale.is_finite() && scale.min_element() > 0.0;
+    let scaled = |unit: &SharedShape| unit.as_convex_polyhedron()?.clone().scaled(s).map(SharedShape::new);
     let shape = if touch_only {
-        let all: Vec<Vector> = solid.iter().flat_map(|h| h.points.iter().map(v)).collect();
-        SharedShape::convex_hull(&all)
+        let unit = if stretch { collider_shape(id, Vec3::ONE, true, fixed) } else { None };
+        unit.as_ref().and_then(scaled).or_else(|| {
+            let all: Vec<Vector> = solid.flat_map(|(_, h)| h.points.iter().map(v)).collect();
+            SharedShape::convex_hull(&all)
+        })
     } else {
+        let unit = if stretch && !p.hulls.is_empty() { overlap_hull_shapes(id, Vec3::ONE) } else { None };
         let mut parts: Vec<(Pose, SharedShape)> = solid
-            .iter()
-            .filter_map(|h| SharedShape::convex_hull(&h.points.iter().map(v).collect::<Vec<_>>()))
+            .filter_map(|(i, h)| {
+                unit.as_ref().and_then(|shapes| shapes[i].as_ref()).and_then(scaled)
+                    .or_else(|| SharedShape::convex_hull(&h.points.iter().map(v).collect::<Vec<_>>()))
+            })
             .map(|s| (Pose::IDENTITY, s))
             .collect();
         if fixed && !p.tris.is_empty() {
@@ -1616,6 +1627,67 @@ pub(crate) mod tests {
         assert_eq!(p.hulls[0].points.len(), 8);
         assert_eq!(p.hulls[0].planes.len(), 6);
         assert_eq!(p.hulls[0].lo, Vec3::splat(-1.0));
+    }
+
+    #[test]
+    fn stretched_stored_hulls_keep_slopes_and_only_bridge_gaps_for_touch() {
+        use rapier3d::prelude::{Ray, Vector};
+        let left = vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+        let right = left.iter().map(|p| *p + Vec3::X * 3.0).collect();
+        let blob = encode_hulls(FIDELITY_PRECISE, &[left, right]).unwrap();
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("MeshPart")
+            .with_property("PhysicalConfigData", SharedString::new(blob)));
+        let (_, id) = of_part_id(&doc, part).unwrap();
+        for size in [Vec3::new(4.0, 2.0, 1.0), Vec3::new(0.5, 3.0, 2.0)] {
+            let shape = collider_shape(id, size, false, true).unwrap();
+            let ray = Ray::new(Vector::new(size.x * 0.25, size.y, size.z * 0.25), -Vector::Y);
+            let hit = shape.cast_local_ray_and_get_normal(&ray, 10.0, true).unwrap();
+            assert!((hit.time_of_impact - size.y * 0.5).abs() < 1e-5);
+            assert!(hit.normal.dot(Vector::new(1.0 / size.x, 1.0 / size.y, 1.0 / size.z).normalize()) > 0.9999);
+            let gap = Vector::new(size.x * 2.0, size.y * 0.1, size.z * 0.1);
+            assert!(!shape.contains_local_point(gap));
+            assert!(collider_shape(id, size, true, true).unwrap().contains_local_point(gap));
+        }
+    }
+
+    #[test]
+    fn decodes_thin_piece_when_parry_cannot_finish_the_hull() {
+        // This near-collinear point order triggers Parry's "exiting an unfinished work".
+        let points: [[f32; 3]; 14] = [
+            [89.0, 82.76311, -86.3303],
+            [96.0, 89.2745, -93.1268],
+            [-20.0, -18.5918, 19.393002],
+            [67.0, 62.3069, -64.994804],
+            [82.0, 76.2571, -79.5425],
+            [-83.0, -77.186104, 80.5007],
+            [77.0, 71.6131, -74.681305],
+            [54.0, 50.2123, -52.371902],
+            [-30.0, -27.8922, 29.090101],
+            [-8.0, -7.4456, 7.7510004],
+            [-47.0, -43.7135, 45.5878],
+            [-13.0, -12.0893, 12.6183],
+            [-92.0, -85.5532, 89.2365],
+            [47.0, 43.7196, -45.5829],
+        ];
+        let mut raw = Vec::new();
+        for v in [1u32, 14, 24, 14, 24, 0, 14, 4, 168] {
+            raw.extend(v.to_le_bytes());
+        }
+        let lo = Vec3::new(-92.0, -85.5532, -93.1268);
+        let hi = Vec3::new(96.0, 89.2745, 89.2365);
+        for v in [lo.to_array(), hi.to_array()].into_iter().flatten() {
+            raw.extend(v.to_le_bytes());
+        }
+        raw.extend(7u32.to_le_bytes()); // 11 C symbols followed by E.
+        for v in points.into_iter().flatten() {
+            raw.extend(v.to_le_bytes());
+        }
+        let mut blob = b"CSGPHS\x08\0\0\0\x03\0".to_vec();
+        blob.extend(zstd::stream::encode_all(&raw[..], 3).unwrap());
+        let Geometry::Pieces(p) = decode(&blob).unwrap() else { panic!("block") };
+        assert_eq!(p.bounds(), Some((lo, hi)));
     }
 
     /// Studio's PreciseConvexDecomposition encodes single-triangle terrain sheets

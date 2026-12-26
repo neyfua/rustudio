@@ -878,17 +878,28 @@ fn rounded_cylinders() -> bool {
     })
 }
 
-/// The collider shape for a part, the shape's own offset inside the part,
-/// and whether a better (mesh) shape is still on its way.
-fn collider(sig: &Sig) -> (rp::ColliderBuilder, rp::Pose, bool) {
-    let h = sig.size * 0.5;
-    let pts = |list: &[[f32; 3]]| -> Vec<rp::Vector> {
-        list.iter()
-            .map(|p| rp::Vector::new(p[0] * h.x, p[1] * h.y, p[2] * h.z))
-            .collect()
-    };
-    let mut offset = rp::Pose::IDENTITY;
-    let mut pending = false;
+type MeshKey<'a> = (u32, [u32; 3], &'a str, u32, [u32; 3], bool, bool);
+type PreparedMeshes<'a> = HashMap<MeshKey<'a>, (&'a Sig, Option<rp::SharedShape>)>;
+
+fn mesh_key(sig: &Sig) -> Option<MeshKey<'_>> {
+    let id = sig.mesh.as_deref()?;
+    if sig.fidelity == crate::collision::FIDELITY_BOX
+        || (cfg!(any(target_os = "ios", target_os = "android")) && !sig.collide)
+    {
+        return None;
+    }
+    Some((
+        sig.pieces,
+        sig.piece_scale.to_array().map(f32::to_bits),
+        id,
+        sig.fidelity,
+        sig.size.to_array().map(f32::to_bits),
+        sig.anchored,
+        sig.collide,
+    ))
+}
+
+fn collider_mesh(sig: &Sig) -> Option<(rp::SharedShape, bool)> {
     // A moving CanCollide=false mesh only reports touches (it never pushes
     // anything): it touches as its convex hull (reduced to 50 extreme
     // points), not its decomposition. A compound of convex pieces on a moving
@@ -899,7 +910,7 @@ fn collider(sig: &Sig) -> (rp::ColliderBuilder, rp::Pose, bool) {
     // On iOS, CanCollide=false decorative MeshParts (foliage, props, fog
     // planes) stay plain cuboid sensors so cloning tens of thousands of
     // non-colliding meshes into Workspace never builds trimeshes or convex hulls.
-    let mesh = if cfg!(any(target_os = "ios", target_os = "android")) && !sig.collide {
+    if cfg!(any(target_os = "ios", target_os = "android")) && !sig.collide {
         None
     } else {
         let stored = (sig.pieces != 0 && sig.mesh.is_some() && sig.fidelity != crate::collision::FIDELITY_BOX)
@@ -918,7 +929,24 @@ fn collider(sig: &Sig) -> (rp::ColliderBuilder, rp::Pose, bool) {
         } else {
             mesh_shape(sig)
         }
+    }
+}
+
+/// The collider shape for a part, the shape's own offset inside the part,
+/// and whether a better (mesh) shape is still on its way.
+fn collider(sig: &Sig) -> (rp::ColliderBuilder, rp::Pose, bool) {
+    collider_with_mesh(sig, collider_mesh(sig))
+}
+
+fn collider_with_mesh(sig: &Sig, mesh: Option<(rp::SharedShape, bool)>) -> (rp::ColliderBuilder, rp::Pose, bool) {
+    let h = sig.size * 0.5;
+    let pts = |list: &[[f32; 3]]| -> Vec<rp::Vector> {
+        list.iter()
+            .map(|p| rp::Vector::new(p[0] * h.x, p[1] * h.y, p[2] * h.z))
+            .collect()
     };
+    let mut offset = rp::Pose::IDENTITY;
+    let mut pending = false;
     let b = match sig.kind {
         _ if mesh.is_some() => {
             let (shape, p) = mesh.expect("mesh shape");
@@ -3206,38 +3234,24 @@ impl Physics {
         }
         drop(b3);
         let _b4 = rustudio_core::bench::scope("pb_asm");
-        // Pre-build unique mesh/union collider shapes in parallel across CPU cores
-        // so the deterministic sequential insertion loop below hits warm caches.
+        // Keep finished shapes through insertion: a large batch can evict the
+        // entire global cache several times before the first part is inserted.
+        let mut prepared = PreparedMeshes::default();
         if info.len() >= 64 {
             if let Some(pool) = par_pool() {
-                type WarmKey = (u32, [u32; 3], Option<std::sync::Arc<str>>, u32, [u32; 3], bool, bool);
-                let mut seen: HashSet<WarmKey> = HashSet::default();
-                let mut unique_sigs: Vec<&Sig> = Vec::new();
                 for (_, sig) in info.values() {
-                    if sig.mesh.is_none() || sig.fidelity == crate::collision::FIDELITY_BOX {
-                        continue;
-                    }
-                    if cfg!(any(target_os = "ios", target_os = "android")) && !sig.collide {
-                        continue;
-                    }
-                    let key: WarmKey = (
-                        sig.pieces,
-                        sig.piece_scale.to_array().map(f32::to_bits),
-                        sig.mesh.clone(),
-                        sig.fidelity,
-                        sig.size.to_array().map(f32::to_bits),
-                        sig.anchored,
-                        sig.collide,
-                    );
-                    if seen.insert(key) {
-                        unique_sigs.push(sig);
+                    if let Some(key) = mesh_key(sig) {
+                        prepared.entry(key).or_insert((sig, None));
                     }
                 }
-                if unique_sigs.len() >= 4 {
+                if prepared.len() >= 4 {
                     use rapier3d::rayon::prelude::*;
                     pool.install(|| {
-                        unique_sigs.par_iter().for_each(|sig| {
-                            let _ = collider(sig);
+                        prepared.par_iter_mut().for_each(|(_, (sig, shape))| {
+                            // Recheck pending decompositions at insertion, as before.
+                            if let Some((s, false)) = collider_mesh(sig) {
+                                *shape = Some(s);
+                            }
                         });
                     });
                 }
@@ -3264,7 +3278,7 @@ impl Physics {
             // tens of thousands of anchored scenery parts).
             if self.adj.get(&start).is_none_or(|v| v.is_empty()) && !support.contains(&start) {
                 done.insert(start);
-                self.add_assembly(doc, &[start], &info, &prev_vel, false, &groups_snap);
+                self.add_assembly(doc, &[start], &info, &prev_vel, false, &groups_snap, &prepared);
                 self.rebuilt += 1;
                 continue;
             }
@@ -3290,7 +3304,7 @@ impl Physics {
                 || group
                     .iter()
                     .any(|&r| self.neighbours(r).any(|n| !info.contains_key(&n) && Self::is_terrain(doc, ws, n)));
-            self.add_assembly(doc, &group, &info, &prev_vel, held, &groups_snap);
+            self.add_assembly(doc, &group, &info, &prev_vel, held, &groups_snap, &prepared);
             self.rebuilt += 1;
         }
     }
@@ -3303,7 +3317,14 @@ impl Physics {
         prev_vel: &HashMap<Ref, (Vec3, Vec3)>,
         held: bool,
         groups: &GroupSnapshot,
+        prepared: &PreparedMeshes<'_>,
     ) {
+        let part_collider = |sig: &Sig| {
+            match mesh_key(sig).and_then(|key| prepared.get(&key)) {
+                Some((_, Some(shape))) => collider_with_mesh(sig, Some((shape.clone(), false))),
+                _ => collider(sig),
+            }
+        };
         let filtered_out = self
             .step_filter
             .as_ref()
@@ -3330,7 +3351,7 @@ impl Physics {
             };
             for r in group {
                 let (xf, sig) = &info[r];
-                let (b, offset, pending) = collider(sig);
+                let (b, offset, pending) = part_collider(sig);
                 if let (true, Some(m)) = (pending, sig.mesh.clone()) {
                     self.mesh_pending.insert(*r, (m, sig.fidelity));
                 }
@@ -3477,7 +3498,7 @@ impl Physics {
         for r in group {
             let (xf, sig) = &info[r];
             let local = inv * pose(xf);
-            let (b, offset, pending) = collider(sig);
+            let (b, offset, pending) = part_collider(sig);
             if let (true, Some(m)) = (pending, sig.mesh.clone()) {
                 self.mesh_pending.insert(*r, (m, sig.fidelity));
             }
@@ -11510,6 +11531,34 @@ mod tests {
             (at.y - 5.0).abs() < 0.6,
             "the box should rest on the bar of the L at y≈5, got {at:?}"
         );
+    }
+
+    #[test]
+    fn batch_mesh_colliders_keep_each_parts_scale_and_material() {
+        use rbx_dom_weak::types::{ContentId, SharedString};
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let blob = SharedString::new(crate::physics_mesh::cube_blob());
+        let mut parts = Vec::new();
+        for i in 0..64 {
+            let width = 2.0 + (i % 4) as f32;
+            let material = if i % 8 < 4 { 256 } else { 1088 }; // Plastic / Metal
+            let part = doc.dom.insert(ws, InstanceBuilder::new("MeshPart")
+                .with_property("Anchored", true)
+                .with_property("MeshId", ContentId::from("rbxtemp://batch-cube"))
+                .with_property("PhysicalConfigData", blob.clone())
+                .with_property("Material", rbx_dom_weak::types::Enum::from_u32(material))
+                .with_property("CFrame", CFrame::identity())
+                .with_property("InitialSize", Vector3::new(2.0, 2.0, 2.0))
+                .with_property("Size", Vector3::new(width, 2.0, 2.0)));
+            parts.push((part, width));
+        }
+        let p = Physics::new(&mut doc);
+        for (part, width) in parts {
+            let co = &p.world.colliders[p.parts[&part].collider];
+            assert_eq!(co.shape().compute_local_aabb().extents().x, width);
+            assert_eq!(co.friction(), phys_props(&doc, part).friction);
+        }
     }
 
     #[test]
