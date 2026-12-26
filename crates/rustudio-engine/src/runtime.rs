@@ -18410,6 +18410,8 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             }
         }
         domains::world::forget_collected(lua, &freed);
+        crate::spatial_grid::forget_collected(lua, &gone);
+        ext::forget_collected(lua, &freed);
         freed
     }
 

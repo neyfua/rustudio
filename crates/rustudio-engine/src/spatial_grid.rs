@@ -1321,6 +1321,19 @@ pub fn note_created(lua: &Lua, r: Ref) {
     }
 }
 
+/// Detached instances can be reparented, so retire ordering data only at GC.
+pub(crate) fn forget_collected(lua: &Lua, gone: &std::collections::HashSet<Ref>) {
+    let Some(mut sg) = lua.app_data_mut::<SpatialGrid>() else { return };
+    for &r in gone {
+        sg.part_serial.remove(&r);
+        sg.worlds.remove(&r);
+        sg.holder.remove(&r);
+        sg.unregister_link(r);
+        sg.part_links.remove(&r);
+    }
+    sg.joint_named.retain(|(joint, part), _| !gone.contains(joint) && !gone.contains(part));
+}
+
 /// A new replicated leaf cannot have existing client links. Only an already
 /// built grid needs updating; otherwise `ensure_world` will see it in the tree.
 pub(crate) fn on_streamed_leaf(lua: &Lua, d: &Document, part: Ref) {
@@ -1895,6 +1908,35 @@ pub fn for_filed_parts(lua: &Lua, d: &Document, root: Ref, mut f: impl FnMut(Ref
 mod tests {
     use super::*;
     use crate::runtime::{RunMode, Runtime, World};
+
+    #[test]
+    fn collected_worlds_release_their_parts_and_joint_history() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local world = Instance.new("WorldModel")
+            local a = Instance.new("Part", world)
+            local b = Instance.new("Part", world)
+            local weld = Instance.new("WeldConstraint", a)
+            weld.Part0, weld.Part1 = a, b
+            world:GetPartBoundsInBox(CFrame.new(), Vector3.one)
+            -- Leave the detached tree intact so the weld and both endpoints die together.
+        "#).exec().unwrap();
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        let freed = rt.collect(&|_| false, 1000);
+        assert_eq!(freed.len(), 4);
+        let sg = rt.lua.app_data_ref::<SpatialGrid>().unwrap();
+        for r in &freed {
+            assert!(!sg.worlds.contains_key(r));
+            assert!(!sg.part_serial.contains_key(r));
+            assert!(!sg.holder.contains_key(r));
+            assert!(!sg.active_links.contains_key(r));
+            assert!(!sg.part_links.contains_key(r));
+        }
+        assert!(sg.joint_named.keys().all(|(j, p)| !freed.contains(j) && !freed.contains(p)));
+    }
 
     #[test]
     fn bulk_move_scans_welded_bounds_once_per_assembly_per_batch() {
