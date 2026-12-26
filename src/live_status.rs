@@ -573,8 +573,7 @@ impl crate::app::Editor {
             ctx.request_repaint();
         }
         if cancel_reconnect {
-            self.cloud.live = None;
-            self.cloud.live_reconnect = None;
+            self.cloud.drop_live();
             self.cloud.live_banner_dismissed = false;
             self.info("Cancelled Team Create auto-reconnect");
         }

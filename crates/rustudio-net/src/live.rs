@@ -1408,6 +1408,7 @@ async fn receive_lane(
                         "Team Create compressed packet error (place={place}, channel={channel}, lane={tag:02x?}, bytes={}): {error:?}",
                         frame.len()
                     );
+                    transport_closed.store(true, Ordering::Release);
                     emit(
                         &tx,
                         &cancel,
@@ -1554,6 +1555,7 @@ async fn receive_lane(
                     let _ = file.write_all(&rtcio::frame(&frame));
                 }
             }
+            transport_closed.store(true, Ordering::Release);
             emit(
                 &tx,
                 &cancel,
@@ -2107,8 +2109,8 @@ async fn run(
                             ready = true;
                         }
                         Err(mpsc::TryRecvError::Disconnected) => {
-                            finish_rx = None;
-                            ready_done.store(true, Ordering::Release);
+                            // Do not fall through to the non-builder Ready path without a model.
+                            return Err(NetError::Other("Team Create model builder stopped".into()));
                         }
                         Err(mpsc::TryRecvError::Empty) => {}
                     }
@@ -2118,12 +2120,9 @@ async fn run(
                     let btx = initial.lock().unwrap().builder.take();
                     if let Some(btx) = btx {
                         let (done_tx, done_rx) = mpsc::sync_channel(1);
-                        if btx.send(BuilderMsg::Finish(done_tx)).is_ok() {
-                            finish_rx = Some(done_rx);
-                        } else {
-                            ready_done.store(true, Ordering::Release);
-                            break 'session;
-                        }
+                        btx.send(BuilderMsg::Finish(done_tx))
+                            .map_err(|_| NetError::Other("Team Create model builder stopped".into()))?;
+                        finish_rx = Some(done_rx);
                     } else {
                         if !emit(&tx, &cancel, LiveEvent::Ready).await { break 'session; }
                         ready = true;
@@ -2133,16 +2132,6 @@ async fn run(
         }
     }
     let retry_badhash = badhash_rejected.load(Ordering::Acquire);
-    if !retry_badhash {
-        if let Some(reason) = connection.close_reason() {
-            let stats = connection.stats();
-            let idle_ms = now_wall_ms().saturating_sub(last_rx_wall_ms.load(Ordering::Relaxed));
-            log::warn!(
-                "Team Create QUIC closed (place={place}, last_rx={idle_ms}ms ago, rtt={:?}, lost={}): {reason:?}",
-                stats.path.rtt, stats.path.lost_packets
-            );
-        }
-    }
     connection.close(0u32.into(), b"editor closed session");
     if retry_badhash {
         return Ok(RunOutcome::BadhashHandshakeRejected);

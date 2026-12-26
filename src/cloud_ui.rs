@@ -525,6 +525,8 @@ pub struct CloudUi {
     play_when_loaded: Option<rustudio_engine::runtime::RunMode>,
     /// The live session that ended while its document stays open.
     ended_live: Option<live_status::EndedLive>,
+    /// Keep the edit document's shared grid alive even if Play spilled its stand-in to disk.
+    disconnected_terrain: Option<(u64, Arc<rustudio_core::terrain_store::Shared>)>,
     /// Automatic reconnect state after a transient Team Create disconnect
     /// (e.g. iOS/Android background suspend or network drop) while the local
     /// document has no unpushed edits.
@@ -597,17 +599,15 @@ impl LiveReconnect {
         events: &Receiver<rustudio_net::live::LiveEvent>,
         playing: bool,
         closed: bool,
-    ) -> Result<rustudio_net::live::LiveEvent, std::sync::mpsc::TryRecvError> {
+    ) -> Result<Option<rustudio_net::live::LiveEvent>, std::sync::mpsc::TryRecvError> {
         use rustudio_net::live::LiveEvent;
         use std::sync::mpsc::TryRecvError;
-        // Never install a stale snapshot if the replacement connection died.
+        // Discard a dead session's stale snapshot and deltas one at a time
+        // so even a full queue stays subject to the frame's drain budget.
         if closed {
-            loop {
-                let event = events.try_recv()?;
-                if matches!(event, LiveEvent::Error(_) | LiveEvent::Disconnected(_)) {
-                    return Ok(event);
-                }
-            }
+            self.ready_after_play = false;
+            let event = events.try_recv()?;
+            return Ok(matches!(event, LiveEvent::Error(_) | LiveEvent::Disconnected(_)).then_some(event));
         }
         // Ready replaces the editor document. Leave subsequent deltas in the
         // bounded session queue, just like a connected session during Play.
@@ -616,14 +616,14 @@ impl LiveReconnect {
                 return Err(TryRecvError::Empty);
             }
             self.ready_after_play = false;
-            return Ok(LiveEvent::Ready);
+            return Ok(Some(LiveEvent::Ready));
         }
         let event = events.try_recv()?;
         if playing && matches!(event, LiveEvent::Ready) {
             self.ready_after_play = true;
             return Err(TryRecvError::Empty);
         }
-        Ok(event)
+        Ok(Some(event))
     }
 }
 
@@ -639,12 +639,16 @@ fn auto_reconnect_backoff(attempt: u8) -> std::time::Duration {
 }
 
 fn disconnect_code(error: &str) -> Option<u64> {
-    error
-        .rsplit("error ")
-        .next()
-        .and_then(|n| n.trim().parse::<u64>().ok())
-        .filter(|c| c >> 40 == 1)
-        .map(|c| c & 0xffff)
+    let (_, value) = error.rsplit_once("error ")?;
+    // The control lane reports either a raw code or the QUIC application
+    // error in parentheses, e.g. "(duplicate player: error 276)".
+    let value = value.trim();
+    let code = value.trim_end_matches(')').parse::<u64>().ok()?;
+    if code >> 40 == 1 {
+        Some(code & 0xffff)
+    } else {
+        (value.ends_with(')') && code <= 0xffff).then_some(code)
+    }
 }
 
 /// Fatal protocol / session-displacement disconnect codes where automatic
@@ -849,13 +853,34 @@ fn reconnect_during_play_defers_document_swap_and_preserves_delta_order() {
     assert!(out.shapes.iter().any(|s| matches!(&s.shape,
         egui::Shape::Text(t) if t.galley.text().contains("connected (paused for Play)"))));
     let rec = ed.cloud.live_reconnect.as_mut().unwrap();
-    assert!(matches!(rec.next_event(&rx, false, false), Ok(LiveEvent::Ready)));
+    assert!(matches!(rec.next_event(&rx, false, false), Ok(Some(LiveEvent::Ready))));
     assert!(matches!(rx.try_recv(), Ok(LiveEvent::Batch(_))));
 
     tx.send(LiveEvent::Ready).unwrap();
     assert!(matches!(rec.next_event(&rx, true, false), Err(TryRecvError::Empty)));
+    tx.send(LiveEvent::Batch(Vec::new())).unwrap();
     tx.send(LiveEvent::Disconnected("connection lost".into())).unwrap();
-    assert!(matches!(rec.next_event(&rx, false, true), Ok(LiveEvent::Disconnected(_))));
+    assert!(matches!(rec.next_event(&rx, false, true), Ok(None)));
+    assert!(ed.live_banner_visible());
+    let rec = ed.cloud.live_reconnect.as_mut().unwrap();
+    assert!(matches!(rec.next_event(&rx, false, true), Ok(Some(LiveEvent::Disconnected(_)))));
+    ed.handle_auto_reconnect_failure("stream reset by peer: error 1099511628052");
+    assert!(ed.cloud.live_reconnect.is_none(), "must not kick another Studio session by retrying");
+}
+
+#[test]
+fn disconnected_terrain_lives_until_the_edit_document_is_replaced() {
+    let ctx = egui::Context::default();
+    let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+    let ed = &mut app.ed;
+    let grid = rustudio_core::terrain_store::Shared::new();
+    let bytes = grid.stand_in();
+    ed.cloud.disconnected_terrain = Some((ed.game.doc.id, grid));
+    ed.poll_live_team_create(&ctx);
+    assert!(matches!(rustudio_core::terrain_store::resolve(&bytes), Some(Ok(_))));
+    ed.game.doc = Document::new_place();
+    ed.poll_live_team_create(&ctx);
+    assert!(matches!(rustudio_core::terrain_store::resolve(&bytes), Some(Err(_))));
 }
 
 #[cfg(test)]
@@ -869,6 +894,8 @@ fn disconnect_codes_name_the_server_reason() {
     assert_eq!(disconnect_reason("The Team Create connection ended"), "The Team Create connection ended");
     assert!(!disconnect_allows_auto_reconnect("stream reset by peer: error 1099511628036")); // 0x104
     assert!(!disconnect_allows_auto_reconnect("stream reset by peer: error 1099511628052")); // 0x114 joined elsewhere
+    assert!(!disconnect_allows_auto_reconnect("connection lost (duplicate player: error 276)"));
+    assert!(!disconnect_allows_auto_reconnect("connection lost (duplicate player: error 1099511628052)"));
     assert!(!disconnect_allows_auto_reconnect("Some live place data could not be decoded; the session was stopped"));
     assert!(disconnect_allows_auto_reconnect("The replication stream ended: connection lost"));
 }
@@ -1033,6 +1060,7 @@ impl CloudUi {
             opening: false,
             play_when_loaded: None,
             ended_live: None,
+            disconnected_terrain: None,
             live_reconnect: None,
             live_reconnect_manual: false,
             live_reconnected_at: None,
@@ -1161,6 +1189,8 @@ impl CloudUi {
     /// Ends the live session (its worker stops).
     pub fn drop_live(&mut self) {
         self.live = None;
+        self.live_reconnect = None;
+        self.live_reconnect_manual = false;
     }
 
     /// Opens still waiting on their worker are ignored when they answer.
@@ -1659,8 +1689,8 @@ impl Editor {
     }
 
     fn open_team_create_inner(&mut self, universe: u64, place: u64, auto_reconnect: bool, read_only: bool) {
-        rustudio_account::session::set_place_context(place);
         if !auto_reconnect {
+            rustudio_account::session::set_place_context(place);
             self.cloud.live_reconnect = None;
             if self.cloud.join.is_none() {
                 let mut j = crate::join_ui::JoinProgress::new(place);
@@ -1721,10 +1751,10 @@ impl Editor {
         let Some(doc_id) = live.document_id else {
             return false;
         };
-        let matches_doc = doc_id == self.game.doc.id
-            || self.game.play_saved_doc().is_some_and(|d| d.id == doc_id);
+        let doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
         let window = live.unconfirmed_window();
-        matches_doc
+        doc.id == doc_id
+            && !(live.read_only && doc.dirty())
             && !live.drafts.has_unsubmitted()
             && !live.live_scripting.has_unconfirmed_edits()
             && !live.sync_failed
@@ -1740,7 +1770,11 @@ impl Editor {
         rec.ready_after_play = false;
         self.cloud.join = None;
         self.cloud.open_error = None;
-        if rec.attempt < MAX_AUTO_RECONNECT_ATTEMPTS {
+        if !disconnect_allows_auto_reconnect(reason) {
+            self.cloud.live_reconnect = None;
+            self.cloud.live_banner_dismissed = false;
+            self.warn(format!("Team Create auto-reconnect stopped: {}", disconnect_reason(reason)));
+        } else if rec.attempt < MAX_AUTO_RECONNECT_ATTEMPTS {
             let delay = auto_reconnect_backoff(rec.attempt);
             rec.next_at = std::time::Instant::now() + delay;
             let attempt = rec.attempt;
@@ -1752,7 +1786,7 @@ impl Editor {
             self.cloud.live_reconnect = None;
             self.cloud.live_banner_dismissed = false;
             self.warn(format!(
-                "Team Create could not reconnect after {MAX_AUTO_RECONNECT_ATTEMPTS} attempts: {reason}"
+                "Team Create could not reconnect after {MAX_AUTO_RECONNECT_ATTEMPTS} attempts: {}", disconnect_reason(reason)
             ));
         }
     }
@@ -1778,25 +1812,27 @@ impl Editor {
             if !should_proactive_reconnect_on_resume(suspended_for, rx_idle, closed) {
                 return None;
             }
+            // A resume can run before the next frame flushes the edit journal.
+            let doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
+            if doc.has_marks_for(rustudio_core::doc::Reader::TeamCreate) || live.session.pending_edits() != 0 {
+                return None;
+            }
             self.can_auto_reconnect_live(live, "app resumed after background suspend")
                 .then_some((rx_idle, closed))
         });
         let Some((rx_idle, closed)) = stale_info else {
             return;
         };
-        let Some(live) = self.cloud.live.take() else {
+        let Some(mut live) = self.cloud.live.take() else {
             return;
         };
         let Some(doc_id) = live.document_id else {
             self.cloud.live = Some(live);
             return;
         };
-        let edit_rev = self
-            .game
-            .play_saved_doc()
-            .filter(|d| d.id == doc_id)
-            .unwrap_or(&self.game.doc)
-            .place_revision;
+        let doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
+        let edit_rev = doc.place_revision;
+        let origin = live.origin.clone().or_else(|| doc.cloud.clone());
         let reason = if closed {
             "connection closed while app was in background".to_string()
         } else if let Some(idle) = rx_idle {
@@ -1812,12 +1848,14 @@ impl Editor {
             live.place
         );
         self.note_live_ended(&live, &reason);
+        self.fail_live_save(&mut live, "Team Create disconnected before confirming the save; check Version History before retrying");
+        self.cloud.disconnected_terrain = live.terrain_shared.take().map(|grid| (doc_id, grid));
         self.cloud.live_banner_dismissed = false;
         self.cloud.live_reconnected_at = None;
         self.cloud.live_reconnect = Some(LiveReconnect {
             universe: live.universe,
             place: live.place,
-            origin: live.origin.clone().or_else(|| self.game.doc.cloud.clone()),
+            origin,
             read_only: live.read_only,
             doc_id,
             disconnect_revision: edit_rev,
@@ -1884,9 +1922,7 @@ impl Editor {
     /// Gracefully closes any active live Team Create session (sending QUIC
     /// CONNECTION_CLOSE and flushing pending script drafts) before exit.
     pub fn disconnect_live_session(&mut self) {
-        self.cloud.live = None;
-        self.cloud.live_reconnect = None;
-        self.cloud.live_reconnect_manual = false;
+        self.cloud.drop_live();
     }
 
     pub fn live_team_create_place(&self)->Option<u64> {
@@ -3669,6 +3705,11 @@ impl Editor {
 
     fn poll_live_team_create(&mut self, ctx: &egui::Context) {
         use rustudio_net::live::LiveEvent;
+        if let Some((id, _)) = &self.cloud.disconnected_terrain {
+            if self.game.play_saved_doc().unwrap_or(&self.game.doc).id != *id {
+                self.cloud.disconnected_terrain = None;
+            }
+        }
         let Some(mut live) = self.cloud.live.take() else {
             self.poll_live_reconnect(ctx);
             return;
@@ -3851,7 +3892,10 @@ impl Editor {
         // QUIC into a server stream reset (0x106).
         let started = std::time::Instant::now();
         let joining_now = live.document_id.is_none();
-        let budget = std::time::Duration::from_millis(if joining_now {
+        let playing = self.game.is_playing() || self.game.is_play_starting();
+        let budget = std::time::Duration::from_millis(if playing {
+            12
+        } else if joining_now {
             120
         } else if live.backlogged {
             60
@@ -3863,13 +3907,14 @@ impl Editor {
             let received = match self.cloud.live_reconnect.as_mut().filter(|_| rejoining) {
                 Some(rec) => rec.next_event(
                     &live.session.events,
-                    self.game.is_playing() || self.game.is_play_starting(),
+                    playing,
                     live.session.is_transport_closed(),
                 ),
-                None => live.session.events.try_recv(),
+                None => live.session.events.try_recv().map(Some),
             };
             let event = match received {
-                Ok(event) => event,
+                Ok(Some(event)) => event,
+                Ok(None) => continue,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     live.backlogged = false;
                     break;
@@ -4824,13 +4869,13 @@ impl Editor {
                     break;
                 }
                 LiveEvent::Disconnected(e) => {
-                    let reason = disconnect_reason(&e);
                     if live.document_id.is_none()
                         && self.cloud.live_reconnect.as_ref().is_some_and(|r| r.in_flight)
                     {
-                        self.handle_auto_reconnect_failure(&reason);
+                        self.handle_auto_reconnect_failure(&e);
                         return;
                     }
+                    let reason = disconnect_reason(&e);
                     self.cloud.live_reconnect_manual = false;
                     if live.document_id.is_none() { if let Some(j) = self.cloud.join.as_mut() { j.fail(reason.clone()); } }
                     self.note_live_ended(&live, &reason);
