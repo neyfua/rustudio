@@ -18534,6 +18534,10 @@ impl Renderer {
         Self::poll_bounded_drain(device, "place GPU resource reset");
 
         self.clear_items();
+        self.items.shrink_to_fit();
+        self.per_frame.shrink_to_fit();
+        self.dyn_occluders.shrink_to_fit();
+        self.highlighted_glass.shrink_to_fit();
         self.clear_terrain();
         for ev in self.extra_viewports.values_mut() {
             ev.scene = None;
@@ -18654,9 +18658,7 @@ impl Renderer {
         for wg in self.world_gui.iter_mut().flatten() {
             wg.purge_mips();
         }
-        if self.cull_scratch.raw.capacity() > 4096 {
-            self.cull_scratch = CullScratch::default();
-        }
+        self.cull_scratch = CullScratch::default();
         let _ = device.poll(wgpu::PollType::Poll);
     }
 

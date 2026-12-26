@@ -1188,7 +1188,7 @@ impl Game {
 
         rustudio_core::assets::clear_mesh_triangles_cache();
         rustudio_core::mesh_bvh::clear_cache();
-        rustudio_physics::physics::clear_caches();
+        rustudio_physics::physics::clear_all_caches();
         rustudio_engine::gui::clear_measured_cache();
         rustudio_engine::runtime::domains::media::clear_pcm_cache();
 
@@ -1197,9 +1197,7 @@ impl Game {
         rustudio_render::gpu_health::clear_memory_pressure();
         rustudio_render::gpu_health::bump_pressure_epoch();
 
-        // On memory-constrained platforms, drop raw in-memory asset byte
-        // copies too (they reload fast from local disk cache / studio_vfs).
-        #[cfg(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))]
+        // Reload on demand from disk or studio_vfs, not the previous place's working set.
         self.assets.trim_memory();
 
         rustudio_core::heap::trim();
@@ -1425,6 +1423,25 @@ pub fn build_demo_parts(doc: &mut Document) -> Ref {
 #[cfg(test)]
 mod native_safe_inset_tests {
     use super::*;
+
+    #[test]
+    fn switching_places_releases_cached_bytes_and_can_reload_them() {
+        use rustudio_core::{assets::{AssetRef, Fetch}, studio_vfs};
+        let mut game = Game::new(None);
+        let asset = AssetRef { id: 987654321012345, version: None };
+        studio_vfs::insert_rbx_asset(asset.id, std::sync::Arc::new(vec![1, 2, 3]));
+        let Fetch::Ready(bytes) = game.assets.fetch(asset) else { panic!("missing asset") };
+        let old = std::sync::Arc::downgrade(&bytes);
+        drop(bytes);
+        studio_vfs::remove_rbx_asset(asset.id);
+        assert!(old.upgrade().is_some());
+        game.reset_place_caches();
+        assert!(old.upgrade().is_none());
+        studio_vfs::insert_rbx_asset(asset.id, std::sync::Arc::new(vec![4, 5]));
+        let reloaded = game.assets.fetch(asset);
+        studio_vfs::remove_rbx_asset(asset.id);
+        assert!(matches!(reloaded, Fetch::Ready(b) if *b == [4, 5]));
+    }
 
     #[test]
     fn native_touch_safe_insets_adjust_viewport_device_and_roundtrip_coords() {
