@@ -631,8 +631,36 @@ pub(crate) fn web_release_any_pointer_lock() {
 
 // Alt-Tab out and back can arrive in one redraw. The native grab was lost
 // even if the window has focus again by the end of the frame.
-fn cursor_focused(input: &egui::InputState) -> bool {
-    input.focused && !input.raw.events.contains(&egui::Event::WindowFocused(false))
+fn cursor_focused(ctx: &egui::Context) -> bool {
+    let (focused, lost) = ctx.input(|i| (i.focused, i.raw.events.contains(&egui::Event::WindowFocused(false))));
+    if !focused || (!lost && ctx.current_pass_index() == 0) {
+        return focused;
+    }
+    // egui drains events on the first pass, but a layout retry is still the same redraw.
+    let id = ctx.viewport_id().0.with("cursor_focus_lost");
+    let frame = ctx.cumulative_frame_nr();
+    if lost {
+        ctx.data_mut(|d| d.insert_temp(id, frame));
+        return false;
+    }
+    ctx.data(|d| d.get_temp::<u64>(id) != Some(frame))
+}
+
+// Keep fresh presses after Alt-Tab, not taps queued before the window lost focus.
+fn client_events(events: &[egui::Event], cursor_ready: bool) -> &[egui::Event] {
+    if cursor_ready {
+        return events;
+    }
+    events.rsplit(|e| matches!(e, egui::Event::WindowFocused(_))).next().unwrap_or_default()
+}
+
+fn release_client_buttons(win: &mut crate::play::ClientWindowState) {
+    for b in [1u8, 2u8] {
+        if win.world_mouse.event(b, false, false) {
+            win.pending_input.buttons.push((b, false));
+            win.pending_uis_mouse.push((b, false, true));
+        }
+    }
 }
 
 // Touch generates a synthetic pointer jump to the new finger. Touch look
@@ -702,6 +730,9 @@ fn play_focus_switch_releases_without_warping_or_regrabbing_in_the_same_frame() 
         let mut out = ctx.run_ui(egui::RawInput { focused, events, ..Default::default() }, |ui| {
             let resp = ui.allocate_rect(ui.max_rect(), egui::Sense::click_and_drag());
             game.update_game_mouse(&ctx, &resp, Vec2::ZERO, &[]);
+            if ctx.input(|i| i.raw.events.contains(&Event::WindowFocused(false))) {
+                ctx.request_discard("retry layout after a focus change");
+            }
         });
         out.textures_delta.clear();
         out.viewport_output.remove(&egui::ViewportId::ROOT).unwrap().commands
@@ -864,7 +895,7 @@ impl Game {
     fn release_game_grab(&mut self, ctx: &egui::Context, g: &LookGrab, label: &str) {
         use egui::viewport::CursorGrab;
         use egui::ViewportCommand as V;
-        for c in rustudio_engine::mouse_lock::release(g.start, g.confined && ctx.input(cursor_focused)) {
+        for c in rustudio_engine::mouse_lock::release(g.start, g.confined && cursor_focused(ctx)) {
             match c {
                 rustudio_engine::mouse_lock::Cmd::Release => self.cursor_cmd(ctx, V::CursorGrab(CursorGrab::None), label),
                 rustudio_engine::mouse_lock::Cmd::MoveTo(p) => {
@@ -887,7 +918,7 @@ impl Game {
         use egui::viewport::CursorGrab;
         use egui::ViewportCommand as V;
         self.look_grab_ended = false;
-        if !ctx.input(cursor_focused) {
+        if !cursor_focused(ctx) {
             self.release_look_grab(ctx);
             return None;
         }
@@ -1046,7 +1077,7 @@ impl Game {
                 ctx.send_viewport_cmd(V::Fullscreen(on));
             }
         }
-        if !ctx.input(cursor_focused) {
+        if !cursor_focused(ctx) {
             self.right_pan = false;
             self.grab_use_confined = !rustudio_engine::mouse_lock::platform_locks();
             self.release_game_mouse(ctx);
@@ -1262,7 +1293,7 @@ impl Game {
         if self.play.is_none() {
             return;
         }
-        let os_focused = ctx.input(cursor_focused);
+        let cursor_ready = cursor_focused(ctx);
         let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some()
             || egui::Popup::is_any_open(ctx)
             || ctx.data(|d| d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false));
@@ -1274,9 +1305,6 @@ impl Game {
         let frame_no = self.frame_no;
 
         if self.is_multi_window() {
-            if !os_focused {
-                return;
-            }
             let studio = self
                 .play
                 .as_ref()
@@ -1292,6 +1320,15 @@ impl Game {
                 return;
             }
             win.pre_captured_taps.clear();
+            if !cursor_ready && ctx.current_pass_index() == 0 {
+                win.phys.clear();
+                win.pending_keyboard = None;
+                win.pending_key_taps.clear();
+                release_client_buttons(win);
+            }
+            if !ctx.input(|i| i.focused) {
+                return;
+            }
             let pointer_delta = ctx.input(|i| i.pointer.delta());
             // Keep keyboard ingestion active while CoreGui's SettingsHub (`core_menu`)
             // is open: SettingsHub runs inside the Client Luau VM and needs L/R/Esc/Enter
@@ -1299,12 +1336,13 @@ impl Game {
             let allow_kb = !modal_open && !menu_shown;
             if allow_kb {
                 ctx.input(|i| {
-                    win.phys.ingest_events(&i.raw.events);
+                    let events = client_events(&i.raw.events, cursor_ready);
+                    win.phys.ingest_events(events);
                     if !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO {
                         win.pending_active = true;
                     }
                     if !egui_wants_kb && win.gui.focus.is_none() {
-                        for e in &i.raw.events {
+                        for e in events {
                             if let egui::Event::Key {
                                 key,
                                 physical_key,
@@ -1331,6 +1369,9 @@ impl Game {
                     });
                 }
                 win.pre_captured_frame = frame_no;
+            }
+            if !cursor_ready {
+                return;
             }
 
             // Forward mouse motion (locked or unlocked), scroll wheel, and
@@ -1477,7 +1518,7 @@ impl Game {
                     }
                 }
             }
-        } else if self.play_game_input() && os_focused && allow_mouse {
+        } else if self.play_game_input() && cursor_ready && allow_mouse {
             let Some((behavior, menu, kicked)) = self
                 .play
                 .as_ref()
@@ -1551,7 +1592,7 @@ impl Game {
             // (a Locked cursor never moved; a Confined one goes back after
             // the release: mouse_lock::release)
             self.cursor_cmd(ctx, V::CursorGrab(CursorGrab::None), "grab:none");
-            if grab.confined && ctx.input(cursor_focused) {
+            if grab.confined && cursor_focused(ctx) {
                 self.cursor_cmd(ctx, V::CursorPosition(grab.start), "restore-position");
             }
             self.cursor_cmd(ctx, V::CursorVisible(true), "show");
@@ -7121,8 +7162,9 @@ impl Game {
         let ctx = ui.ctx().clone();
         let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
-        let os_focused = ctx.input(cursor_focused);
-        let focused = window_focused && os_focused;
+        let cursor_ready = cursor_focused(&ctx);
+        let lost_focus = !cursor_ready && ctx.current_pass_index() == 0;
+        let focused = window_focused && ctx.input(|i| i.focused);
         let pointer_delta = ctx.input(|i| i.pointer.delta());
         let wheel = wheel_events(&ctx);
         // The in-game menu belongs to the focused Client (Play Solo: its only
@@ -7164,6 +7206,10 @@ impl Game {
             win.viewport_layer = Some(ui.layer_id());
             win.viewport_widget_id = Some(resp.id);
             win.on_root_window = on_main_window;
+            if lost_focus && win.pre_captured_frame != frame_no {
+                win.phys.clear();
+                win.pending_key_taps.clear();
+            }
 
             if focused {
                 let allow_kb = !modal_open && !menu_shown;
@@ -7178,12 +7224,13 @@ impl Game {
                     // Context reader inside its closure deadlocks on parking_lot::RwLock!
                     let egui_wants_kb = ctx.egui_wants_keyboard_input();
                     ctx.input(|i| {
-                        win.phys.ingest_events(&i.raw.events);
+                        let events = client_events(&i.raw.events, cursor_ready);
+                        win.phys.ingest_events(events);
                         if !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO {
                             win.pending_active = true;
                         }
                         if !egui_wants_kb && win.gui.focus.is_none() {
-                            for e in &i.raw.events {
+                            for e in events {
                                 if let egui::Event::Key {
                                     key,
                                     physical_key,
@@ -7221,7 +7268,7 @@ impl Game {
                         let egui_wants_kb = ctx.egui_wants_keyboard_input();
                         if !egui_wants_kb {
                             ctx.input(|i| {
-                                for e in &i.raw.events {
+                                for e in client_events(&i.raw.events, cursor_ready) {
                                     if let egui::Event::Key {
                                         key,
                                         physical_key,
@@ -7273,11 +7320,11 @@ impl Game {
                 }
             }
             let inside = ctx.input(|i| i.pointer.latest_pos().is_some_and(|p| rect.contains(p)));
-            if !focused {
+            if !window_focused || !cursor_ready {
                 win.grab_use_confined = !rustudio_engine::mouse_lock::platform_locks();
                 if let Some(g) = win.game_grab.take() {
                     #[cfg(not(target_arch = "wasm32"))]
-                    for c in rustudio_engine::mouse_lock::release(g.start, g.confined && os_focused) {
+                    for c in rustudio_engine::mouse_lock::release(g.start, g.confined && cursor_ready) {
                         match c {
                             rustudio_engine::mouse_lock::Cmd::Release => ctx.send_viewport_cmd(V::CursorGrab(CursorGrab::None)),
                             rustudio_engine::mouse_lock::Cmd::MoveTo(p) => ctx.send_viewport_cmd(V::CursorPosition(p)),
@@ -7733,7 +7780,7 @@ impl Game {
         // thumbstick never keep a ghost finger held down.
         let stale_owner = self.touch_window_owner.filter(|&owner| {
             let has_held = self.multi_touch.has_active() || !self.touch.fingers().is_empty();
-            has_held && ((!focused && Some(owner) == client_id) || (focused && Some(owner) != client_id))
+            has_held && if Some(owner) == client_id { !focused || lost_focus } else { focused }
         });
         if let Some(owner_id) = stale_owner {
             let t = ctx.input(|i| i.time);
@@ -7792,7 +7839,7 @@ impl Game {
         }
         let mut real_touches: Vec<(egui::TouchId, egui::TouchPhase, Pos2)> = if touch_mode && focused {
             coalesce_touch_moves(ctx.input(|i| {
-                i.events
+                client_events(&i.events, cursor_ready)
                     .iter()
                     .filter_map(|e| match e {
                         egui::Event::Touch { id, phase, pos, .. } => Some((*id, *phase, *pos)),
@@ -8572,12 +8619,15 @@ impl Game {
             self.touch_window_owner = None;
         }
         if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
+            if !focused || lost_focus {
+                release_client_buttons(win);
+            }
             if focused {
                 win.pending_input.pointer = pointer;
                 let suppress_raw_mouse = use_multi_touch && !vm_active;
                 let already_captured_buttons = win.pre_captured_buttons_frame == self.frame_no;
                 if !suppress_raw_mouse && !already_captured_buttons {
-                    if let Some(p) = pointer.filter(|_| !over_gui) {
+                    if let Some(p) = pointer.filter(|_| !over_gui && cursor_ready) {
                         for (btn, id) in [(PointerButton::Primary, 1u8), (PointerButton::Secondary, 2u8)] {
                             if resp.clicked_by(btn) && !(studio && id == 1) {
                                 win.pending_input.ray_clicks.push((p, id));
@@ -8585,7 +8635,7 @@ impl Game {
                         }
                     }
                     ctx.input(|i| {
-                        for e in &i.events {
+                        for e in client_events(&i.events, cursor_ready) {
                             if let egui::Event::PointerButton { pos, button, pressed, .. } = e {
                                 let b = match button {
                                     PointerButton::Primary => 1u8,
@@ -8636,12 +8686,7 @@ impl Game {
                     win.pending_touch_input.extend(touch_events);
                 }
                 if menu {
-                    for b in [1u8, 2u8] {
-                        if win.world_mouse.event(b, false, false) {
-                            win.pending_input.buttons.push((b, false));
-                            win.pending_uis_mouse.push((b, false, true));
-                        }
-                    }
+                    release_client_buttons(win);
                 }
                 if !core_scripts
                     && backpack_on
@@ -8661,13 +8706,6 @@ impl Game {
                 }
                 if win.clickable && !over_gui && !lock_center_held && !studio {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-            } else {
-                for b in [1u8, 2u8] {
-                    if win.world_mouse.event(b, false, false) {
-                        win.pending_input.buttons.push((b, false));
-                        win.pending_uis_mouse.push((b, false, true));
-                    }
                 }
             }
         }

@@ -2811,5 +2811,57 @@ fn active_client_keeps_high_quality_when_os_unfocused_but_releases_input() {
     let win0 = &game.play.as_ref().unwrap().client_windows[0];
     assert!(win0.phys.iter().next().is_none(), "unfocused window must release physical keys");
     assert!(win0.pending_keyboard.is_none(), "unfocused window must clear pending keyboard");
+
+    // A redraw may contain both focus edges. Keep new keys for both docked
+    // (pre-captured) and popped clients, but never apply the old grab's motion.
+    let press = |key| egui::Event::Key {
+        key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+    };
+    for pre_capture in [true, false] {
+        game.frame_no += 1;
+        ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(screen.center()), press(egui::Key::W)],
+            ..Default::default()
+        }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, true, false);
+            });
+        }).textures_delta.clear();
+        let win = &mut game.play.as_mut().unwrap().client_windows[0];
+        assert!(win.game_grab.is_some() && win.phys.down(egui::Key::W));
+        assert!(win.world_mouse.event(2, true, true));
+        game.frame_no += 1;
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                press(egui::Key::A),
+                egui::Event::WindowFocused(false),
+                egui::Event::WindowFocused(true),
+                egui::Event::PointerMoved(screen.center()),
+                egui::Event::MouseMoved(egui::vec2(24.0, 8.0)),
+                press(egui::Key::D),
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            if pre_capture {
+                game.pre_capture_focused_client_input(&ctx);
+                let win = &game.play.as_ref().unwrap().client_windows[0];
+                assert!(!win.phys.down(egui::Key::W) && win.phys.down(egui::Key::D));
+                assert!(!win.world_mouse.is_held(2));
+            }
+            egui::CentralPanel::default().show(ui, |ui| {
+                game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, true, true);
+            });
+        });
+        out.textures_delta.clear();
+        let win = &game.play.as_ref().unwrap().client_windows[0];
+        assert!(!win.phys.down(egui::Key::W) && win.phys.down(egui::Key::D));
+        assert_eq!(win.pending_key_taps, [(egui::Key::D, false)]);
+        assert!(!win.world_mouse.is_held(2));
+        assert_eq!(win.pending_mouse_delta, glam::Vec2::ZERO);
+        assert!(win.game_grab.is_none());
+    }
     game.stop_play_now(&mut ());
 }

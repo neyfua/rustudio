@@ -1230,6 +1230,10 @@ impl WindowState {
 
 impl Drop for WindowState {
     fn drop(&mut self) {
+        // rustudio: closing a grabbed window can skip pointer leave. The seat's
+        // pointer survives the surface and must be free to lock the next window.
+        let _ = self.set_cursor_grab(CursorGrabMode::None);
+
         if let Some(blur) = self.blur.take() {
             blur.release();
         }
