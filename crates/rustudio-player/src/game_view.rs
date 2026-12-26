@@ -1869,7 +1869,7 @@ impl Game {
                 draw_cache.xf.insert(*r, sp.xf);
             }
         }
-        // Restyled parts (Transparency, Color, Reflectance, CastShadow):
+        // Restyled parts (Transparency, Color, Reflectance, CastShadow, glow):
         // their one draw is patched in place, as Studio updates a part's
         // instance data; anything more involved is resolved again below.
         let mut restyle_full = Vec::new();
@@ -1887,6 +1887,11 @@ impl Game {
                         d.cast_shadow = sp.draw.cast_shadow;
                         if d.surface_tint.is_some() {
                             d.surface_tint = sp.draw.surface_tint;
+                        }
+                        // (drawn with its mask: the scene re-reads a part
+                        // whose glow lights up or goes out)
+                        if let (true, Some((_, glow))) = (d.emissive != [0.0; 3], &sp.emissive) {
+                            d.emissive = *glow;
                         }
                         Some(d)
                     }

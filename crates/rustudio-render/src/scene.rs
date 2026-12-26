@@ -2376,7 +2376,8 @@ fn affects_parent_draw(class: &str) -> bool {
         let mut full = std::mem::take(&mut self.scratch_full);
         let mut moved = std::mem::take(&mut self.scratch_moved);
         let mut restyled = std::mem::take(&mut self.scratch_restyled);
-        // Parts whose SurfaceAppearance Color changed: only the tint is re-read.
+        // Parts whose SurfaceAppearance Color, EmissiveStrength or EmissiveTint
+        // changed: only the tint and the glow are re-read.
         let mut retinted = std::mem::take(&mut self.scratch_retinted);
         full.clear();
         moved.clear();
@@ -2480,6 +2481,25 @@ fn affects_parent_draw(class: &str) -> bool {
                         // (a per-frame tint re-reads no textures or meshes).
                         if ns == "Color" && doc.class_of(r).is_some_and(|c| c == "SurfaceAppearance") {
                             retinted.extend(o.iter().copied());
+                        } else if matches!(ns, "EmissiveStrength" | "EmissiveTint")
+                            && doc.class_of(r).is_some_and(|c| c == "SurfaceAppearance")
+                        {
+                            // A glow that stays lit keeps its images: only its
+                            // factor changes. One that lights up or goes out is
+                            // drawn from another composite (`surface_emissive`),
+                            // and a TexturePack's own glow isn't in `emissive`.
+                            // [measured: effects that write it on ~100 parts a
+                            // frame rebuilt each of them, 35-45 µs a part]
+                            let lit = sa_emissive_factor(doc, r).is_some_and(|f| f != [0.0; 3]);
+                            for &p in o {
+                                let was = self.index.get(&p).and_then(|&i| self.parts[i].emissive.as_ref());
+                                if lit && was.is_some_and(|(_, f)| *f != [0.0; 3]) {
+                                    retinted.insert(p);
+                                } else {
+                                    why[1] += 1;
+                                    full.insert(p);
+                                }
+                            }
                         } else if doc.class_of(r).is_some_and(|c| c == "Humanoid") {
                             // Humanoid properties (Health, MoveDirection, FloorMaterial,
                             // Jump, WalkSpeed, …) change every frame in Play and do not
@@ -2661,9 +2681,15 @@ fn affects_parent_draw(class: &str) -> bool {
             }
             let Some(&i) = self.index.get(&r) else { continue };
             let tint = part_surface_tint(doc, r);
+            let glow = surface_emissive_factor(doc, r);
             let p = &mut self.parts[i];
-            if p.draw.surface_tint != tint {
-                p.draw.surface_tint = tint;
+            let mut changed = p.draw.surface_tint != tint;
+            p.draw.surface_tint = tint;
+            if let (Some((_, old)), Some(new)) = (&mut p.emissive, glow) {
+                changed |= *old != new;
+                *old = new;
+            }
+            if changed {
                 self.changes.restyled.push(r);
             }
         }
@@ -4251,6 +4277,53 @@ mod tests {
         doc.set_prop_live(part, rbx_dom_weak::ustr("CollisionFidelity"), Variant::Enum(Enum::from_u32(1)));
         scene.sync(&mut doc);
         assert_eq!(scene.take_changes().changed, vec![part]);
+    }
+
+    /// A SurfaceAppearance whose glow changes and stays lit keeps its images:
+    /// the part is restyled. Lighting up or going out picks another
+    /// composite: re-read. Either way the scene holds what a fresh read does.
+    #[test]
+    fn a_glow_that_stays_lit_restyles_the_part() {
+        use rbx_dom_weak::types::Color3;
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let part = doc.insert(ws, InstanceBuilder::new("MeshPart").with_property("MeshId", Variant::String("rbxassetid://2".into())));
+        let sa = doc.insert(
+            part,
+            InstanceBuilder::new("SurfaceAppearance")
+                .with_property("ColorMap", Variant::String("rbxassetid://3".into()))
+                .with_property("EmissiveMask", Variant::String("rbxassetid://4".into()))
+                .with_property("EmissiveStrength", Variant::Float32(1.0)),
+        );
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.take_changes();
+        let strength = |v: f32| ("EmissiveStrength", Variant::Float32(v));
+        let tint = |v: f32| ("EmissiveTint", Variant::Color3(Color3::new(v, v, v)));
+        let steps = [
+            (strength(2.5), true),
+            (tint(0.5), true),
+            (strength(0.0), false),
+            (strength(3.0), false),
+            (tint(0.0), false),
+            (tint(1.0), false),
+            (strength(0.001), true),
+        ];
+        for ((name, v), light) in steps {
+            doc.set_prop_live(sa, rbx_dom_weak::ustr(name), v.clone());
+            scene.sync(&mut doc);
+            let c = scene.take_changes();
+            let (restyled, changed) = if light { (vec![part], vec![]) } else { (vec![], vec![part]) };
+            assert_eq!((c.restyled, c.changed), (restyled, changed), "{name} = {v:?}");
+            let mut fresh = Scene::default();
+            fresh.sync(&mut doc);
+            assert!(scene_part_same_visual(scene.get(part).unwrap(), fresh.get(part).unwrap()), "{name} = {v:?}");
+        }
+        // Written with the value it already had.
+        doc.set_prop_live(sa, rbx_dom_weak::ustr("EmissiveStrength"), Variant::Float32(0.001));
+        scene.sync(&mut doc);
+        let c = scene.take_changes();
+        assert!(c.restyled.is_empty() && c.changed.is_empty());
     }
 
     #[test]
