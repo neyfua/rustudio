@@ -596,7 +596,8 @@ pub fn shapes(id: u32, scale: Vec3, size: Vec3) -> Option<Arc<Vec<rapier3d::prel
     let mut out: Vec<SharedShape> = p
         .hulls
         .iter()
-        .filter_map(|h| SharedShape::convex_hull(&h.points.iter().map(|q| v(*q)).collect::<Vec<_>>()))
+        .filter_map(|h| crate::collision::convex_piece(&h.points.iter().map(|q| v(*q)).collect::<Vec<_>>()))
+        .map(SharedShape::new)
         .collect();
     out.extend(p.tris.iter().map(|t| SharedShape::triangle(v(t[0]), v(t[1]), v(t[2]))));
     let out = Arc::new(out);
@@ -663,7 +664,7 @@ pub fn overlap_hull_shapes(
         .iter()
         .map(|h| {
             let pts: Vec<Vector> = h.points.iter().map(|q| v(*q)).collect();
-            SharedShape::convex_hull(&pts)
+            crate::collision::convex_piece(&pts).map(SharedShape::new)
         })
         .collect();
     let out = Arc::new(out);
@@ -849,14 +850,14 @@ pub fn collider_shape(id: u32, scale: Vec3, touch_only: bool, fixed: bool) -> Op
         let unit = if stretch { collider_shape(id, Vec3::ONE, true, fixed) } else { None };
         unit.as_ref().and_then(scaled).or_else(|| {
             let all: Vec<Vector> = solid.flat_map(|(_, h)| h.points.iter().map(v)).collect();
-            SharedShape::convex_hull(&all)
+            crate::collision::convex_piece(&all).map(SharedShape::new)
         })
     } else {
         let unit = if stretch && !p.hulls.is_empty() { overlap_hull_shapes(id, Vec3::ONE) } else { None };
         let mut parts: Vec<(Pose, SharedShape)> = solid
             .filter_map(|(i, h)| {
                 unit.as_ref().and_then(|shapes| shapes[i].as_ref()).and_then(scaled)
-                    .or_else(|| SharedShape::convex_hull(&h.points.iter().map(v).collect::<Vec<_>>()))
+                    .or_else(|| crate::collision::convex_piece(&h.points.iter().map(v).collect::<Vec<_>>()).map(SharedShape::new))
             })
             .map(|s| (Pose::IDENTITY, s))
             .collect();
@@ -1671,6 +1672,12 @@ pub(crate) mod tests {
             [-92.0, -85.5532, 89.2365],
             [47.0, 43.7196, -45.5829],
         ];
+        let mixed = Arc::new(vec![
+            points.map(Vec3::from_array).to_vec(),
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z],
+        ]);
+        let solid = crate::collision::shape_from_hulls(&mixed, Vec3::ONE).unwrap();
+        assert_eq!(solid.compute_local_aabb().extents(), rapier3d::prelude::Vector::ONE);
         let mut raw = Vec::new();
         for v in [1u32, 14, 24, 14, 24, 0, 14, 4, 168] {
             raw.extend(v.to_le_bytes());

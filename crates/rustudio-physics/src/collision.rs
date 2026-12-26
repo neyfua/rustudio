@@ -575,6 +575,12 @@ pub fn shape_from_hulls(hulls: &Hulls, size: Vec3) -> Option<rp::SharedShape> {
 type UnitPieces = Arc<Vec<rapier3d::parry::shape::ConvexPolyhedron>>;
 static UNIT_PIECES_DONE: OnceLock<std::sync::RwLock<HashMap<usize, (Hulls, UnitPieces)>>> = OnceLock::new();
 
+// Parry can assert on nearly collinear input even in its fallible hull API.
+pub(crate) fn convex_piece(points: &[rp::Vector]) -> Option<rapier3d::parry::shape::ConvexPolyhedron> {
+    rustudio_core::crash::recoverable(|| rapier3d::parry::shape::ConvexPolyhedron::from_convex_hull(points))
+        .ok().flatten()
+}
+
 fn unit_pieces(hulls: &Hulls) -> UnitPieces {
     let cache = UNIT_PIECES_DONE.get_or_init(Default::default);
     let key = Arc::as_ptr(hulls) as usize;
@@ -588,7 +594,7 @@ fn unit_pieces(hulls: &Hulls) -> UnitPieces {
             .iter()
             .filter_map(|h| {
                 let pts: Vec<rp::Vector> = h.iter().map(|p| rp::Vector::new(p.x, p.y, p.z)).collect();
-                rapier3d::parry::shape::ConvexPolyhedron::from_convex_hull(&pts)
+                convex_piece(&pts)
             })
             .collect(),
     );
@@ -666,7 +672,7 @@ fn touch_hull_uncached(s: &rp::SharedShape) -> rp::SharedShape {
             }
         }
     }
-    rp::SharedShape::convex_hull(&keep).unwrap_or_else(|| s.clone())
+    convex_piece(&keep).map(rp::SharedShape::new).unwrap_or_else(|| s.clone())
 }
 
 /// The mesh's own triangles stretched to a part's size (an anchored part's
