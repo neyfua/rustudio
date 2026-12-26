@@ -446,8 +446,8 @@ impl Peer {
             simulation: Default::default(),
             id,
             bodies: Default::default(),
+            publisher: wire::Publisher::new(link.is_local()),
             link,
-            publisher: Default::default(),
             targets: Default::default(),
             sent_fields: HashMap::new(),
             joined: false,
@@ -3101,7 +3101,7 @@ impl Guest {
                     || frame
                         .changes
                         .iter()
-                        .any(|c| !matches!(c, wire::Change::Create { .. }))
+                        .any(|c| !matches!(c, wire::Change::Create { .. } | wire::Change::LocalCreate(..)))
             }
         }
     }
