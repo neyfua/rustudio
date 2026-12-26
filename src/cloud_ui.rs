@@ -587,6 +587,44 @@ pub(super) struct LiveReconnect {
     pub(super) attempt: u8,
     pub(super) next_at: std::time::Instant,
     pub(super) in_flight: bool,
+    /// The new live model is ready, but Play still owns the displayed document.
+    ready_after_play: bool,
+}
+
+impl LiveReconnect {
+    fn next_event(
+        &mut self,
+        events: &Receiver<rustudio_net::live::LiveEvent>,
+        playing: bool,
+        closed: bool,
+    ) -> Result<rustudio_net::live::LiveEvent, std::sync::mpsc::TryRecvError> {
+        use rustudio_net::live::LiveEvent;
+        use std::sync::mpsc::TryRecvError;
+        // Never install a stale snapshot if the replacement connection died.
+        if closed {
+            loop {
+                let event = events.try_recv()?;
+                if matches!(event, LiveEvent::Error(_) | LiveEvent::Disconnected(_)) {
+                    return Ok(event);
+                }
+            }
+        }
+        // Ready replaces the editor document. Leave subsequent deltas in the
+        // bounded session queue, just like a connected session during Play.
+        if self.ready_after_play {
+            if playing {
+                return Err(TryRecvError::Empty);
+            }
+            self.ready_after_play = false;
+            return Ok(LiveEvent::Ready);
+        }
+        let event = events.try_recv()?;
+        if playing && matches!(event, LiveEvent::Ready) {
+            self.ready_after_play = true;
+            return Err(TryRecvError::Empty);
+        }
+        Ok(event)
+    }
 }
 
 fn auto_reconnect_backoff(attempt: u8) -> std::time::Duration {
@@ -780,6 +818,44 @@ fn disconnect_reason(error: &str) -> String {
         _ => return error.to_string(),
     };
     format!("{text} ({error})")
+}
+
+#[test]
+fn reconnect_during_play_defers_document_swap_and_preserves_delta_order() {
+    use rustudio_net::live::LiveEvent;
+    use std::sync::mpsc::TryRecvError;
+    let ctx = egui::Context::default();
+    let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+    let ed = &mut app.ed;
+    ed.cloud.live_reconnect = Some(LiveReconnect {
+        universe: 1, place: 2, origin: None, read_only: false, doc_id: ed.game.doc.id,
+        disconnect_revision: 4, attempt: 1, next_at: std::time::Instant::now(),
+        in_flight: true, ready_after_play: false,
+    });
+    assert!(ed.live_banner_visible());
+    let rec = ed.cloud.live_reconnect.as_mut().unwrap();
+    let (tx, rx) = channel();
+    tx.send(LiveEvent::Ready).unwrap();
+    tx.send(LiveEvent::Batch(Vec::new())).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(rec.next_event(&rx, true, false), Err(TryRecvError::Empty)));
+    }
+    assert!(!ed.live_banner_visible());
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ed.live_connection_banner_ui(&ctx);
+        ed.live_status_ui(ui);
+    });
+    out.textures_delta.clear();
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Text(t) if t.galley.text().contains("connected (paused for Play)"))));
+    let rec = ed.cloud.live_reconnect.as_mut().unwrap();
+    assert!(matches!(rec.next_event(&rx, false, false), Ok(LiveEvent::Ready)));
+    assert!(matches!(rx.try_recv(), Ok(LiveEvent::Batch(_))));
+
+    tx.send(LiveEvent::Ready).unwrap();
+    assert!(matches!(rec.next_event(&rx, true, false), Err(TryRecvError::Empty)));
+    tx.send(LiveEvent::Disconnected("connection lost".into())).unwrap();
+    assert!(matches!(rec.next_event(&rx, false, true), Ok(LiveEvent::Disconnected(_))));
 }
 
 #[cfg(test)]
@@ -1661,6 +1737,7 @@ impl Editor {
             return;
         };
         rec.in_flight = false;
+        rec.ready_after_play = false;
         self.cloud.join = None;
         self.cloud.open_error = None;
         if rec.attempt < MAX_AUTO_RECONNECT_ATTEMPTS {
@@ -1747,6 +1824,7 @@ impl Editor {
             attempt: 0,
             next_at: std::time::Instant::now() + std::time::Duration::from_millis(600),
             in_flight: false,
+            ready_after_play: false,
         });
     }
 
@@ -1765,7 +1843,8 @@ impl Editor {
         self.cloud.open_when_ready.is_some()
             || self.cloud.opening
             || self.cloud.opened.is_some()
-            || self.live_join_pending()
+            || (self.live_join_pending() && !(self.cloud.live_reconnect.is_some()
+                && (self.game.is_playing() || self.game.is_play_starting())))
     }
     /// Play asked for while [`Self::place_loading`]: held until the place is in.
     /// True when it was held.
@@ -3599,29 +3678,26 @@ impl Editor {
             live.session.set_wake(move || wake_ctx.request_repaint());
             live.wake_attached = true;
         }
-        if live.document_id.is_none() {
-            if let Some(rec) = self.cloud.live_reconnect.as_ref().filter(|r| r.in_flight) {
-                let edit_doc = self
-                    .game
-                    .play_saved_doc()
-                    .filter(|d| d.id == rec.doc_id)
-                    .unwrap_or(&self.game.doc);
-                if self.game.doc.id != rec.doc_id
-                    && !self.game.play_saved_doc().is_some_and(|d| d.id == rec.doc_id)
-                {
-                    self.cloud.live_reconnect = None;
-                    return;
-                }
-                if edit_doc.place_revision != rec.disconnect_revision {
-                    self.cloud.live_reconnect = None;
-                    self.cloud.live_banner_dismissed = false;
-                    self.warn("Team Create auto-reconnect paused to keep your local edits.");
-                    return;
-                }
+        let reconnect = self.cloud.live_reconnect.as_ref()
+            .filter(|r| live.document_id.is_none() && r.in_flight);
+        let rejoining = reconnect.is_some();
+        if let Some(rec) = reconnect {
+            let edit_doc = self.game.play_saved_doc()
+                .filter(|d| d.id == rec.doc_id)
+                .unwrap_or(&self.game.doc);
+            if edit_doc.id != rec.doc_id {
+                self.cloud.live_reconnect = None;
+                return;
+            }
+            if edit_doc.place_revision != rec.disconnect_revision {
+                self.cloud.live_reconnect = None;
+                self.cloud.live_banner_dismissed = false;
+                self.warn("Team Create auto-reconnect paused to keep your local edits.");
+                return;
             }
         }
         let live_doc = live.document_id.unwrap_or(live.requested_document_id);
-        if live_doc != self.game.doc.id {
+        if live_doc != self.game.doc.id && !rejoining {
             // Play shows its own document and keeps the live one aside: the
             // session stays (server changes wait in its bounded queue and
             // apply when Play stops). This returned without putting it back,
@@ -3784,13 +3860,25 @@ impl Editor {
         });
         live.backlogged = true;
         while started.elapsed() < budget {
-            let event = match live.session.events.try_recv() {
+            let received = match self.cloud.live_reconnect.as_mut().filter(|_| rejoining) {
+                Some(rec) => rec.next_event(
+                    &live.session.events,
+                    self.game.is_playing() || self.game.is_play_starting(),
+                    live.session.is_transport_closed(),
+                ),
+                None => live.session.events.try_recv(),
+            };
+            let event = match received {
                 Ok(event) => event,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     live.backlogged = false;
                     break;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if rejoining && live.document_id.is_none() {
+                        self.handle_auto_reconnect_failure("the connection ended");
+                        return;
+                    }
                     self.warn("Team Create connection ended"); self.note_live_ended(&live, "the connection ended"); self.report_live_loss(&live); keep = false; break;
                 }
             };
@@ -4694,8 +4782,7 @@ impl Editor {
                         && self.cloud.live_reconnect.as_ref().is_some_and(|r| r.in_flight)
                     {
                         self.handle_auto_reconnect_failure(&e);
-                        keep = false;
-                        break;
+                        return;
                     }
                     self.cloud.live_reconnect_manual = false;
                     if live.document_id.is_none() {
@@ -4724,6 +4811,7 @@ impl Editor {
                             attempt: 0,
                             next_at: std::time::Instant::now() + auto_reconnect_backoff(0),
                             in_flight: false,
+                            ready_after_play: false,
                         });
                         self.warn(format!("Team Create disconnected ({e}); reconnecting automatically…"));
                         ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -4741,8 +4829,7 @@ impl Editor {
                         && self.cloud.live_reconnect.as_ref().is_some_and(|r| r.in_flight)
                     {
                         self.handle_auto_reconnect_failure(&reason);
-                        keep = false;
-                        break;
+                        return;
                     }
                     self.cloud.live_reconnect_manual = false;
                     if live.document_id.is_none() { if let Some(j) = self.cloud.join.as_mut() { j.fail(reason.clone()); } }
@@ -4767,6 +4854,7 @@ impl Editor {
                             attempt: 0,
                             next_at: std::time::Instant::now() + auto_reconnect_backoff(0),
                             in_flight: false,
+                            ready_after_play: false,
                         });
                         self.warn(format!("Team Create disconnected ({reason}); reconnecting automatically…"));
                         ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -4917,7 +5005,7 @@ impl Editor {
             self.warn("Team Create auto-reconnect paused to keep your local edits.");
             return;
         }
-        if self.game.is_playing() || self.app_suspended {
+        if self.app_suspended {
             rec.next_at = std::time::Instant::now() + std::time::Duration::from_millis(800);
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
             return;

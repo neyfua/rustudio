@@ -2133,6 +2133,16 @@ async fn run(
         }
     }
     let retry_badhash = badhash_rejected.load(Ordering::Acquire);
+    if !retry_badhash {
+        if let Some(reason) = connection.close_reason() {
+            let stats = connection.stats();
+            let idle_ms = now_wall_ms().saturating_sub(last_rx_wall_ms.load(Ordering::Relaxed));
+            log::warn!(
+                "Team Create QUIC closed (place={place}, last_rx={idle_ms}ms ago, rtt={:?}, lost={}): {reason:?}",
+                stats.path.rtt, stats.path.lost_packets
+            );
+        }
+    }
     connection.close(0u32.into(), b"editor closed session");
     if retry_badhash {
         return Ok(RunOutcome::BadhashHandshakeRejected);

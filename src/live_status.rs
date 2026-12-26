@@ -202,6 +202,9 @@ impl crate::app::Editor {
             .as_ref()
             .filter(|r| r.doc_id == doc.id)
         {
+            if rec.ready_after_play {
+                return Some(Indicator::Paused { pending: 0, read_only: rec.read_only });
+            }
             return Some(Indicator::Reconnecting {
                 attempt: rec.attempt,
                 max_attempts: MAX_AUTO_RECONNECT_ATTEMPTS,
@@ -238,8 +241,8 @@ impl crate::app::Editor {
     /// disconnected, or reconnected) is visible for the active document.
     pub(crate) fn live_banner_visible(&self) -> bool {
         let doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
-        if self.cloud.live_reconnect.as_ref().is_some_and(|r| r.doc_id == doc.id) {
-            return true;
+        if let Some(rec) = self.cloud.live_reconnect.as_ref().filter(|r| r.doc_id == doc.id) {
+            return !rec.ready_after_play;
         }
         if self.cloud.live.is_none()
             && !self.cloud.live_banner_dismissed
@@ -290,6 +293,9 @@ impl crate::app::Editor {
             .as_ref()
             .filter(|r| r.doc_id == doc_id)
         {
+            if rec.ready_after_play {
+                return;
+            }
             let reason = self
                 .cloud
                 .ended_live
