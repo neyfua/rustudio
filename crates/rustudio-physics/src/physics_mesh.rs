@@ -83,7 +83,8 @@ pub struct PieceBvh {
 }
 
 impl PieceBvh {
-    fn build(bounds: &[(Vec3, Vec3)]) -> Self {
+    /// Index the bounds in slice order; visits return the original indices.
+    pub fn build(bounds: &[(Vec3, Vec3)]) -> Self {
         const LEAF: usize = 4;
         let n = bounds.len();
         if n == 0 {
