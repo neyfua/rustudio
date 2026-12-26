@@ -3520,22 +3520,30 @@ pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
     if joinable_indices.is_empty() {
         return;
     }
-    let mut specs: Vec<(&'static str, Ref, Ref, Xform, Xform, f32, f32)> = Vec::new();
-    let tree = rustudio_physics::physics_mesh::PieceBvh::build(&bounds);
+    // A few linear scans cost less than building a tree over the entire place.
+    let tree = (joinable_indices.len() > bounds.len().ilog2() as usize)
+        .then(|| rustudio_physics::physics_mesh::PieceBvh::build(&bounds));
     let mut candidates = Vec::new();
     for &i in &joinable_indices {
         let (b, ob, sb_arr, _) = &all_parts[i];
         let (lo, hi) = bounds[i];
         candidates.clear();
-        tree.walk_aabb(lo, hi, |j| {
+        let candidate = |j: usize| {
             let (min, max) = bounds[j];
-            if j != i && (j > i || !all_parts[j].3) && !hi.cmplt(min).any() && !max.cmplt(lo).any() {
-                candidates.push(j);
-            }
-            false
-        });
-        // Joint insertion order breaks assembly ties; keep Workspace order, not BVH order.
-        candidates.sort_unstable();
+            j != i && (j > i || !all_parts[j].3) && !hi.cmplt(min).any() && !max.cmplt(lo).any()
+        };
+        if let Some(tree) = &tree {
+            tree.walk_aabb(lo, hi, |j| {
+                if candidate(j) {
+                    candidates.push(j);
+                }
+                false
+            });
+            // Joint insertion order breaks assembly ties; keep Workspace order.
+            candidates.sort_unstable();
+        } else {
+            candidates.extend((0..bounds.len()).filter(|&j| candidate(j)));
+        }
         for &j in &candidates {
             let (a, oa, sa_arr, _) = &all_parts[j];
             if existing.contains(&(*b, *a)) {
@@ -3548,8 +3556,8 @@ pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
                 continue;
             }
             let Some((cls, p0_is_a)) = surface_joint_spec(sb, sa) else { continue };
-            existing.insert((*b, *a));
-            existing.insert((*a, *b));
+            // Each pair is visited once. Insert directly without retaining specs
+            // or two extra hash entries per new joint for the entire startup.
             let (p0, p1, c0, c1, hu, hv) = if p0_is_a {
                 let (c0, c1, hu, hv) = contact_joint_frames(oa, fa, ob, fb);
                 (*a, *b, c0, c1, hu, hv)
@@ -3557,25 +3565,22 @@ pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
                 let (c0, c1, hu, hv) = contact_joint_frames(ob, fb, oa, fa);
                 (*b, *a, c0, c1, hu, hv)
             };
-            specs.push((cls, p0, p1, c0, c1, hu, hv));
+            let mut ib = rbx_dom_weak::InstanceBuilder::new(cls)
+                .with_name(cls)
+                .with_property("Part0", Variant::Ref(p0))
+                .with_property("Part1", Variant::Ref(p1))
+                .with_property("C0", Variant::CFrame(c0.to_cframe()))
+                .with_property("C1", Variant::CFrame(c1.to_cframe()));
+            if cls == "Glue" {
+                let v3 = |x: f32, y: f32| Variant::Vector3(rbx_dom_weak::types::Vector3::new(x, y, 0.0));
+                ib = ib
+                    .with_property("F0", v3(-hu, -hv))
+                    .with_property("F1", v3(hu, -hv))
+                    .with_property("F2", v3(hu, hv))
+                    .with_property("F3", v3(-hu, hv));
+            }
+            d.dom.insert(p0, ib);
         }
-    }
-    for (cls, p0, p1, c0, c1, hu, hv) in specs {
-        let mut ib = rbx_dom_weak::InstanceBuilder::new(cls)
-            .with_name(cls)
-            .with_property("Part0", Variant::Ref(p0))
-            .with_property("Part1", Variant::Ref(p1))
-            .with_property("C0", Variant::CFrame(c0.to_cframe()))
-            .with_property("C1", Variant::CFrame(c1.to_cframe()));
-        if cls == "Glue" {
-            let v3 = |x: f32, y: f32| Variant::Vector3(rbx_dom_weak::types::Vector3::new(x, y, 0.0));
-            ib = ib
-                .with_property("F0", v3(-hu, -hv))
-                .with_property("F1", v3(-hu, hv))
-                .with_property("F2", v3(hu, hv))
-                .with_property("F3", v3(hu, -hv));
-        }
-        d.dom.insert(p0, ib);
     }
 }
 
@@ -4426,6 +4431,11 @@ mod tests {
 
     #[test]
     fn surface_joints_keep_workspace_order_and_skip_existing_pairs() {
+        check_surface_joints(0);
+        check_surface_joints(2);
+    }
+
+    fn check_surface_joints(distant_surface: u32) {
         use rbx_dom_weak::{InstanceBuilder, types::{CFrame, Enum, Matrix3, Vector3}};
         let mut d = Document::new_place();
         let ws = d.workspace().unwrap();
@@ -4441,8 +4451,9 @@ mod tests {
             .with_property("Part0", linked).with_property("Part1", base));
         let last = d.dom.insert(ws, part(-12.0, 102.0, 2.0, 2));
         for i in 0..64 {
-            d.dom.insert(ws, part(i as f32 * 5.0, 200.0, 2.0, 2));
+            d.dom.insert(ws, part(i as f32 * 5.0, 200.0, 2.0, distant_surface));
         }
+        make_explicit_surface_joints_in_doc(&mut d);
         make_explicit_surface_joints_in_doc(&mut d);
         let welds: Vec<_> = d.dom.descendants_of(ws).filter(|i| i.class == "Weld")
             .map(|i| (i.parent(), d.prop(i.referent(), "Part1"))).collect();
